@@ -942,7 +942,11 @@ impl Renderer {
         }
         for y in 0..frame.rows.min(vp.rows as usize) {
             for x in 0..frame.cols.min(vp.cols as usize) {
-                let cell = &frame.cells[y * frame.cols + x];
+                // A frame must describe its own buffer; a short one draws
+                // nothing rather than indexing out of range.
+                let Some(cell) = frame.cell(x, y) else {
+                    continue;
+                };
                 let bg = if cell.inverse {
                     cell.fg
                 } else {
@@ -973,7 +977,12 @@ impl Renderer {
                 }
             }
         }
-        if frame.cursor_visible {
+        // Never paint a cursor the frame cannot place inside the viewport.
+        if frame.cursor_visible
+            && frame.cursor_in_bounds()
+            && frame.cursor_x < vp.cols as usize
+            && frame.cursor_y < vp.rows as usize
+        {
             let cx = origin_x + frame.cursor_x as u32 * cw;
             let cy = origin_y + frame.cursor_y as u32 * ch;
             self.draw_rect_px(cx, cy, cw, ch, Rgba::rgb(0.8, 0.8, 0.8));
@@ -2661,7 +2670,7 @@ mod viewport_tests {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct GhosttyCell {
     pub ch: char,
     pub fg: Rgba,
@@ -2670,7 +2679,7 @@ pub struct GhosttyCell {
     pub inverse: bool,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct GhosttyFrame {
     pub cols: usize,
     pub rows: usize,
@@ -2678,4 +2687,89 @@ pub struct GhosttyFrame {
     pub cursor_x: usize,
     pub cursor_y: usize,
     pub cursor_visible: bool,
+}
+
+impl GhosttyFrame {
+    /// Bounds-checked cell accessor.
+    ///
+    /// A frame whose cell buffer is shorter than its declared grid yields
+    /// `None` instead of indexing past the buffer.
+    pub fn cell(&self, x: usize, y: usize) -> Option<&GhosttyCell> {
+        if x >= self.cols || y >= self.rows {
+            return None;
+        }
+        self.cells.get(y.checked_mul(self.cols)?.checked_add(x)?)
+    }
+
+    /// Whether the cursor sits inside the frame's own grid.
+    pub fn cursor_in_bounds(&self) -> bool {
+        self.cursor_x < self.cols && self.cursor_y < self.rows
+    }
+}
+
+#[cfg(test)]
+mod ghostty_frame_tests {
+    use super::{GhosttyCell, GhosttyFrame};
+    use crate::quad::Rgba;
+
+    fn cell(ch: char) -> GhosttyCell {
+        GhosttyCell {
+            ch,
+            fg: Rgba::rgb(1.0, 1.0, 1.0),
+            bg: None,
+            bold: false,
+            inverse: false,
+        }
+    }
+
+    fn frame(cols: usize, rows: usize) -> GhosttyFrame {
+        GhosttyFrame {
+            cols,
+            rows,
+            cells: vec![cell(' '); cols * rows],
+            cursor_x: 0,
+            cursor_y: 0,
+            cursor_visible: true,
+        }
+    }
+
+    #[test]
+    fn cells_are_addressed_row_major() {
+        let mut f = frame(3, 2);
+        f.cells[4] = cell('x');
+        assert_eq!(f.cell(1, 1).unwrap().ch, 'x');
+        assert_eq!(f.cell(0, 0).unwrap().ch, ' ');
+    }
+
+    #[test]
+    fn cells_outside_the_grid_are_none() {
+        let f = frame(3, 2);
+        assert!(f.cell(3, 0).is_none());
+        assert!(f.cell(0, 2).is_none());
+        assert!(f.cell(usize::MAX, 0).is_none());
+    }
+
+    #[test]
+    fn a_short_buffer_never_indexes_out_of_range() {
+        let mut f = frame(4, 4);
+        f.cells.truncate(5);
+        assert!(f.cell(0, 0).is_some());
+        assert!(f.cell(0, 1).is_some());
+        assert!(f.cell(1, 1).is_none());
+        assert!(f.cell(3, 3).is_none());
+    }
+
+    #[test]
+    fn cursor_bounds_are_checked_against_the_frame() {
+        let mut f = frame(4, 2);
+        assert!(f.cursor_in_bounds());
+        f.cursor_x = 3;
+        f.cursor_y = 1;
+        assert!(f.cursor_in_bounds());
+        f.cursor_x = 4;
+        assert!(!f.cursor_in_bounds());
+        f.cursor_x = 0;
+        f.cursor_y = 2;
+        assert!(!f.cursor_in_bounds());
+    }
 }

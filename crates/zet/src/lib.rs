@@ -5,6 +5,7 @@
 //! only other entry point.
 
 pub mod mode;
+pub mod terminal_engine;
 pub mod window;
 
 #[cfg(feature = "ghostty-vt")]

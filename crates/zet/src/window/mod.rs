@@ -25,6 +25,8 @@ use zet_pty::shell::ShellState;
 use zet_pty::Session;
 use zet_term::Terminal;
 
+use crate::terminal_engine::{EngineKind, TerminalEngine};
+
 mod finalize;
 pub mod layout;
 mod mouse_report;
@@ -104,8 +106,9 @@ struct Tab {
     undo_rx: Option<Receiver<Result<(), String>>>,
     was_alt: bool,
     search: SearchState,
-    #[cfg(feature = "ghostty-vt")]
-    ghostty: Option<crate::ghostty::GhosttyTerminal>,
+    /// The one live terminal engine for this tab. Resolved once at spawn and
+    /// never swapped, so a run is never half one engine and half the other.
+    engine: TerminalEngine,
     #[cfg(feature = "ghostty-vt")]
     ghostty_frame: Option<zet_gpu::renderer::GhosttyFrame>,
 }
@@ -123,7 +126,15 @@ impl Tab {
     /// Spawn a shell + reader thread + recorder: the per-tab pieces
     /// of what main() built inline. `wake` nudges the event loop when
     /// PTY bytes land so output renders instantly.
-    fn spawn(prog: &str, hook: Option<String>, wake: EventLoopProxy<()>) -> Self {
+    fn spawn(
+        prog: &str,
+        hook: Option<String>,
+        wake: EventLoopProxy<()>,
+        kind: EngineKind,
+    ) -> Result<Self, crate::terminal_engine::EngineError> {
+        // Resolve the engine before spawning a shell: an explicit request
+        // that cannot be honoured must fail before a session exists.
+        let engine = TerminalEngine::init(kind)?;
         let mut session =
             Session::spawn("env", &["TERM=xterm-256color", prog, "-i"], 80, 24).unwrap();
         zet_gpu::perf_mark("shell_spawn");
@@ -173,7 +184,7 @@ impl Tab {
                 .expect("in-memory store"),
         );
         let erase = session.erase_char();
-        Tab {
+        Ok(Tab {
             session: Some(session),
             term: Terminal::new(80, 24),
             shell_state: ShellState::new(),
@@ -211,15 +222,10 @@ impl Tab {
                 matches: Vec::new(),
                 current: 0,
             },
-            #[cfg(feature = "ghostty-vt")]
-            ghostty: if std::env::var("ZET_TERMINAL_ENGINE").as_deref() == Ok("ghostty") {
-                crate::ghostty::GhosttyTerminal::new(80, 24).ok()
-            } else {
-                None
-            },
+            engine,
             #[cfg(feature = "ghostty-vt")]
             ghostty_frame: None,
-        }
+        })
     }
 }
 
@@ -548,6 +554,10 @@ struct App {
     welcome: welcome::WelcomeIdentity,
     /// Native mission rail / creation / evidence state (single-owner store).
     mission: MissionState,
+    /// Set when the live terminal engine failed. The terminal area then shows
+    /// this failure instead of another engine's pixels: ZET never presents a
+    /// different engine under the selected engine's name.
+    engine_error: Option<String>,
 }
 
 /// One approved agent step, serviced by the main loop: typed visibly into
@@ -677,20 +687,30 @@ impl App {
             Some(rx) => std::iter::from_fn(|| rx.try_recv().ok()).collect(),
             None => Vec::new(),
         };
-        for chunk in chunks {
-            self.tabs[i].term.feed(&chunk);
-            #[cfg(feature = "ghostty-vt")]
-            if let Some(ghostty) = &mut self.tabs[i].ghostty {
-                ghostty.feed(&chunk);
-            }
-        }
-        let responses = self.tabs[i].term.drain_responses();
-        if !responses.is_empty() {
-            if let Some(s) = &mut self.tabs[i].session {
-                for response in responses {
-                    let _ = s.write_all(&response);
+        // One engine consumes each chunk and owns the responses written back
+        // to the PTY. In Ghostty mode `zet-term` is a passive observer for the
+        // recorder and shell state; the engine discards its responses.
+        let mut feed_error = None;
+        {
+            let tab = &mut self.tabs[i];
+            for chunk in chunks {
+                match tab.engine.feed(&chunk, &mut tab.term) {
+                    Ok(responses) => {
+                        if let Some(s) = &mut tab.session {
+                            for response in responses {
+                                let _ = s.write_all(&response);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        feed_error = Some(e.to_string());
+                        break;
+                    }
                 }
             }
+        }
+        if let Some(err) = feed_error {
+            self.engine_error.get_or_insert(err);
         }
         if let Some(s) = &mut self.tabs[i].session {
             if let Ok(Some(_)) = s.try_exit() {
@@ -726,9 +746,26 @@ impl App {
             }
             None => (Vec::new(), None, Vec::new(), 0),
         };
-        #[cfg(feature = "ghostty-vt")]
-        if let Some(ghostty) = &mut self.tabs[i].ghostty {
-            self.tabs[i].ghostty_frame = Some(ghostty.frame());
+        // Frames come from the authoritative engine only. A failed update
+        // clears the frame so stale pixels are never presented; there is no
+        // legacy fallback.
+        if self.engine_error.is_none() {
+            let (frame, frame_error) = {
+                let tab = &mut self.tabs[i];
+                match tab.engine.frame() {
+                    Ok(frame) => (frame, None),
+                    Err(e) => (None, Some(e.to_string())),
+                }
+            };
+            #[cfg(feature = "ghostty-vt")]
+            {
+                self.tabs[i].ghostty_frame = frame;
+            }
+            #[cfg(not(feature = "ghostty-vt"))]
+            let _ = frame;
+            if let Some(err) = frame_error {
+                self.engine_error.get_or_insert(err);
+            }
         }
         self.agent_observations
             .record_persistence_failures(failed_persists);
@@ -2129,15 +2166,37 @@ impl App {
         );
         let (cols, rows) = (cols as usize, rows as usize);
         self.welcome.release_placement();
+        let mut engine_error = None;
         for tab in &mut self.tabs {
             tab.term.resize(cols, rows);
-            #[cfg(feature = "ghostty-vt")]
-            if let Some(ghostty) = &mut tab.ghostty {
-                ghostty.resize(cols as u16, rows as u16);
+            // The authoritative engine resizes too. A refusal is a runtime
+            // failure of that engine, never a silent switch to zet-term.
+            let engine_cols = cols.min(u16::MAX as usize) as u16;
+            let engine_rows = rows.min(u16::MAX as usize) as u16;
+            if let Err(e) = tab.engine.resize(engine_cols, engine_rows) {
+                engine_error.get_or_insert(e.to_string());
             }
             if let Some(s) = &tab.session {
                 let _ = s.resize(cols.min(32767) as u16, rows.min(32767) as u16);
             }
+        }
+        if let Some(err) = engine_error {
+            self.engine_error.get_or_insert(err);
+        }
+    }
+
+    /// Paint the explicit engine-failure surface over the terminal viewport.
+    ///
+    /// Nothing else is drawn there: the grid behind it belongs to a different
+    /// engine, and presenting it would misreport which engine is live.
+    fn draw_engine_error(r: &mut Renderer, vp: zet_gpu::renderer::Viewport, message: &str) {
+        r.draw_fill(vp, zet_gpu::renderer::RAIL_BG);
+        let ink = zet_gpu::quad::Rgba::rgb(1.0, 0.45, 0.45);
+        for (i, line) in engine_error_lines(message, vp.cols).into_iter().enumerate() {
+            if i as u32 >= vp.rows {
+                break;
+            }
+            r.draw_text_row(vp, i as u32, 0, &line, ink);
         }
     }
 
@@ -5296,8 +5355,22 @@ impl App {
         let Some(wake) = self.wake.clone() else {
             return;
         };
-        self.tabs
-            .push(Tab::spawn(&self.prog, self.hook.clone(), wake));
+        // Same engine as the tabs already open; a tab never downgrades to a
+        // different engine than the one this session resolved.
+        let kind = self
+            .tabs
+            .first()
+            .map(|tab| tab.engine.kind())
+            .unwrap_or(EngineKind::ZetTerm);
+        let tab = match Tab::spawn(&self.prog, self.hook.clone(), wake, kind) {
+            Ok(tab) => tab,
+            Err(e) => {
+                eprintln!("zet: {e}");
+                self.engine_error.get_or_insert(e.to_string());
+                return;
+            }
+        };
+        self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
         self.rail_sel = self.active;
         self.inspector_cache.mark_dirty();
@@ -6529,22 +6602,35 @@ impl ApplicationHandler for App {
                 let inspector_snapshot = self.inspector_cache.snapshot_handle();
                 let inspector_output = self.inspector_output.as_deref();
                 let inspector_expanded = self.inspector_expanded();
-                // Plan before borrowing the renderer. The identity only uses
-                // genuinely free rows and retires itself when content or the
-                // cursor reaches its reserved region.
-                let welcome = self
-                    .welcome
-                    .present(&self.tabs[self.active].term, gpu_vp.cols, gpu_vp.rows)
-                    .cloned();
+                // Plan before borrowing the renderer. The identity is planned
+                // from the terminal grid, and in Ghostty mode that grid is only
+                // an observer, so the identity would decorate the wrong
+                // surface; skip it there rather than mislead.
+                let welcome = if self.tabs[self.active].engine.is_ghostty() {
+                    None
+                } else {
+                    self.welcome
+                        .present(&self.tabs[self.active].term, gpu_vp.cols, gpu_vp.rows)
+                        .cloned()
+                };
                 if let (Some(r), Some(_)) = (&mut self.renderer, &self.window) {
-                    #[cfg(feature = "ghostty-vt")]
-                    if let Some(frame) = &self.tabs[self.active].ghostty_frame {
-                        r.draw_ghostty_frame(frame, gpu_vp);
+                    if let Some(err) = self.engine_error.clone() {
+                        // Explicit failure surface. The legacy grid is never
+                        // painted as if the selected engine were running.
+                        Self::draw_engine_error(r, gpu_vp, &err);
                     } else {
+                        #[cfg(feature = "ghostty-vt")]
+                        if self.tabs[self.active].engine.is_ghostty() {
+                            match &self.tabs[self.active].ghostty_frame {
+                                Some(frame) => r.draw_ghostty_frame(frame, gpu_vp),
+                                None => r.draw_fill(gpu_vp, zet_gpu::renderer::RAIL_BG),
+                            }
+                        } else {
+                            r.draw_terminal_in(&self.tabs[self.active].term, gpu_vp, sel);
+                        }
+                        #[cfg(not(feature = "ghostty-vt"))]
                         r.draw_terminal_in(&self.tabs[self.active].term, gpu_vp, sel);
                     }
-                    #[cfg(not(feature = "ghostty-vt"))]
-                    r.draw_terminal_in(&self.tabs[self.active].term, gpu_vp, sel);
                     if self.focus == Focus::Terminal {
                         let (cw, ch) = r.cell_px();
                         let tx = gpu_vp.x.saturating_mul(cw);
@@ -6853,6 +6939,10 @@ impl ApplicationHandler for App {
 /// agent turn as soon as the active tab reaches its first prompt.
 pub fn run(goal: Option<String>) -> std::io::Result<()> {
     zet_gpu::perf_mark("main");
+    // Resolve the live engine once, before anything is spawned: an explicit
+    // request this build cannot honour fails here with a clear message
+    // instead of opening a window under a false engine identity.
+    let engine_kind = crate::terminal_engine::select_from_env().map_err(std::io::Error::other)?;
     let (prog, hook) = shell_program();
     let shell_name = prog.clone();
     // Establish the instrumentation origin before shell/session startup.
@@ -6867,7 +6957,8 @@ pub fn run(goal: Option<String>) -> std::io::Result<()> {
     // Wake the loop the moment PTY bytes land: output renders instantly
     // instead of waiting for the heartbeat.
     let proxy = event_loop.create_proxy();
-    let mut tab = Tab::spawn(&prog, hook.clone(), proxy.clone());
+    let mut tab = Tab::spawn(&prog, hook.clone(), proxy.clone(), engine_kind)
+        .map_err(std::io::Error::other)?;
     tab.term.set_perf_enabled(perf_enabled);
     // Model for plain-language input: explicit ZET_INLINE_SPEC (launch config)
     // wins; else the persisted `zet inline` choice re-read per request;
@@ -6931,8 +7022,52 @@ pub fn run(goal: Option<String>) -> std::io::Result<()> {
         pending_goal: goal,
         welcome: welcome::WelcomeIdentity::new(welcome::WelcomeIdentity::disabled_from_env()),
         mission: MissionState::open_default(),
+        engine_error: None,
     };
     event_loop.run_app(&mut app).map_err(io_error)
+}
+
+/// Wrap an engine failure into terminal-width lines: a truthful headline
+/// followed by the reason, never truncating the reason away.
+fn engine_error_lines(message: &str, cols: u32) -> Vec<String> {
+    if cols == 0 {
+        return Vec::new();
+    }
+    let width = cols as usize;
+    let mut lines = Vec::new();
+    wrap_into("ZET terminal engine failed", width, &mut lines);
+    wrap_into(message, width, &mut lines);
+    lines
+}
+
+/// Greedy word wrap for plain ASCII diagnostics, hard-splitting a token that
+/// is wider than the line.
+fn wrap_into(text: &str, width: usize, out: &mut Vec<String>) {
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let mut word = word;
+        while word.chars().count() > width {
+            if !line.is_empty() {
+                out.push(std::mem::take(&mut line));
+            }
+            let head: String = word.chars().take(width).collect();
+            let rest = &word[head.len()..];
+            out.push(head);
+            word = rest;
+        }
+        if line.is_empty() {
+            line.push_str(word);
+        } else if line.chars().count() + 1 + word.chars().count() <= width {
+            line.push(' ');
+            line.push_str(word);
+        } else {
+            out.push(std::mem::take(&mut line));
+            line.push_str(word);
+        }
+    }
+    if !line.is_empty() {
+        out.push(line);
+    }
 }
 
 /// winit errors are plain IO failures for us: the window could not be
@@ -6947,6 +7082,40 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use zet_pty::Session;
+
+    /// The engine-failure surface names the engine and keeps the reason on
+    /// screen, wrapped to the terminal width.
+    #[test]
+    fn engine_failure_lines_name_the_engine_and_keep_the_reason() {
+        let lines = super::engine_error_lines(
+            "ghostty engine stopped (ghostty_terminal_resize failed: -2); \
+             zet has no silent fallback to zet-term",
+            80,
+        );
+        assert_eq!(lines[0], "ZET terminal engine failed");
+        let joined = lines[1..].join(" ");
+        assert!(
+            joined.contains("ghostty_terminal_resize failed: -2"),
+            "{joined}"
+        );
+        assert!(
+            lines.iter().all(|line| line.chars().count() <= 80),
+            "{lines:?}"
+        );
+        assert!(lines.iter().all(|line| !line.trim().is_empty()));
+    }
+
+    /// A viewport too small for the text still yields bounded, non-empty
+    /// lines instead of a panic or an unreadable overflow.
+    #[test]
+    fn engine_failure_lines_respect_the_viewport() {
+        assert!(super::engine_error_lines("boom", 0).is_empty());
+        let lines = super::engine_error_lines("averylongunbrokentoken", 5);
+        assert_eq!(lines[0], "ZET");
+        assert_eq!(lines[1], "termi");
+        assert!(lines.iter().any(|line| line == "avery"), "{lines:?}");
+        assert!(lines.iter().all(|line| line.chars().count() <= 5));
+    }
 
     /// A shell like the window's: `env TERM=… <shell> -i`.
     fn spawn_shell() -> Session {
@@ -7086,8 +7255,7 @@ mod layout_fit_tests {
                 matches: Vec::new(),
                 current: 0,
             },
-            #[cfg(feature = "ghostty-vt")]
-            ghostty: None,
+            engine: super::TerminalEngine::ZetTerm,
             #[cfg(feature = "ghostty-vt")]
             ghostty_frame: None,
         }
@@ -7146,6 +7314,7 @@ mod layout_fit_tests {
             pending_goal: None,
             welcome: super::welcome::WelcomeIdentity::new(false),
             mission: super::MissionState::default(),
+            engine_error: None,
         }
     }
 
@@ -9594,8 +9763,7 @@ mod p2b_signature_tests {
                 matches: Vec::new(),
                 current: 0,
             },
-            #[cfg(feature = "ghostty-vt")]
-            ghostty: None,
+            engine: super::TerminalEngine::ZetTerm,
             #[cfg(feature = "ghostty-vt")]
             ghostty_frame: None,
         }
@@ -9654,6 +9822,7 @@ mod p2b_signature_tests {
             pending_goal: None,
             welcome: super::welcome::WelcomeIdentity::new(false),
             mission: super::MissionState::default(),
+            engine_error: None,
         }
     }
 
@@ -9770,8 +9939,7 @@ mod p4a3_r3_acceptance {
                 matches: Vec::new(),
                 current: 0,
             },
-            #[cfg(feature = "ghostty-vt")]
-            ghostty: None,
+            engine: super::TerminalEngine::ZetTerm,
             #[cfg(feature = "ghostty-vt")]
             ghostty_frame: None,
         }
@@ -9828,6 +9996,7 @@ mod p4a3_r3_acceptance {
             pending_goal: None,
             welcome: super::welcome::WelcomeIdentity::new(false),
             mission: super::MissionState::default(),
+            engine_error: None,
         }
     }
 
