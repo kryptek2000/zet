@@ -446,7 +446,6 @@ impl ChromeCache {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     pub fn commit_refresh(
         &mut self,
         active: usize,

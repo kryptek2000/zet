@@ -916,6 +916,79 @@ impl Renderer {
         }
     }
 
+    pub fn draw_ghostty_frame(&mut self, frame: &GhosttyFrame, vp: Viewport) {
+        self.quads.clear();
+        self.ui_quads.clear();
+        let (cw, ch) = self.cell_px();
+        let origin_x = vp.x.saturating_mul(cw);
+        let origin_y = vp.y.saturating_mul(ch);
+        // Background fill.
+        if let Some(slot) = self.bg_slot {
+            for vy in 0..vp.rows {
+                for vx in 0..vp.cols {
+                    if let Some((cx, cy)) = viewport_cell_origin(vp, vx, vy) {
+                        self.quads.extend(cell_quad(
+                            cx,
+                            cy,
+                            cw as f32,
+                            ch as f32,
+                            (slot.x, slot.y),
+                            self.atlas_size,
+                            Rgba::rgb(0.05, 0.05, 0.08),
+                        ));
+                    }
+                }
+            }
+        }
+        for y in 0..frame.rows.min(vp.rows as usize) {
+            for x in 0..frame.cols.min(vp.cols as usize) {
+                // A frame must describe its own buffer; a short one draws
+                // nothing rather than indexing out of range.
+                let Some(cell) = frame.cell(x, y) else {
+                    continue;
+                };
+                let bg = if cell.inverse {
+                    cell.fg
+                } else {
+                    cell.bg.unwrap_or(Rgba::rgb(0.05, 0.05, 0.08))
+                };
+                if cell.bg.is_some() || cell.inverse {
+                    if let Some((cx, cy)) = viewport_cell_origin(vp, x as u32, y as u32) {
+                        if let Some(slot) = self.bg_slot {
+                            self.quads.extend(cell_quad(
+                                cx,
+                                cy,
+                                cw as f32,
+                                ch as f32,
+                                (slot.x, slot.y),
+                                self.atlas_size,
+                                bg,
+                            ));
+                        }
+                    }
+                }
+                if cell.ch != ' ' {
+                    let ink = if cell.inverse {
+                        Rgba::rgb(0.05, 0.05, 0.08)
+                    } else {
+                        cell.fg
+                    };
+                    self.draw_text_row(vp, y as u32, x as u32, &cell.ch.to_string(), ink);
+                }
+            }
+        }
+        // Never paint a cursor the frame cannot place inside the viewport.
+        if frame.cursor_visible
+            && frame.cursor_in_bounds()
+            && frame.cursor_x < vp.cols as usize
+            && frame.cursor_y < vp.rows as usize
+        {
+            let cx = origin_x + frame.cursor_x as u32 * cw;
+            let cy = origin_y + frame.cursor_y as u32 * ch;
+            self.draw_rect_px(cx, cy, cw, ch, Rgba::rgb(0.8, 0.8, 0.8));
+        }
+    }
+
     /// Tab bar on row 0: equal segments, active lifted + white ink,
     /// inactive dim. Labels pre-truncated by the caller; overlong text
     /// clips at the grid edge.
@@ -2594,5 +2667,109 @@ mod viewport_tests {
             let ratio = contrast(ink, bg);
             assert!(ratio >= 3.0, "{name} marker contrast {ratio:.2} < 3.0");
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GhosttyCell {
+    pub ch: char,
+    pub fg: Rgba,
+    pub bg: Option<Rgba>,
+    pub bold: bool,
+    pub inverse: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct GhosttyFrame {
+    pub cols: usize,
+    pub rows: usize,
+    pub cells: Vec<GhosttyCell>,
+    pub cursor_x: usize,
+    pub cursor_y: usize,
+    pub cursor_visible: bool,
+}
+
+impl GhosttyFrame {
+    /// Bounds-checked cell accessor.
+    ///
+    /// A frame whose cell buffer is shorter than its declared grid yields
+    /// `None` instead of indexing past the buffer.
+    pub fn cell(&self, x: usize, y: usize) -> Option<&GhosttyCell> {
+        if x >= self.cols || y >= self.rows {
+            return None;
+        }
+        self.cells.get(y.checked_mul(self.cols)?.checked_add(x)?)
+    }
+
+    /// Whether the cursor sits inside the frame's own grid.
+    pub fn cursor_in_bounds(&self) -> bool {
+        self.cursor_x < self.cols && self.cursor_y < self.rows
+    }
+}
+
+#[cfg(test)]
+mod ghostty_frame_tests {
+    use super::{GhosttyCell, GhosttyFrame};
+    use crate::quad::Rgba;
+
+    fn cell(ch: char) -> GhosttyCell {
+        GhosttyCell {
+            ch,
+            fg: Rgba::rgb(1.0, 1.0, 1.0),
+            bg: None,
+            bold: false,
+            inverse: false,
+        }
+    }
+
+    fn frame(cols: usize, rows: usize) -> GhosttyFrame {
+        GhosttyFrame {
+            cols,
+            rows,
+            cells: vec![cell(' '); cols * rows],
+            cursor_x: 0,
+            cursor_y: 0,
+            cursor_visible: true,
+        }
+    }
+
+    #[test]
+    fn cells_are_addressed_row_major() {
+        let mut f = frame(3, 2);
+        f.cells[4] = cell('x');
+        assert_eq!(f.cell(1, 1).unwrap().ch, 'x');
+        assert_eq!(f.cell(0, 0).unwrap().ch, ' ');
+    }
+
+    #[test]
+    fn cells_outside_the_grid_are_none() {
+        let f = frame(3, 2);
+        assert!(f.cell(3, 0).is_none());
+        assert!(f.cell(0, 2).is_none());
+        assert!(f.cell(usize::MAX, 0).is_none());
+    }
+
+    #[test]
+    fn a_short_buffer_never_indexes_out_of_range() {
+        let mut f = frame(4, 4);
+        f.cells.truncate(5);
+        assert!(f.cell(0, 0).is_some());
+        assert!(f.cell(0, 1).is_some());
+        assert!(f.cell(1, 1).is_none());
+        assert!(f.cell(3, 3).is_none());
+    }
+
+    #[test]
+    fn cursor_bounds_are_checked_against_the_frame() {
+        let mut f = frame(4, 2);
+        assert!(f.cursor_in_bounds());
+        f.cursor_x = 3;
+        f.cursor_y = 1;
+        assert!(f.cursor_in_bounds());
+        f.cursor_x = 4;
+        assert!(!f.cursor_in_bounds());
+        f.cursor_x = 0;
+        f.cursor_y = 2;
+        assert!(!f.cursor_in_bounds());
     }
 }
