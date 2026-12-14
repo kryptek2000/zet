@@ -811,7 +811,10 @@ impl App {
         }
         // Alt switch swaps the visible grid: any selection addresses
         // stale rows, so drop it (both directions).
-        let alt = self.tabs[i].term.alt_active();
+        let alt = {
+            let tab = &self.tabs[i];
+            tab.engine.alt_active(&tab.term)
+        };
         if alt != self.tabs[i].was_alt {
             self.tabs[i].selection = None;
             self.tabs[i].selecting = false;
@@ -1205,7 +1208,10 @@ impl App {
         if text.is_empty() {
             return;
         }
-        let bracketed = self.tabs[self.active].term.bracketed_paste();
+        let bracketed = {
+            let tab = &self.tabs[self.active];
+            tab.engine.bracketed_paste(&tab.term)
+        };
         if let Some(s) = &mut self.tabs[self.active].session {
             let _ = s.write_all(&zet_gpu::input::paste_wrapped(&text, bracketed));
         }
@@ -1215,7 +1221,11 @@ impl App {
     /// Follow with Ctrl+Shift+C or right-click to copy it.
     fn select_all(&mut self) {
         // Alt screen owns its grid: no scrollback above it.
-        let total = if self.tabs[self.active].term.alt_active() {
+        let alt = {
+            let tab = &self.tabs[self.active];
+            tab.engine.alt_active(&tab.term)
+        };
+        let total = if alt {
             self.rows
         } else {
             self.tabs[self.active].term.scrollback_len() + self.rows
@@ -6867,14 +6877,21 @@ impl ApplicationHandler for App {
                     MouseScrollDelta::LineDelta(_, y) => (y * 3.0).round() as isize,
                     MouseScrollDelta::PixelDelta(p) => (p.y / 20.0).round() as isize,
                 };
-                let term = &self.tabs[self.active].term;
-                let action = mouse_report::wheel_action(
-                    term.mouse_mode(),
-                    term.mouse_sgr(),
-                    term.alt_active(),
-                    lines,
-                    self.terminal_mouse_cell(),
-                );
+                let action = {
+                    let tab = &self.tabs[self.active];
+                    match tab.engine.mouse_state(&tab.term) {
+                        Some((mouse_mode, mouse_sgr, alt_active)) => mouse_report::wheel_action(
+                            mouse_mode,
+                            mouse_sgr,
+                            alt_active,
+                            lines,
+                            self.terminal_mouse_cell(),
+                        ),
+                        // Ghostty mode does not yet expose authoritative mouse
+                        // modes, so scrolling never fabricates PTY input.
+                        None => mouse_report::WheelAction::Scroll(lines),
+                    }
+                };
                 match action {
                     mouse_report::WheelAction::Report(events) => {
                         if let Some(s) = &mut self.tabs[self.active].session {

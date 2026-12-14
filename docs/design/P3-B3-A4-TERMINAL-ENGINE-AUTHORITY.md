@@ -48,6 +48,7 @@ markers and row text from it. That observer may not talk back.
 | Rendered frame | `zet-term` grid | Ghostty render state |
 | Recorder, shell state | `zet-term` | `zet-term` observer (same bytes) |
 | Text selection, search, scrollback view | `zet-term` | legacy state; **not rendered** (documented limitation) |
+| Mode-sensitive paste/mouse input | `zet-term` | no legacy-derived PTY input; paste is unbracketed and wheel reports are disabled until Ghostty mode queries exist |
 | Welcome identity | planned from the grid | disabled (it would decorate the wrong surface) |
 
 If the authoritative engine fails at runtime (resize refused, render-state
@@ -78,10 +79,7 @@ The `#[repr(C)]` mirrors carry compile-time size/alignment assertions
 24/8) and a test repeats them. Any key constant is defined next to the header
 enum name and value it mirrors.
 
-Frame validity: `cols * rows` is computed with `checked_mul`; a zero dimension
-is an error; the cell buffer is exactly `cols * rows`; a cursor outside the
-frame is an error; `zet-gpu`'s `GhosttyFrame::cell`/`cursor_in_bounds` make the
-renderer bounds-checked even if a caller hands it a short frame.
+Frame validity: `cols * rows` is computed with `checked_mul`; a zero dimension is an error; the cell buffer is exactly `cols * rows`; every expected row and column must be yielded by the iterators; a cursor outside the frame is an error; a cursor without valid viewport coordinates is hidden; `zet-gpu`'s `GhosttyFrame::cell`/`cursor_in_bounds` make the renderer bounds-checked even if a caller hands it a short frame.
 
 ## Building the experimental engine
 

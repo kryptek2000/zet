@@ -102,10 +102,19 @@ pub fn parse_selection(value: Option<&str>) -> Result<EngineKind, EngineError> {
     }
 }
 
+fn parse_env_value(value: Result<String, std::env::VarError>) -> Result<EngineKind, EngineError> {
+    match value {
+        Ok(value) => parse_selection(Some(&value)),
+        Err(std::env::VarError::NotPresent) => parse_selection(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(EngineError::UnknownSelection(
+            "<non-UTF-8 value>".to_string(),
+        )),
+    }
+}
+
 /// Read [`ENGINE_ENV`] from the process environment.
 pub fn select_from_env() -> Result<EngineKind, EngineError> {
-    let value = std::env::var(ENGINE_ENV).ok();
-    parse_selection(value.as_deref())
+    parse_env_value(std::env::var(ENGINE_ENV))
 }
 
 /// The running engine of one tab.
@@ -192,6 +201,38 @@ impl TerminalEngine {
         }
     }
 
+    /// Terminal-mode-dependent input state must come from the authority.
+    /// Ghostty mode deliberately disables mode-sensitive legacy input until
+    /// the corresponding Ghostty queries are implemented.
+    pub fn bracketed_paste(&self, observer: &Terminal) -> bool {
+        match self {
+            TerminalEngine::ZetTerm => observer.bracketed_paste(),
+            #[cfg(feature = "ghostty-vt")]
+            TerminalEngine::Ghostty(_) => false,
+        }
+    }
+
+    /// Return mouse-reporting state only when this engine can authoritatively
+    /// provide it. `None` means the caller must not synthesize PTY input.
+    pub fn mouse_state(&self, observer: &Terminal) -> Option<(u16, bool, bool)> {
+        match self {
+            TerminalEngine::ZetTerm => Some((
+                observer.mouse_mode(),
+                observer.mouse_sgr(),
+                observer.alt_active(),
+            )),
+            #[cfg(feature = "ghostty-vt")]
+            TerminalEngine::Ghostty(_) => None,
+        }
+    }
+
+    pub fn alt_active(&self, observer: &Terminal) -> bool {
+        match self {
+            TerminalEngine::ZetTerm => observer.alt_active(),
+            #[cfg(feature = "ghostty-vt")]
+            TerminalEngine::Ghostty(_) => false,
+        }
+    }
     /// The authoritative frame, when the engine renders one.
     pub fn frame(&mut self) -> Result<Option<GhosttyFrame>, EngineError> {
         match self {
@@ -218,6 +259,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStringExt;
 
     /// The default (unset) selection is the in-tree engine.
     #[test]
@@ -245,6 +288,16 @@ mod tests {
         assert_eq!(parse_selection(Some(GHOSTTY)).unwrap(), EngineKind::Ghostty);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn non_unicode_selection_fails_loudly() {
+        let err = parse_env_value(Err(std::env::VarError::NotUnicode(
+            std::ffi::OsString::from_vec(vec![0xff]),
+        )))
+        .unwrap_err();
+        assert!(matches!(err, EngineError::UnknownSelection(_)));
+        assert!(err.to_string().contains("non-UTF-8"), "{err}");
+    }
     /// A typo must not quietly mean "default".
     #[test]
     fn unknown_selection_fails_loudly() {
@@ -336,6 +389,15 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn ghostty_mode_does_not_derive_input_modes_from_observer() {
+        let engine = init_ghostty_with(|| GhosttyTerminal::new(80, 24)).unwrap();
+        let observer = Terminal::new(80, 24);
+        assert!(!engine.bracketed_paste(&observer));
+        assert!(engine.mouse_state(&observer).is_none());
+        assert!(!engine.alt_active(&observer));
+    }
     /// A runtime engine failure is reported as such; it is not a silent
     /// switch back to the legacy engine.
     #[cfg(feature = "ghostty-vt")]

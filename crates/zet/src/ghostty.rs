@@ -213,8 +213,14 @@ pub enum GhosttyError {
         cols: u16,
         rows: u16,
     },
+    /// The render-state iterator ended before the complete frame was read.
+    IncompleteFrame {
+        expected_rows: u16,
+        actual_rows: u16,
+        expected_cols: u16,
+        actual_cols: u16,
+    },
 }
-
 impl fmt::Display for GhosttyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -229,6 +235,15 @@ impl fmt::Display for GhosttyError {
             GhosttyError::CursorOutOfBounds { x, y, cols, rows } => {
                 write!(f, "cursor {x},{y} outside the {cols}x{rows} frame")
             }
+            GhosttyError::IncompleteFrame {
+                expected_rows,
+                actual_rows,
+                expected_cols,
+                actual_cols,
+            } => write!(
+                f,
+                "incomplete frame: expected {expected_cols}x{expected_rows}, got {actual_cols}x{actual_rows}"
+            ),
         }
     }
 }
@@ -423,14 +438,16 @@ impl GhosttyTerminal {
             ghostty_render_state_row_cells_free(cells);
             filled?;
 
-            let (cursor_x, cursor_y) = if cursor.viewport_has_value {
+            let (cursor_x, cursor_y, cursor_visible) = if cursor.viewport_has_value {
                 let (x, y) = (cursor.viewport_x, cursor.viewport_y);
                 if x >= cols || y >= rows {
                     return Err(GhosttyError::CursorOutOfBounds { x, y, cols, rows });
                 }
-                (x as usize, y as usize)
+                (x as usize, y as usize, cursor.visible)
             } else {
-                (0, 0)
+                // The ABI declares viewport coordinates undefined in this
+                // state; never invent a visible cursor at (0, 0).
+                (0, 0, false)
             };
 
             Ok(GhosttyFrame {
@@ -439,7 +456,7 @@ impl GhosttyTerminal {
                 cells: frame_cells,
                 cursor_x,
                 cursor_y,
-                cursor_visible: cursor.visible,
+                cursor_visible,
             })
         }
     }
@@ -471,6 +488,7 @@ impl GhosttyTerminal {
                 ),
             )?;
             let mut row_idx = 0usize;
+            let mut actual_cols = 0usize;
             while row_idx < rows as usize && ghostty_render_state_row_iterator_next(it) {
                 check_result(
                     "ghostty_render_state_row_get(cells)",
@@ -480,12 +498,30 @@ impl GhosttyTerminal {
                         &mut cells as *mut GhosttyRenderStateRowCells as *mut c_void,
                     ),
                 )?;
+                cells = check_handle("ghostty_render_state_row_get(cells)", cells)?;
                 let mut col_idx = 0usize;
                 while col_idx < cols as usize && ghostty_render_state_row_cells_next(cells) {
                     frame_cells[row_idx * cols as usize + col_idx] = read_cell(cells)?;
                     col_idx += 1;
                 }
+                actual_cols = col_idx;
+                if col_idx != cols as usize {
+                    return Err(GhosttyError::IncompleteFrame {
+                        expected_rows: rows,
+                        actual_rows: row_idx as u16 + 1,
+                        expected_cols: cols,
+                        actual_cols: col_idx as u16,
+                    });
+                }
                 row_idx += 1;
+            }
+            if row_idx != rows as usize {
+                return Err(GhosttyError::IncompleteFrame {
+                    expected_rows: rows,
+                    actual_rows: row_idx as u16,
+                    expected_cols: cols,
+                    actual_cols: actual_cols as u16,
+                });
             }
             Ok(())
         })();
