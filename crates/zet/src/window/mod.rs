@@ -1208,6 +1208,17 @@ impl App {
         if text.is_empty() {
             return;
         }
+        let paste_allowed = {
+            let tab = &self.tabs[self.active];
+            tab.engine.allows_paste(&text)
+        };
+        if !paste_allowed {
+            self.tabs[self.active].ghost.notify(
+                input,
+                "multiline paste is disabled in Ghostty mode until authoritative bracketed-paste state is available".to_string(),
+            );
+            return;
+        }
         let bracketed = {
             let tab = &self.tabs[self.active];
             tab.engine.bracketed_paste(&tab.term)

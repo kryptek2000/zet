@@ -48,7 +48,7 @@ markers and row text from it. That observer may not talk back.
 | Rendered frame | `zet-term` grid | Ghostty render state |
 | Recorder, shell state | `zet-term` | `zet-term` observer (same bytes) |
 | Text selection, search, scrollback view | `zet-term` | legacy state; **not rendered** (documented limitation) |
-| Mode-sensitive paste/mouse input | `zet-term` | no legacy-derived PTY input; paste is unbracketed and wheel reports are disabled until Ghostty mode queries exist |
+| Mode-sensitive paste/mouse input | `zet-term` | single-line paste only; multiline paste fails closed and wheel reports are disabled until Ghostty mode queries exist |
 | Welcome identity | planned from the grid | disabled (it would decorate the wrong surface) |
 
 If the authoritative engine fails at runtime (resize refused, render-state

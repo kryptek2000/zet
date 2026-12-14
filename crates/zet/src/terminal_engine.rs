@@ -201,6 +201,18 @@ impl TerminalEngine {
         }
     }
 
+    /// Ghostty mode has no authoritative bracketed-paste query yet. Fail
+    /// closed for multiline clipboard input rather than executing pasted lines.
+    pub fn allows_paste(&self, text: &str) -> bool {
+        match self {
+            TerminalEngine::ZetTerm => {
+                let _ = text;
+                true
+            }
+            #[cfg(feature = "ghostty-vt")]
+            TerminalEngine::Ghostty(_) => !text.contains(['\n', '\r']),
+        }
+    }
     /// Terminal-mode-dependent input state must come from the authority.
     /// Ghostty mode deliberately disables mode-sensitive legacy input until
     /// the corresponding Ghostty queries are implemented.
@@ -395,6 +407,9 @@ mod tests {
         let engine = init_ghostty_with(|| GhosttyTerminal::new(80, 24)).unwrap();
         let observer = Terminal::new(80, 24);
         assert!(!engine.bracketed_paste(&observer));
+        assert!(engine.allows_paste("single line"));
+        assert!(!engine.allows_paste("one\ntwo"));
+        assert!(!engine.allows_paste("one\rtwo"));
         assert!(engine.mouse_state(&observer).is_none());
         assert!(!engine.alt_active(&observer));
     }
