@@ -212,7 +212,7 @@ impl TerminalEngine {
             #[cfg(feature = "ghostty-vt")]
             TerminalEngine::Ghostty(ghostty) => {
                 if text.contains(['\n', '\r']) {
-                    ghostty.bracketed_paste_mode()
+                    ghostty.try_bracketed_paste_mode().unwrap_or(false)
                 } else {
                     true
                 }
@@ -234,6 +234,31 @@ impl TerminalEngine {
         }
     }
 
+    /// Produce the authoritative paste bytes for this engine, or `Ok(None)`
+    /// when multiline paste must be rejected because authoritative mode 2004
+    /// is off. Any mode-query or paste-encoder error is returned so callers
+    /// fail closed instead of guessing a bracketed state.
+    #[cfg(feature = "ghostty-vt")]
+    pub fn try_paste(
+        &self,
+        text: &str,
+        observer: &Terminal,
+    ) -> Result<Option<Vec<u8>>, crate::ghostty::GhosttyError> {
+        match self {
+            TerminalEngine::ZetTerm => Ok(Some(zet_gpu::input::paste_wrapped(
+                text,
+                observer.bracketed_paste(),
+            ))),
+            TerminalEngine::Ghostty(ghostty) => {
+                let bracketed = ghostty.try_bracketed_paste_mode()?;
+                if text.contains(['\n', '\r']) && !bracketed {
+                    return Ok(None);
+                }
+                ghostty.paste_encode(text, bracketed).map(Some)
+            }
+        }
+    }
+
     pub fn bracketed_paste(&self, observer: &Terminal) -> bool {
         match self {
             TerminalEngine::ZetTerm => observer.bracketed_paste(),
@@ -248,15 +273,17 @@ impl TerminalEngine {
     pub fn encode_key(
         &mut self,
         logical: &winit::keyboard::Key,
+        physical: &winit::keyboard::PhysicalKey,
         text: Option<&str>,
         pressed: bool,
         repeat: bool,
         mods: &winit::keyboard::ModifiersState,
     ) -> Result<crate::ghostty::KeyEncodeOutcome, crate::ghostty::GhosttyError> {
+        let _ = logical;
         match self {
             TerminalEngine::ZetTerm => Ok(crate::ghostty::KeyEncodeOutcome::NoOutput),
             TerminalEngine::Ghostty(ghostty) => {
-                ghostty.encode_key(logical, text, pressed, repeat, mods)
+                ghostty.encode_key(physical, text, pressed, repeat, mods)
             }
         }
     }
@@ -459,5 +486,195 @@ mod tests {
         let err = engine.resize(0, 24).unwrap_err();
         assert!(matches!(err, EngineError::Runtime(_)), "{err:?}");
         assert!(err.to_string().contains("no silent fallback"), "{err}");
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn ghostty_key_encoding_uses_physical_identity_and_no_legacy_fallback() {
+        use crate::ghostty::KeyEncodeOutcome;
+        use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, NativeKeyCode, PhysicalKey};
+
+        let mut engine = init_ghostty_with(|| GhosttyTerminal::new(80, 24)).unwrap();
+        let mods = ModifiersState::empty();
+
+        // Logical says F1, physical says A, text is "a": physical/text win.
+        let out = engine
+            .encode_key(
+                &Key::Named(NamedKey::F1),
+                &PhysicalKey::Code(KeyCode::KeyA),
+                Some("a"),
+                true,
+                false,
+                &mods,
+            )
+            .unwrap();
+        assert_eq!(out, KeyEncodeOutcome::Encoded(b"a".to_vec()));
+
+        // Logical says A with no text, physical says F13: F13 bytes.
+        let out = engine
+            .encode_key(
+                &Key::Character("a".into()),
+                &PhysicalKey::Code(KeyCode::F13),
+                None,
+                true,
+                false,
+                &mods,
+            )
+            .unwrap();
+        assert_eq!(
+            out,
+            KeyEncodeOutcome::Encoded(vec![0x1b, b'[', b'2', b'5', b'~'])
+        );
+
+        // Unknown physical key + logical Enter + no text: no bytes, never
+        // the legacy translator's carriage return.
+        let unknown = PhysicalKey::Unidentified(NativeKeyCode::Unidentified);
+        let logical_enter = Key::Named(NamedKey::Enter);
+        let out = engine
+            .encode_key(&logical_enter, &unknown, None, true, false, &mods)
+            .unwrap();
+        assert_eq!(out, KeyEncodeOutcome::NoOutput);
+        assert_eq!(
+            zet_gpu::input::translate(&logical_enter, None, true, &mods),
+            Some(b"\r".to_vec())
+        );
+
+        // Unknown physical + valid Unicode text is still sent as text.
+        let out = engine
+            .encode_key(&logical_enter, &unknown, Some("é"), true, false, &mods)
+            .unwrap();
+        assert_eq!(out, KeyEncodeOutcome::Encoded("é".as_bytes().to_vec()));
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn ghostty_key_bytes_are_ordered_without_duplicates_or_errors() {
+        use crate::ghostty::KeyEncodeOutcome;
+        use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
+
+        let mut engine = init_ghostty_with(|| GhosttyTerminal::new(80, 24)).unwrap();
+        let mods = ModifiersState::empty();
+        let mut bytes = Vec::new();
+        let sequence = [
+            (
+                PhysicalKey::Code(KeyCode::F13),
+                Key::Character("a".into()),
+                None,
+            ),
+            (
+                PhysicalKey::Code(KeyCode::KeyA),
+                Key::Named(NamedKey::F1),
+                Some("a"),
+            ),
+            (
+                PhysicalKey::Code(KeyCode::Enter),
+                Key::Character("x".into()),
+                None,
+            ),
+        ];
+        for (physical, logical, text) in sequence {
+            match engine
+                .encode_key(&logical, &physical, text, true, false, &mods)
+                .unwrap()
+            {
+                KeyEncodeOutcome::Encoded(next) => bytes.extend(next),
+                KeyEncodeOutcome::NoOutput => {}
+            }
+        }
+        let mut expected = vec![0x1b, b'[', b'2', b'5', b'~'];
+        expected.extend_from_slice(b"a\r");
+        assert_eq!(bytes, expected);
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn ghostty_multiline_paste_requires_mode_2004_and_fails_closed() {
+        use crate::ghostty::GhosttyError;
+
+        let mut engine = init_ghostty_with(|| GhosttyTerminal::new(80, 24)).unwrap();
+        let mut observer = Terminal::new(80, 24);
+
+        assert_eq!(engine.try_paste("one\ntwo", &observer).unwrap(), None);
+        assert!(!engine.allows_paste("one\ntwo"));
+        assert_eq!(
+            engine.try_paste("single", &observer).unwrap(),
+            Some(b"single".to_vec())
+        );
+        assert_eq!(
+            engine.try_paste("one\rtwo", &observer).unwrap(),
+            None,
+            "CR-only multiline paste is rejected while bracketed mode is off"
+        );
+
+        engine.feed(b"\x1b[?2004h", &mut observer).unwrap();
+        assert!(engine.allows_paste("one\ntwo"));
+        let mut expected = vec![0x1b, b'[', b'2', b'0', b'0', b'~'];
+        expected.extend_from_slice(b"one\ntwo");
+        expected.extend_from_slice(b"\x1b[201~");
+        assert_eq!(
+            engine.try_paste("one\ntwo", &observer).unwrap(),
+            Some(expected)
+        );
+        assert!(
+            observer.drain_responses().is_empty(),
+            "observer is never the paste authority"
+        );
+
+        if let TerminalEngine::Ghostty(ghostty) = &engine {
+            ghostty.fail_next_mode_query();
+        }
+        let err = engine.try_paste("single", &observer).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                GhosttyError::Result {
+                    op: "ghostty_terminal_get(mode)",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        if let TerminalEngine::Ghostty(ghostty) = &engine {
+            ghostty.fail_next_mode_query();
+        }
+        assert!(
+            !engine.allows_paste("one\ntwo"),
+            "mode query error fails closed for multiline paste"
+        );
+        if let TerminalEngine::Ghostty(ghostty) = &engine {
+            ghostty.fail_next_paste_encode();
+        }
+        let err = engine.try_paste("single", &observer).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                GhosttyError::Result {
+                    op: "ghostty_paste_encode",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn default_engine_keeps_legacy_paste_and_returns_no_ghostty_key_bytes() {
+        let engine = TerminalEngine::init(EngineKind::ZetTerm).unwrap();
+        let mut observer = Terminal::new(80, 24);
+        assert!(engine.allows_paste("one\ntwo"));
+        assert_eq!(
+            engine.try_paste("one\ntwo", &observer).unwrap(),
+            Some(b"one\rtwo".to_vec())
+        );
+        observer.feed(b"\x1b[?2004h");
+        let mut expected = vec![0x1b, b'[', b'2', b'0', b'0', b'~'];
+        expected.extend_from_slice(b"one\rtwo");
+        expected.extend_from_slice(b"\x1b[201~");
+        assert_eq!(
+            engine.try_paste("one\ntwo", &observer).unwrap(),
+            Some(expected)
+        );
+        assert!(engine.mouse_state(&observer).is_some());
     }
 }

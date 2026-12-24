@@ -634,6 +634,81 @@ fn shell_cwd(session: &Option<Session>) -> String {
     String::new()
 }
 
+/// Emergency Ctrl+C classification for the agent-busy PTY input lock.
+///
+/// Only a pressed Ctrl+C without Shift/Alt/Super may reach the active encoder.
+/// Ghostty requires both physical `KeyC` and logical `c`; an unidentified or
+/// mismatched physical key never authorizes (it is not inferred from the
+/// logical key). Keyboard layouts where the C key does not produce logical `c`
+/// are therefore not recognized as emergency Ctrl+C in Ghostty mode.
+fn is_busy_emergency_ctrl_c(
+    ghostty_mode: bool,
+    physical: &winit::keyboard::PhysicalKey,
+    logical: &Key,
+    pressed: bool,
+    mods: &ModifiersState,
+) -> bool {
+    if !pressed || !mods.contains(ModifiersState::CONTROL) {
+        return false;
+    }
+    if mods.intersects(ModifiersState::SHIFT | ModifiersState::ALT | ModifiersState::SUPER) {
+        return false;
+    }
+    if !matches!(logical, Key::Character(s) if s.eq_ignore_ascii_case("c")) {
+        return false;
+    }
+    if ghostty_mode {
+        matches!(
+            physical,
+            winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyC)
+        )
+    } else {
+        true
+    }
+}
+
+/// Encode one winit key event through the tab's engine.
+///
+/// In Ghostty mode the pinned key encoder is the sole authority: an encoder
+/// failure yields no bytes and is never replaced by the legacy translator.
+/// `zet-term` keeps the historical shared translator unchanged.
+fn encode_pty_key(
+    engine: &mut TerminalEngine,
+    physical: &winit::keyboard::PhysicalKey,
+    logical: &winit::keyboard::Key,
+    text: Option<&str>,
+    pressed: bool,
+    repeat: bool,
+    mods: &winit::keyboard::ModifiersState,
+) -> Option<Vec<u8>> {
+    #[cfg(feature = "ghostty-vt")]
+    {
+        if engine.is_ghostty() {
+            return match engine.encode_key(logical, physical, text, pressed, repeat, mods) {
+                Ok(crate::ghostty::KeyEncodeOutcome::Encoded(bytes)) => Some(bytes),
+                Ok(crate::ghostty::KeyEncodeOutcome::NoOutput) => None,
+                Err(e) => {
+                    eprintln!("zet: ghostty key encode error: {e}");
+                    None
+                }
+            };
+        }
+    }
+    #[cfg(not(feature = "ghostty-vt"))]
+    let _ = (engine, physical, repeat);
+    translate(logical, text, pressed, mods)
+}
+
+/// Legacy `zet-term` path rewrites DEL to the PTY line discipline's erase
+/// character. Ghostty mode sends Ghostty-encoded bytes unchanged, as required
+/// by the single keyboard-encoding authority contract.
+fn apply_erase_character(ghostty_mode: bool, mut bytes: Vec<u8>, erase: u8) -> Vec<u8> {
+    if !ghostty_mode && bytes == [0x7f] {
+        bytes = vec![erase];
+    }
+    bytes
+}
+
 impl App {
     fn pump(&mut self) {
         // Every tab drains PTY bytes + records blocks (a background tab
@@ -1209,45 +1284,37 @@ impl App {
         if text.is_empty() {
             return;
         }
-        let paste_allowed = {
-            let tab = &self.tabs[self.active];
-            tab.engine.allows_paste(&text)
-        };
-        if !paste_allowed {
-            self.tabs[self.active].ghost.notify(
-                input,
-                "multiline paste is disabled in Ghostty mode until authoritative bracketed-paste state is available".to_string(),
-            );
-            return;
-        }
-        let bracketed = {
-            let tab = &self.tabs[self.active];
-            tab.engine.bracketed_paste(&tab.term)
-        };
+        #[cfg(feature = "ghostty-vt")]
         let bytes = {
-            #[cfg(feature = "ghostty-vt")]
-            {
-                if self.tabs[self.active].engine.is_ghostty() {
-                    match self.tabs[self.active].engine.paste_encode(&text, bracketed) {
-                        Ok(b) => b,
-                        Err(e) => {
-                            self.tabs[self.active]
-                                .ghost
-                                .notify(input, format!("(paste failed: {e})"));
-                            return;
-                        }
-                    }
-                } else {
-                    zet_gpu::input::paste_wrapped(&text, bracketed)
+            let tab = &self.tabs[self.active];
+            match tab.engine.try_paste(&text, &tab.term) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => {
+                    self.tabs[self.active].ghost.notify(
+                        input,
+                        "multiline paste is disabled in Ghostty mode until authoritative bracketed-paste state is available".to_string(),
+                    );
+                    return;
+                }
+                Err(e) => {
+                    self.tabs[self.active]
+                        .ghost
+                        .notify(input, format!("(paste failed: {e})"));
+                    return;
                 }
             }
-            #[cfg(not(feature = "ghostty-vt"))]
-            {
-                zet_gpu::input::paste_wrapped(&text, bracketed)
-            }
+        };
+        #[cfg(not(feature = "ghostty-vt"))]
+        let bytes = {
+            let tab = &self.tabs[self.active];
+            zet_gpu::input::paste_wrapped(&text, tab.term.bracketed_paste())
         };
         if let Some(s) = &mut self.tabs[self.active].session {
-            let _ = s.write_all(&bytes);
+            if let Err(e) = s.write_all(&bytes) {
+                self.tabs[self.active]
+                    .ghost
+                    .notify(input, format!("(paste failed: {e})"));
+            }
         }
     }
 
@@ -5901,11 +5968,39 @@ impl App {
         }
     }
 
+    /// Compatibility entry for callers/tests that only have logical keys.
+    /// The real window event path always calls [`Self::handle_key_event`]
+    /// with winit's physical key, repeat bit and current modifiers.
+    #[cfg(test)]
     pub fn handle_key_parts(
         &mut self,
         logical: winit::keyboard::Key,
         text: Option<&str>,
         pressed: bool,
+        mods: winit::keyboard::ModifiersState,
+        event_loop: Option<&ActiveEventLoop>,
+    ) {
+        self.handle_key_event(
+            winit::keyboard::PhysicalKey::Unidentified(
+                winit::keyboard::NativeKeyCode::Unidentified,
+            ),
+            logical,
+            text,
+            pressed,
+            self.key_repeat,
+            mods,
+            event_loop,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_key_event(
+        &mut self,
+        physical: winit::keyboard::PhysicalKey,
+        logical: winit::keyboard::Key,
+        text: Option<&str>,
+        pressed: bool,
+        repeat: bool,
         mods: winit::keyboard::ModifiersState,
         event_loop: Option<&ActiveEventLoop>,
     ) {
@@ -6176,10 +6271,21 @@ impl App {
                 self.select_all();
                 return;
             }
-            if let Some(bytes) = translate(&logical, text, pressed, &mods) {
-                if bytes == [0x03] {
+            let ghostty_mode = self.tabs[self.active].engine.is_ghostty();
+            if is_busy_emergency_ctrl_c(ghostty_mode, &physical, &logical, pressed, &mods) {
+                if let Some(bytes) = encode_pty_key(
+                    &mut self.tabs[self.active].engine,
+                    &physical,
+                    &logical,
+                    text,
+                    pressed,
+                    repeat,
+                    &mods,
+                ) {
                     if let Some(s) = &mut self.tabs[self.active].session {
-                        let _ = s.write_all(&bytes);
+                        if let Err(e) = s.write_all(&bytes) {
+                            eprintln!("zet: PTY input write failed: {e}");
+                        }
                     }
                 }
             }
@@ -6383,44 +6489,28 @@ impl App {
         if is_enter && self.tabs[self.active].nl_rx.is_some() {
             return;
         }
-        let bytes_opt: Option<Vec<u8>> = {
-            #[cfg(feature = "ghostty-vt")]
-            {
-                if self.tabs[self.active].engine.is_ghostty() {
-                    match self.tabs[self.active].engine.encode_key(
-                        &logical,
-                        text,
-                        pressed,
-                        self.key_repeat,
-                        &mods,
-                    ) {
-                        Ok(crate::ghostty::KeyEncodeOutcome::Encoded(b)) => Some(b),
-                        Ok(crate::ghostty::KeyEncodeOutcome::NoOutput) => None,
-                        Err(e) => {
-                            eprintln!("zet: ghostty key encode error: {e}");
-                            None
-                        }
-                    }
-                } else {
-                    translate(&logical, text, pressed, &mods)
-                }
-            }
-            #[cfg(not(feature = "ghostty-vt"))]
-            {
-                translate(&logical, text, pressed, &mods)
-            }
-        };
-        if let Some(mut bytes) = bytes_opt {
+        let ghostty_mode = self.tabs[self.active].engine.is_ghostty();
+        let bytes_opt = encode_pty_key(
+            &mut self.tabs[self.active].engine,
+            &physical,
+            &logical,
+            text,
+            pressed,
+            repeat,
+            &mods,
+        );
+        if let Some(bytes) = bytes_opt {
             // Typing clears the mouse selection.
             if pressed {
                 self.tabs[self.active].selection = None;
             }
-            // Send exactly what the line discipline erases with.
-            if bytes == [0x7f] {
-                bytes = vec![self.tabs[self.active].erase];
-            }
+            // zet-term keeps its line-discipline erase substitution; Ghostty
+            // bytes are the sole encoding authority and are sent unchanged.
+            let bytes = apply_erase_character(ghostty_mode, bytes, self.tabs[self.active].erase);
             if let Some(s) = &mut self.tabs[self.active].session {
-                let _ = s.write_all(&bytes);
+                if let Err(e) = s.write_all(&bytes) {
+                    eprintln!("zet: PTY input write failed: {e}");
+                }
             }
             // Settle-probe stamps (ZET_PERF=1 only): Enter on a
             // non-empty line starts the clock; Ctrl+C voids it
@@ -6564,10 +6654,12 @@ impl ApplicationHandler for App {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 self.key_repeat = event.repeat;
-                self.handle_key_parts(
+                self.handle_key_event(
+                    event.physical_key,
                     event.logical_key.clone(),
                     event.text.as_deref(),
                     event.state == ElementState::Pressed,
+                    event.repeat,
                     self.mods,
                     Some(event_loop),
                 );
@@ -9695,6 +9787,489 @@ mod layout_fit_tests {
         assert_eq!(app.agent_observations.recorded_delivery_incomplete(), 1);
         drop(tx);
     }
+
+    const PTY_SENTINEL: &[u8] = b"\x1b]9999;ZET-END\x07";
+
+    /// A real PTY whose child echoes raw input back, then exits only after the
+    /// test sends `PTY_SENTINEL`. Capturing the reader to EOF proves the exact
+    /// complete byte stream (no unobserved trailing writes).
+    struct PtyProbe {
+        output: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        reader: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl PtyProbe {
+        fn spawn() -> (zet_pty::Session, Self) {
+            let mut session = zet_pty::Session::spawn(
+                "sh",
+                &["-c", "stty raw -echo; printf READY; exec cat"],
+                80,
+                24,
+            )
+            .unwrap();
+            let mut reader = session.clone_reader().unwrap();
+            let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink = std::sync::Arc::clone(&output);
+            let handle = std::thread::spawn(move || {
+                let mut buf = [0u8; 256];
+                loop {
+                    match std::io::Read::read(&mut *reader, &mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => sink.lock().unwrap().extend_from_slice(&buf[..n]),
+                    }
+                }
+            });
+            let start = std::time::Instant::now();
+            loop {
+                if output.lock().unwrap().starts_with(b"READY") {
+                    break;
+                }
+                if start.elapsed() > std::time::Duration::from_secs(3) {
+                    session.shutdown();
+                    let _ = handle.join();
+                    panic!(
+                        "capture shell did not become ready: {:?}",
+                        output.lock().unwrap()
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            (
+                session,
+                Self {
+                    output,
+                    reader: Some(handle),
+                },
+            )
+        }
+
+        fn finish(mut self, session: &mut zet_pty::Session) -> Vec<u8> {
+            session.write_all(PTY_SENTINEL).unwrap();
+            let start = std::time::Instant::now();
+            loop {
+                let echoed = {
+                    let out = self.output.lock().unwrap();
+                    out.windows(PTY_SENTINEL.len()).any(|w| w == PTY_SENTINEL)
+                };
+                if echoed {
+                    break;
+                }
+                if start.elapsed() > std::time::Duration::from_secs(3) {
+                    session.shutdown();
+                    if let Some(h) = self.reader.take() {
+                        let _ = h.join();
+                    }
+                    panic!(
+                        "PTY sentinel was not echoed: {:?}",
+                        self.output.lock().unwrap()
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            session.shutdown();
+            if let Some(h) = self.reader.take() {
+                h.join().unwrap();
+            }
+            let out = self.output.lock().unwrap().clone();
+            let rest = out
+                .strip_prefix(b"READY")
+                .unwrap_or_else(|| panic!("capture missing READY: {out:?}"));
+            rest.strip_suffix(PTY_SENTINEL)
+                .unwrap_or_else(|| panic!("capture missing sentinel suffix: {out:?}"))
+                .to_vec()
+        }
+    }
+
+    fn busy_app_with_pty(engine: super::TerminalEngine, session: zet_pty::Session) -> App {
+        let mut app = make_test_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+        );
+        let mut tab = make_test_tab();
+        tab.session = Some(session);
+        tab.engine = engine;
+        tab.agent_busy = true;
+        app.tabs = vec![tab];
+        app.active = 0;
+        app.focus = super::Focus::Terminal;
+        app
+    }
+
+    fn send_busy_ctrl_c(app: &mut App) {
+        app.handle_key_event(
+            winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyC),
+            winit::keyboard::Key::Character("c".into()),
+            Some("c"),
+            true,
+            false,
+            winit::keyboard::ModifiersState::CONTROL,
+            None,
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    fn ghostty_kitty_engine() -> super::TerminalEngine {
+        let mut engine = super::TerminalEngine::init(super::EngineKind::Ghostty).unwrap();
+        let mut observer = zet_term::Terminal::new(80, 24);
+        engine.feed(b"\x1b[>3u", &mut observer).unwrap();
+        engine
+    }
+
+    #[test]
+    fn busy_legacy_ctrl_c_writes_exact_etx_once_to_real_pty() {
+        let engine = super::TerminalEngine::init(super::EngineKind::ZetTerm).unwrap();
+        let (session, probe) = PtyProbe::spawn();
+        let mut app = busy_app_with_pty(engine, session);
+
+        send_busy_ctrl_c(&mut app);
+
+        let mut session = app.tabs[0].session.take().unwrap();
+        let captured = probe.finish(&mut session);
+        assert_eq!(
+            captured,
+            vec![0x03],
+            "legacy Ctrl+C must keep sending one exact ETX byte"
+        );
+    }
+
+    #[test]
+    fn busy_legacy_blocked_keys_write_no_bytes_to_real_pty() {
+        use winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey};
+
+        let engine = super::TerminalEngine::init(super::EngineKind::ZetTerm).unwrap();
+        let (session, probe) = PtyProbe::spawn();
+        let mut app = busy_app_with_pty(engine, session);
+        let control = ModifiersState::CONTROL;
+        let control_shift = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        let control_alt = ModifiersState::CONTROL | ModifiersState::ALT;
+        let control_super = ModifiersState::CONTROL | ModifiersState::SUPER;
+        let key_c = PhysicalKey::Code(KeyCode::KeyC);
+        let logical_c = || Key::Character("c".into());
+        let logical_a = || Key::Character("a".into());
+
+        app.handle_key_event(
+            key_c,
+            logical_c(),
+            Some("c"),
+            true,
+            false,
+            control_shift,
+            None,
+        );
+        app.handle_key_event(
+            key_c,
+            logical_c(),
+            Some("c"),
+            true,
+            false,
+            control_alt,
+            None,
+        );
+        app.handle_key_event(
+            key_c,
+            logical_c(),
+            Some("c"),
+            true,
+            false,
+            control_super,
+            None,
+        );
+        app.handle_key_event(key_c, logical_c(), Some("c"), false, false, control, None);
+        app.handle_key_event(key_c, logical_a(), Some("a"), true, false, control, None);
+        app.handle_key_event(
+            key_c,
+            logical_c(),
+            Some("c"),
+            true,
+            false,
+            ModifiersState::empty(),
+            None,
+        );
+
+        let mut session = app.tabs[0].session.take().unwrap();
+        let captured = probe.finish(&mut session);
+        assert!(
+            captured.is_empty(),
+            "legacy busy blocked keys must write no PTY bytes: {captured:?}"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn busy_ghostty_kitty_ctrl_c_writes_observed_encoding_unchanged_to_real_pty() {
+        use winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey};
+
+        let mut observed_engine = ghostty_kitty_engine();
+        let observed = super::encode_pty_key(
+            &mut observed_engine,
+            &PhysicalKey::Code(KeyCode::KeyC),
+            &Key::Character("c".into()),
+            Some("c"),
+            true,
+            false,
+            &ModifiersState::CONTROL,
+        )
+        .expect("pinned Kitty-mode Ctrl+C must produce an encoding");
+        assert!(
+            !observed.is_empty(),
+            "pinned Kitty-mode Ctrl+C encoding must not be empty"
+        );
+        assert_ne!(
+            observed,
+            vec![0x03],
+            "this test requires the pinned non-ETX Kitty encoding: {observed:?}"
+        );
+
+        let (session, probe) = PtyProbe::spawn();
+        let mut app = busy_app_with_pty(ghostty_kitty_engine(), session);
+        send_busy_ctrl_c(&mut app);
+
+        let mut session = app.tabs[0].session.take().unwrap();
+        let captured = probe.finish(&mut session);
+        assert_eq!(
+            captured, observed,
+            "busy Ctrl+C must write the authority encoder bytes unchanged exactly once"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn busy_ghostty_default_mode_ctrl_c_keeps_etx_to_real_pty() {
+        let engine = super::TerminalEngine::init(super::EngineKind::Ghostty).unwrap();
+        let (session, probe) = PtyProbe::spawn();
+        let mut app = busy_app_with_pty(engine, session);
+
+        send_busy_ctrl_c(&mut app);
+
+        let mut session = app.tabs[0].session.take().unwrap();
+        let captured = probe.finish(&mut session);
+        assert_eq!(captured, vec![0x03]);
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn busy_ghostty_blocked_and_mismatched_keys_write_no_bytes_to_real_pty() {
+        use winit::keyboard::{Key, KeyCode, ModifiersState, NativeKeyCode, PhysicalKey};
+
+        let (session, probe) = PtyProbe::spawn();
+        let mut app = busy_app_with_pty(ghostty_kitty_engine(), session);
+        let control = ModifiersState::CONTROL;
+        let control_shift = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        let control_alt = ModifiersState::CONTROL | ModifiersState::ALT;
+        let control_super = ModifiersState::CONTROL | ModifiersState::SUPER;
+        let key_c = PhysicalKey::Code(KeyCode::KeyC);
+        let key_a = PhysicalKey::Code(KeyCode::KeyA);
+        let logical_c = || Key::Character("c".into());
+        let logical_a = || Key::Character("a".into());
+
+        // Ctrl+Shift+C is local copy, never shell input (copy precedence).
+        app.tabs[0].selection = Some(zet_gpu::selection::Selection::new((0, 0), (0, 0)));
+        app.handle_key_event(
+            key_c,
+            logical_c(),
+            Some("c"),
+            true,
+            false,
+            control_shift,
+            None,
+        );
+        assert!(app.tabs[0].selection.is_some());
+
+        // Shift/Alt/Super variants and release never authorize or write.
+        app.handle_key_event(
+            key_c,
+            logical_c(),
+            Some("c"),
+            true,
+            false,
+            control_alt,
+            None,
+        );
+        app.handle_key_event(
+            key_c,
+            logical_c(),
+            Some("c"),
+            true,
+            false,
+            control_super,
+            None,
+        );
+        app.handle_key_event(key_c, logical_c(), Some("c"), false, false, control, None);
+
+        // Other keys, mismatched physical/logical identities, and an
+        // unidentified physical key never authorize (no inference).
+        app.handle_key_event(key_a, logical_a(), Some("a"), true, false, control, None);
+        app.handle_key_event(
+            key_c,
+            logical_c(),
+            Some("c"),
+            true,
+            false,
+            ModifiersState::empty(),
+            None,
+        );
+        app.handle_key_event(key_a, logical_c(), Some("c"), true, false, control, None);
+        app.handle_key_event(key_c, logical_a(), Some("a"), true, false, control, None);
+        app.handle_key_event(
+            PhysicalKey::Unidentified(NativeKeyCode::Unidentified),
+            logical_c(),
+            Some("c"),
+            true,
+            false,
+            control,
+            None,
+        );
+
+        // Kitty-mode NoOutput cases: no text and C0 text filtered by valid_key_text.
+        app.handle_key_event(key_c, logical_c(), None, true, false, control, None);
+        app.handle_key_event(key_c, logical_c(), Some("\x03"), true, false, control, None);
+
+        let mut session = app.tabs[0].session.take().unwrap();
+        let captured = probe.finish(&mut session);
+        assert!(
+            captured.is_empty(),
+            "blocked/mismatched/NoOutput busy keys must write no PTY bytes: {captured:?}"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn busy_ghostty_encoding_error_writes_no_bytes_and_no_synthesized_etx() {
+        let (session, probe) = PtyProbe::spawn();
+        let mut app = busy_app_with_pty(ghostty_kitty_engine(), session);
+        match &mut app.tabs[0].engine {
+            super::TerminalEngine::Ghostty(ghostty) => ghostty.fail_next_key_after_new(),
+            _ => panic!("expected Ghostty engine"),
+        }
+
+        send_busy_ctrl_c(&mut app);
+
+        let mut session = app.tabs[0].session.take().unwrap();
+        let captured = probe.finish(&mut session);
+        assert!(
+            captured.is_empty(),
+            "encoder failure must fail closed with no fallback ETX: {captured:?}"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn busy_ghostty_missing_session_fails_closed_without_panic() {
+        let mut app = make_test_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+        );
+        let mut tab = make_test_tab();
+        tab.engine = ghostty_kitty_engine();
+        tab.agent_busy = true;
+        app.tabs = vec![tab];
+
+        send_busy_ctrl_c(&mut app);
+        assert!(app.tabs[0].session.is_none());
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn busy_ghostty_mission_input_and_panel_focus_keep_ownership() {
+        use winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey};
+
+        // Mission editor owns the keyboard: Ctrl+C cancels input, never PTY.
+        let (session, probe) = PtyProbe::spawn();
+        let mut app = busy_app_with_pty(ghostty_kitty_engine(), session);
+        app.mission.input = Some("draft".to_string());
+        send_busy_ctrl_c(&mut app);
+        assert!(app.mission.input.is_none());
+        let mut session = app.tabs[0].session.take().unwrap();
+        let captured = probe.finish(&mut session);
+        assert!(
+            captured.is_empty(),
+            "mission editor Ctrl+C must not reach the PTY: {captured:?}"
+        );
+
+        // Panel focus owns ordinary keys; its Ctrl+C route back to the
+        // terminal still reaches the busy emergency path.
+        let mut observed_engine = ghostty_kitty_engine();
+        let observed = super::encode_pty_key(
+            &mut observed_engine,
+            &PhysicalKey::Code(KeyCode::KeyC),
+            &Key::Character("c".into()),
+            Some("c"),
+            true,
+            false,
+            &ModifiersState::CONTROL,
+        )
+        .unwrap();
+
+        let (session, probe) = PtyProbe::spawn();
+        let mut app = busy_app_with_pty(ghostty_kitty_engine(), session);
+        app.focus = super::Focus::Inspector;
+        app.handle_key_event(
+            PhysicalKey::Code(KeyCode::KeyA),
+            Key::Character("a".into()),
+            Some("a"),
+            true,
+            false,
+            ModifiersState::empty(),
+            None,
+        );
+        assert_eq!(app.focus, super::Focus::Inspector);
+        send_busy_ctrl_c(&mut app);
+        assert_eq!(app.focus, super::Focus::Terminal);
+        let mut session = app.tabs[0].session.take().unwrap();
+        let captured = probe.finish(&mut session);
+        assert_eq!(captured, observed);
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn ghostty_key_path_writes_exact_bytes_to_real_pty_once_in_order() {
+        use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
+
+        let mut app = make_test_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+        );
+        let (session, probe) = PtyProbe::spawn();
+        let mut tab = make_test_tab();
+        tab.session = Some(session);
+        tab.engine = super::TerminalEngine::init(super::EngineKind::Ghostty).unwrap();
+        app.tabs = vec![tab];
+        app.active = 0;
+
+        let mods = ModifiersState::empty();
+        // F13 must produce Ghostty's CSI 25~ (legacy translate would drop it);
+        // KeyA then produces 'a'. Logical keys deliberately disagree with the
+        // physical keys to prove physical identity is the authority.
+        app.handle_key_event(
+            PhysicalKey::Code(KeyCode::F13),
+            Key::Character("a".into()),
+            None,
+            true,
+            false,
+            mods,
+            None,
+        );
+        app.handle_key_event(
+            PhysicalKey::Code(KeyCode::KeyA),
+            Key::Named(NamedKey::F1),
+            Some("a"),
+            true,
+            false,
+            mods,
+            None,
+        );
+
+        let mut session = app.tabs[0].session.take().unwrap();
+        let captured = probe.finish(&mut session);
+        assert_eq!(
+            captured,
+            b"\x1b[25~a".to_vec(),
+            "complete PTY stream to EOF must be exactly one ordered write"
+        );
+    }
 }
 
 #[test]
@@ -11214,5 +11789,99 @@ mod p4a3_r3_acceptance {
     fn mission_display_strips_control_sequences() {
         assert_eq!(App::mission_safe_text("a\u{001b}[31mb"), "a[31mb");
         assert_eq!(App::mission_safe_text("plain UTF-8 ✓"), "plain UTF-8 ✓");
+    }
+}
+
+#[cfg(all(test, feature = "ghostty-vt"))]
+mod s2a_window_tests {
+    use super::{apply_erase_character, encode_pty_key};
+    use crate::terminal_engine::{EngineKind, TerminalEngine};
+    use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, NativeKeyCode, PhysicalKey};
+
+    fn key(code: KeyCode) -> PhysicalKey {
+        PhysicalKey::Code(code)
+    }
+
+    #[test]
+    fn legacy_engine_keeps_translate_and_erase_substitution() {
+        let mut engine = TerminalEngine::init(EngineKind::ZetTerm).unwrap();
+        let empty = ModifiersState::empty();
+        let enter = encode_pty_key(
+            &mut engine,
+            &PhysicalKey::Unidentified(NativeKeyCode::Unidentified),
+            &Key::Named(NamedKey::Enter),
+            None,
+            true,
+            false,
+            &empty,
+        );
+        assert_eq!(enter, Some(b"\r".to_vec()));
+
+        let backspace = encode_pty_key(
+            &mut engine,
+            &key(KeyCode::Backspace),
+            &Key::Named(NamedKey::Backspace),
+            Some("\x7f"),
+            true,
+            false,
+            &empty,
+        );
+        assert_eq!(backspace, Some(vec![0x7f]));
+        let rewritten = apply_erase_character(engine.is_ghostty(), backspace.unwrap(), 0x08);
+        assert_eq!(rewritten, vec![0x08]);
+    }
+
+    #[test]
+    fn ghostty_bytes_survive_erase_rewrite_unchanged() {
+        let mut engine = TerminalEngine::init(EngineKind::Ghostty).unwrap();
+        let empty = ModifiersState::empty();
+        let backspace = encode_pty_key(
+            &mut engine,
+            &key(KeyCode::Backspace),
+            &Key::Character("x".into()),
+            None,
+            true,
+            false,
+            &empty,
+        );
+        assert_eq!(backspace, Some(vec![0x7f]));
+        let kept = apply_erase_character(engine.is_ghostty(), backspace.unwrap(), 0x08);
+        assert_eq!(kept, vec![0x7f], "Ghostty-encoded bytes are authoritative");
+    }
+
+    #[test]
+    fn ghostty_engine_never_uses_legacy_fallback_for_unknown_or_mapped_keys() {
+        let mut engine = TerminalEngine::init(EngineKind::Ghostty).unwrap();
+        let empty = ModifiersState::empty();
+        let unknown = PhysicalKey::Unidentified(NativeKeyCode::Unidentified);
+        let enter = Key::Named(NamedKey::Enter);
+        assert_eq!(
+            encode_pty_key(&mut engine, &unknown, &enter, None, true, false, &empty),
+            None,
+            "unknown physical Enter must not fall back to legacy carriage return"
+        );
+        assert_eq!(
+            zet_gpu::input::translate(&enter, None, true, &empty),
+            Some(b"\r".to_vec())
+        );
+
+        let f13 = encode_pty_key(
+            &mut engine,
+            &key(KeyCode::F13),
+            &Key::Character("a".into()),
+            None,
+            true,
+            false,
+            &empty,
+        );
+        assert_eq!(
+            f13,
+            Some(vec![0x1b, b'[', b'2', b'5', b'~']),
+            "physical F13 bytes come from Ghostty, not legacy translation"
+        );
+        assert_eq!(
+            zet_gpu::input::translate(&Key::Character("a".into()), None, true, &empty),
+            None
+        );
     }
 }

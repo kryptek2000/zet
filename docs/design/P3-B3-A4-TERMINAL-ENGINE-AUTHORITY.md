@@ -48,7 +48,7 @@ markers and row text from it. That observer may not talk back.
 | Rendered frame | `zet-term` grid | Ghostty render state |
 | Recorder, shell state | `zet-term` | `zet-term` observer (same bytes) |
 | Text selection, search, scrollback view | `zet-term` | legacy state; **not rendered** (documented limitation) |
-| Mode-sensitive paste/mouse input | `zet-term` | single-line paste only; multiline paste fails closed and wheel reports are disabled until Ghostty mode queries exist |
+| Mode-sensitive paste/mouse input | `zet-term` | paste via `ghostty_paste_encode`; multiline requires authoritative mode 2004; query/API errors fail closed; wheel reports remain disabled |
 | Welcome identity | planned from the grid | disabled (it would decorate the wrong surface) |
 
 If the authoritative engine fails at runtime (resize refused, render-state
@@ -80,6 +80,57 @@ The `#[repr(C)]` mirrors carry compile-time size/alignment assertions
 enum name and value it mirrors.
 
 Frame validity: `cols * rows` is computed with `checked_mul`; a zero dimension is an error; the cell buffer is exactly `cols * rows`; every expected row and column must be yielded by the iterators; a cursor outside the frame is an error; a cursor without valid viewport coordinates is hidden; `zet-gpu`'s `GhosttyFrame::cell`/`cursor_in_bounds` make the renderer bounds-checked even if a caller hands it a short frame.
+
+## Keyboard and paste authority (S2A)
+
+In `ghostty` mode the pinned key encoder is the sole keyboard-encoding
+authority for every PTY input path, including the agent-busy emergency Ctrl+C
+path:
+
+- The window forwards winit's physical key, logical key (for local shortcuts),
+  text, pressed/repeat action, and the genuinely available
+  `ModifiersState` bits (SHIFT, CTRL, ALT, SUPER). It never infers a physical
+  key from the logical key. Only valid winit text is passed to
+  `ghostty_key_event_set_utf8`; C0 controls, DEL, and platform function-key
+  PUA text (U+F700–U+F8FF) are omitted (the physical key supplies
+  Enter/Tab/Escape/Backspace semantics), and valid Unicode bytes stay borrowed
+  for the encode call. Lock, consumed-modifier, side and unshifted-codepoint
+  values are not exposed by `ModifiersState` and are never fabricated.
+- Every winit `KeyCode` with a direct counterpart in the pinned `GhosttyKey`
+  enum is mapped (writing-system/international keys, keypad keys, F1–F25,
+  left/right modifiers, media keys, copy/cut/paste). Unknown or unmapped
+  physical keys map to `GHOSTTY_KEY_UNIDENTIFIED`; with valid text they encode
+  text only, and with no valid text they produce no output. There is no legacy
+  translator fallback after a Ghostty authority decision or FFI error.
+- Winit 0.30.13 exposes no distinct physical code for Ghostty's keypad
+  navigation keys (`NUMPAD_UP`/`DOWN`/`LEFT`/`RIGHT`/`BEGIN`/`HOME`/`END`/
+  `INSERT`/`DELETE`/`PAGE_UP`/`PAGE_DOWN`/`SEPARATOR`), nor for Ghostty's
+  `NUMPAD_HASH`/`NUMPAD_STAR`; those cannot be mapped. Winit's F26–F35,
+  `Lang1`–`Lang5`, `Hiragana`/`Katakana`, `Meta`/`Hyper`/`Turbo`/`Abort`/
+  `Resume`/`Suspend`/`Again`/`Find`/`Open`/`Props`/`Select`/`Undo` have no
+  direct Ghostty enum values and remain `UNIDENTIFIED`.
+- During agent-busy input lock only a pressed Ctrl+C without Shift/Alt/Super
+  (and with no conflicting physical/logical identity in Ghostty mode) is sent
+  through the active encoder exactly once, with the returned bytes written
+  unchanged; NoOutput, encoder errors, a missing session or a write error fail
+  closed with no synthesized ETX. Ctrl+Shift+C copy and Ctrl+Shift+A select-all
+  remain local, panel/mission focus keeps its ownership, and legacy `zet-term`
+  Ctrl+C keeps its ETX behavior. **Layout limitation:** Ghostty emergency
+  Ctrl+C requires physical `KeyC` and logical `c`, so layouts that move C or
+  remap `KeyC` do not authorize it (the physical identity is never inferred
+  from the logical key).
+- **Recorded assumption (not an owner statement):** Ghostty-encoded key bytes
+  are written to the PTY unchanged. The legacy line-discipline DEL→erase
+  substitution in `zet-term` remains only on the `zet-term` path, matching the
+  explicit "sole Ghostty keyboard encoding authority" rule.
+- The key-event handle is owned by an RAII guard and freed exactly once on
+  success, error and unwind; every setter, encoder sync and encode result is
+  checked, output length is bounded, and the mode-config mirror has compile-time
+  and runtime size/alignment checks.
+- Paste in Ghostty mode uses `ghostty_paste_encode` (framing and control-byte
+  sanitization). Multiline paste is accepted only when the authoritative mode
+  2004 query says bracketed paste is enabled; mode-query and paste-encoder
+  errors fail closed with no PTY write.
 
 ## Building the experimental engine
 
@@ -114,7 +165,10 @@ Pinned reference used for this slice:
   constant; the GPU draws with its own cell size.
 - No headless parity corpus yet; the tests cover selection, init failure,
   single authority, response routing, FFI error handling, resize, frame
-  validity, cleanup, and default behaviour.
+  validity, cleanup, default behaviour, S2A physical-key mapping and exact
+  key/paste bytes, RAII cleanup on a failure seam, negotiated modes, PUA
+  boundary filtering, busy-path emergency Ctrl+C/no-output/error/ownership
+  behavior, and real-PTY exact-stream-to-EOF checks.
 
 None of these is production-migration evidence. The engine stays opt-in and
 experimental until a separate, audited slice says otherwise.

@@ -55,6 +55,191 @@ const TERMINAL_OPT_WRITE_PTY: i32 = 2;
 const STYLE_FLAG_BOLD: u16 = 1 << 0;
 const STYLE_FLAG_INVERSE: u16 = 1 << 4;
 
+// `GhosttyTerminalOption`: DATA_MODE = 37 (terminal.h).
+const TERMINAL_DATA_MODE: i32 = 37;
+// `GHOSTTY_MODE_BRACKETED_PASTE = ghostty_mode_new(2004, false)` (modes.h).
+const GHOSTTY_MODE_BRACKETED_PASTE: u16 = 2004;
+
+// `GhosttyKeyAction` (`key/event.h`).
+const GHOSTTY_KEY_ACTION_RELEASE: i32 = 0;
+const GHOSTTY_KEY_ACTION_PRESS: i32 = 1;
+const GHOSTTY_KEY_ACTION_REPEAT: i32 = 2;
+
+// `GhosttyMods` (`key/event.h`). Only the four modifier bits winit's
+// `ModifiersState` exposes are ever set; lock, consumed and side bits are not
+// available from that type and are never fabricated.
+const GHOSTTY_MODS_SHIFT: u16 = 1 << 0;
+const GHOSTTY_MODS_CTRL: u16 = 1 << 1;
+const GHOSTTY_MODS_ALT: u16 = 1 << 2;
+const GHOSTTY_MODS_SUPER: u16 = 1 << 3;
+
+// `GhosttyKey` physical key codes (`key/event.h`). Names and values are the
+// header enum's own so the mapping can be audited against the pinned header.
+const GHOSTTY_KEY_UNIDENTIFIED: i32 = 0;
+const GHOSTTY_KEY_BACKQUOTE: i32 = 1;
+const GHOSTTY_KEY_BACKSLASH: i32 = 2;
+const GHOSTTY_KEY_BRACKET_LEFT: i32 = 3;
+const GHOSTTY_KEY_BRACKET_RIGHT: i32 = 4;
+const GHOSTTY_KEY_COMMA: i32 = 5;
+const GHOSTTY_KEY_DIGIT_0: i32 = 6;
+const GHOSTTY_KEY_DIGIT_1: i32 = 7;
+const GHOSTTY_KEY_DIGIT_2: i32 = 8;
+const GHOSTTY_KEY_DIGIT_3: i32 = 9;
+const GHOSTTY_KEY_DIGIT_4: i32 = 10;
+const GHOSTTY_KEY_DIGIT_5: i32 = 11;
+const GHOSTTY_KEY_DIGIT_6: i32 = 12;
+const GHOSTTY_KEY_DIGIT_7: i32 = 13;
+const GHOSTTY_KEY_DIGIT_8: i32 = 14;
+const GHOSTTY_KEY_DIGIT_9: i32 = 15;
+const GHOSTTY_KEY_EQUAL: i32 = 16;
+const GHOSTTY_KEY_INTL_BACKSLASH: i32 = 17;
+const GHOSTTY_KEY_INTL_RO: i32 = 18;
+const GHOSTTY_KEY_INTL_YEN: i32 = 19;
+const GHOSTTY_KEY_A: i32 = 20;
+const GHOSTTY_KEY_B: i32 = 21;
+const GHOSTTY_KEY_C: i32 = 22;
+const GHOSTTY_KEY_D: i32 = 23;
+const GHOSTTY_KEY_E: i32 = 24;
+const GHOSTTY_KEY_F: i32 = 25;
+const GHOSTTY_KEY_G: i32 = 26;
+const GHOSTTY_KEY_H: i32 = 27;
+const GHOSTTY_KEY_I: i32 = 28;
+const GHOSTTY_KEY_J: i32 = 29;
+const GHOSTTY_KEY_K: i32 = 30;
+const GHOSTTY_KEY_L: i32 = 31;
+const GHOSTTY_KEY_M: i32 = 32;
+const GHOSTTY_KEY_N: i32 = 33;
+const GHOSTTY_KEY_O: i32 = 34;
+const GHOSTTY_KEY_P: i32 = 35;
+const GHOSTTY_KEY_Q: i32 = 36;
+const GHOSTTY_KEY_R: i32 = 37;
+const GHOSTTY_KEY_S: i32 = 38;
+const GHOSTTY_KEY_T: i32 = 39;
+const GHOSTTY_KEY_U: i32 = 40;
+const GHOSTTY_KEY_V: i32 = 41;
+const GHOSTTY_KEY_W: i32 = 42;
+const GHOSTTY_KEY_X: i32 = 43;
+const GHOSTTY_KEY_Y: i32 = 44;
+const GHOSTTY_KEY_Z: i32 = 45;
+const GHOSTTY_KEY_MINUS: i32 = 46;
+const GHOSTTY_KEY_PERIOD: i32 = 47;
+const GHOSTTY_KEY_QUOTE: i32 = 48;
+const GHOSTTY_KEY_SEMICOLON: i32 = 49;
+const GHOSTTY_KEY_SLASH: i32 = 50;
+const GHOSTTY_KEY_ALT_LEFT: i32 = 51;
+const GHOSTTY_KEY_ALT_RIGHT: i32 = 52;
+const GHOSTTY_KEY_BACKSPACE: i32 = 53;
+const GHOSTTY_KEY_CAPS_LOCK: i32 = 54;
+const GHOSTTY_KEY_CONTEXT_MENU: i32 = 55;
+const GHOSTTY_KEY_CONTROL_LEFT: i32 = 56;
+const GHOSTTY_KEY_CONTROL_RIGHT: i32 = 57;
+const GHOSTTY_KEY_ENTER: i32 = 58;
+const GHOSTTY_KEY_META_LEFT: i32 = 59;
+const GHOSTTY_KEY_META_RIGHT: i32 = 60;
+const GHOSTTY_KEY_SHIFT_LEFT: i32 = 61;
+const GHOSTTY_KEY_SHIFT_RIGHT: i32 = 62;
+const GHOSTTY_KEY_SPACE: i32 = 63;
+const GHOSTTY_KEY_TAB: i32 = 64;
+const GHOSTTY_KEY_CONVERT: i32 = 65;
+const GHOSTTY_KEY_KANA_MODE: i32 = 66;
+const GHOSTTY_KEY_NON_CONVERT: i32 = 67;
+const GHOSTTY_KEY_DELETE: i32 = 68;
+const GHOSTTY_KEY_END: i32 = 69;
+const GHOSTTY_KEY_HELP: i32 = 70;
+const GHOSTTY_KEY_HOME: i32 = 71;
+const GHOSTTY_KEY_INSERT: i32 = 72;
+const GHOSTTY_KEY_PAGE_DOWN: i32 = 73;
+const GHOSTTY_KEY_PAGE_UP: i32 = 74;
+const GHOSTTY_KEY_ARROW_DOWN: i32 = 75;
+const GHOSTTY_KEY_ARROW_LEFT: i32 = 76;
+const GHOSTTY_KEY_ARROW_RIGHT: i32 = 77;
+const GHOSTTY_KEY_ARROW_UP: i32 = 78;
+const GHOSTTY_KEY_NUM_LOCK: i32 = 79;
+const GHOSTTY_KEY_NUMPAD_0: i32 = 80;
+const GHOSTTY_KEY_NUMPAD_1: i32 = 81;
+const GHOSTTY_KEY_NUMPAD_2: i32 = 82;
+const GHOSTTY_KEY_NUMPAD_3: i32 = 83;
+const GHOSTTY_KEY_NUMPAD_4: i32 = 84;
+const GHOSTTY_KEY_NUMPAD_5: i32 = 85;
+const GHOSTTY_KEY_NUMPAD_6: i32 = 86;
+const GHOSTTY_KEY_NUMPAD_7: i32 = 87;
+const GHOSTTY_KEY_NUMPAD_8: i32 = 88;
+const GHOSTTY_KEY_NUMPAD_9: i32 = 89;
+const GHOSTTY_KEY_NUMPAD_ADD: i32 = 90;
+const GHOSTTY_KEY_NUMPAD_BACKSPACE: i32 = 91;
+const GHOSTTY_KEY_NUMPAD_CLEAR: i32 = 92;
+const GHOSTTY_KEY_NUMPAD_CLEAR_ENTRY: i32 = 93;
+const GHOSTTY_KEY_NUMPAD_COMMA: i32 = 94;
+const GHOSTTY_KEY_NUMPAD_DECIMAL: i32 = 95;
+const GHOSTTY_KEY_NUMPAD_DIVIDE: i32 = 96;
+const GHOSTTY_KEY_NUMPAD_ENTER: i32 = 97;
+const GHOSTTY_KEY_NUMPAD_EQUAL: i32 = 98;
+const GHOSTTY_KEY_NUMPAD_MEMORY_ADD: i32 = 99;
+const GHOSTTY_KEY_NUMPAD_MEMORY_CLEAR: i32 = 100;
+const GHOSTTY_KEY_NUMPAD_MEMORY_RECALL: i32 = 101;
+const GHOSTTY_KEY_NUMPAD_MEMORY_STORE: i32 = 102;
+const GHOSTTY_KEY_NUMPAD_MEMORY_SUBTRACT: i32 = 103;
+const GHOSTTY_KEY_NUMPAD_MULTIPLY: i32 = 104;
+const GHOSTTY_KEY_NUMPAD_PAREN_LEFT: i32 = 105;
+const GHOSTTY_KEY_NUMPAD_PAREN_RIGHT: i32 = 106;
+const GHOSTTY_KEY_NUMPAD_SUBTRACT: i32 = 107;
+const GHOSTTY_KEY_ESCAPE: i32 = 120;
+const GHOSTTY_KEY_F1: i32 = 121;
+const GHOSTTY_KEY_F2: i32 = 122;
+const GHOSTTY_KEY_F3: i32 = 123;
+const GHOSTTY_KEY_F4: i32 = 124;
+const GHOSTTY_KEY_F5: i32 = 125;
+const GHOSTTY_KEY_F6: i32 = 126;
+const GHOSTTY_KEY_F7: i32 = 127;
+const GHOSTTY_KEY_F8: i32 = 128;
+const GHOSTTY_KEY_F9: i32 = 129;
+const GHOSTTY_KEY_F10: i32 = 130;
+const GHOSTTY_KEY_F11: i32 = 131;
+const GHOSTTY_KEY_F12: i32 = 132;
+const GHOSTTY_KEY_F13: i32 = 133;
+const GHOSTTY_KEY_F14: i32 = 134;
+const GHOSTTY_KEY_F15: i32 = 135;
+const GHOSTTY_KEY_F16: i32 = 136;
+const GHOSTTY_KEY_F17: i32 = 137;
+const GHOSTTY_KEY_F18: i32 = 138;
+const GHOSTTY_KEY_F19: i32 = 139;
+const GHOSTTY_KEY_F20: i32 = 140;
+const GHOSTTY_KEY_F21: i32 = 141;
+const GHOSTTY_KEY_F22: i32 = 142;
+const GHOSTTY_KEY_F23: i32 = 143;
+const GHOSTTY_KEY_F24: i32 = 144;
+const GHOSTTY_KEY_F25: i32 = 145;
+const GHOSTTY_KEY_FN: i32 = 146;
+const GHOSTTY_KEY_FN_LOCK: i32 = 147;
+const GHOSTTY_KEY_PRINT_SCREEN: i32 = 148;
+const GHOSTTY_KEY_SCROLL_LOCK: i32 = 149;
+const GHOSTTY_KEY_PAUSE: i32 = 150;
+const GHOSTTY_KEY_BROWSER_BACK: i32 = 151;
+const GHOSTTY_KEY_BROWSER_FAVORITES: i32 = 152;
+const GHOSTTY_KEY_BROWSER_FORWARD: i32 = 153;
+const GHOSTTY_KEY_BROWSER_HOME: i32 = 154;
+const GHOSTTY_KEY_BROWSER_REFRESH: i32 = 155;
+const GHOSTTY_KEY_BROWSER_SEARCH: i32 = 156;
+const GHOSTTY_KEY_BROWSER_STOP: i32 = 157;
+const GHOSTTY_KEY_EJECT: i32 = 158;
+const GHOSTTY_KEY_LAUNCH_APP_1: i32 = 159;
+const GHOSTTY_KEY_LAUNCH_APP_2: i32 = 160;
+const GHOSTTY_KEY_LAUNCH_MAIL: i32 = 161;
+const GHOSTTY_KEY_MEDIA_PLAY_PAUSE: i32 = 162;
+const GHOSTTY_KEY_MEDIA_SELECT: i32 = 163;
+const GHOSTTY_KEY_MEDIA_STOP: i32 = 164;
+const GHOSTTY_KEY_MEDIA_TRACK_NEXT: i32 = 165;
+const GHOSTTY_KEY_MEDIA_TRACK_PREVIOUS: i32 = 166;
+const GHOSTTY_KEY_POWER: i32 = 167;
+const GHOSTTY_KEY_SLEEP: i32 = 168;
+const GHOSTTY_KEY_AUDIO_VOLUME_DOWN: i32 = 169;
+const GHOSTTY_KEY_AUDIO_VOLUME_MUTE: i32 = 170;
+const GHOSTTY_KEY_AUDIO_VOLUME_UP: i32 = 171;
+const GHOSTTY_KEY_WAKE_UP: i32 = 172;
+const GHOSTTY_KEY_COPY: i32 = 173;
+const GHOSTTY_KEY_CUT: i32 = 174;
+const GHOSTTY_KEY_PASTE: i32 = 175;
+
 /// Result of an authoritative Ghostty key encode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyEncodeOutcome {
@@ -125,6 +310,7 @@ struct GhosttyRenderStateCursor {
 // instead of reading garbage through a mismatched struct.
 const _: () = {
     assert!(std::mem::size_of::<GhosttyTerminalModeConfig>() == 4);
+    assert!(std::mem::align_of::<GhosttyTerminalModeConfig>() == 2);
     assert!(std::mem::size_of::<GhosttyStyleColor>() == 4);
     assert!(std::mem::align_of::<GhosttyStyleColor>() == 1);
     assert!(std::mem::size_of::<GhosttyStyle>() == 16);
@@ -234,10 +420,6 @@ extern "C" {
         event: GhosttyKeyEventHandle,
         utf8: GhosttyString,
     ) -> GhosttyResult;
-    fn ghostty_key_event_set_unshifted_codepoint(
-        event: GhosttyKeyEventHandle,
-        cp: u32,
-    ) -> GhosttyResult;
     fn ghostty_key_encoder_new(
         allocator: *const c_void,
         encoder: *mut GhosttyKeyEncoderHandle,
@@ -258,6 +440,67 @@ extern "C" {
 
 type GhosttyKeyEventHandle = *mut c_void;
 type GhosttyKeyEncoderHandle = *mut c_void;
+
+/// RAII owner for one `GhosttyKeyEvent` handle.
+///
+/// Constructed only after a nonzero handle is returned; `Drop` is the single
+/// free path, so every error return and unwind frees exactly once.
+struct KeyEvent {
+    handle: GhosttyKeyEventHandle,
+}
+
+impl KeyEvent {
+    fn new() -> Result<Self, GhosttyError> {
+        let mut handle: GhosttyKeyEventHandle = std::ptr::null_mut();
+        unsafe {
+            check_result(
+                "ghostty_key_event_new",
+                ghostty_key_event_new(std::ptr::null(), &mut handle),
+            )?;
+        }
+        let handle = check_handle("ghostty_key_event_new", handle)?;
+        Ok(Self { handle })
+    }
+
+    fn handle(&self) -> GhosttyKeyEventHandle {
+        self.handle
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static KEY_EVENT_FREES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn free_key_event(handle: GhosttyKeyEventHandle) {
+    #[cfg(test)]
+    KEY_EVENT_FREES.with(|count| count.set(count.get() + 1));
+    unsafe { ghostty_key_event_free(handle) }
+}
+
+impl Drop for KeyEvent {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            free_key_event(self.handle);
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Valid winit key text for `ghostty_key_event_set_utf8`.
+///
+/// The pinned header forbids C0 controls (U+0000–U+001F), DEL (U+007F), and
+/// platform function-key PUA text (U+F700–U+F8FF); those events pass an empty
+/// string and the encoder uses the physical key. Everything else is returned
+/// as a borrow with its original Unicode bytes.
+fn valid_key_text(text: Option<&str>) -> Option<&str> {
+    text.filter(|t| {
+        !t.is_empty()
+            && !t
+                .chars()
+                .any(|c| c <= '\u{1f}' || c == '\u{7f}' || ('\u{f700}'..='\u{f8ff}').contains(&c))
+    })
+}
 
 #[repr(C)]
 struct GhosttyString {
@@ -367,6 +610,12 @@ pub struct GhosttyTerminal {
     render_state: GhosttyRenderState,
     replies: Box<PtyReplySink>,
     key_encoder: GhosttyKeyEncoderHandle,
+    #[cfg(test)]
+    fail_key_after_new: std::cell::Cell<bool>,
+    #[cfg(test)]
+    fail_mode_query: std::cell::Cell<bool>,
+    #[cfg(test)]
+    fail_paste_encode: std::cell::Cell<bool>,
 }
 
 impl GhosttyTerminal {
@@ -399,6 +648,12 @@ impl GhosttyTerminal {
                 render_state,
                 replies: Box::new(PtyReplySink::default()),
                 key_encoder: std::ptr::null_mut(),
+                #[cfg(test)]
+                fail_key_after_new: std::cell::Cell::new(false),
+                #[cfg(test)]
+                fail_mode_query: std::cell::Cell::new(false),
+                #[cfg(test)]
+                fail_paste_encode: std::cell::Cell::new(false),
             };
             // Responses are only truthful if the callback is installed before
             // the first byte arrives; a failure here fails construction.
@@ -446,6 +701,13 @@ impl GhosttyTerminal {
 
     /// Query an authoritative terminal mode.
     pub fn mode_enabled(&self, mode_value: u16, ansi: bool) -> Result<bool, GhosttyError> {
+        #[cfg(test)]
+        if self.fail_mode_query.replace(false) {
+            return Err(GhosttyError::Result {
+                op: "ghostty_terminal_get(mode)",
+                code: -2,
+            });
+        }
         let mode = if ansi {
             mode_value | (1 << 15)
         } else {
@@ -455,21 +717,34 @@ impl GhosttyTerminal {
         unsafe {
             check_result(
                 "ghostty_terminal_get(mode)",
-                ghostty_terminal_get(self.term, 37, &mut cfg as *mut _ as *mut c_void),
+                ghostty_terminal_get(
+                    self.term,
+                    TERMINAL_DATA_MODE,
+                    &mut cfg as *mut _ as *mut c_void,
+                ),
             )?;
         }
         Ok(cfg.value)
     }
 
+    /// Query mode 2004, propagating any FFI/query error.
+    pub fn try_bracketed_paste_mode(&self) -> Result<bool, GhosttyError> {
+        self.mode_enabled(GHOSTTY_MODE_BRACKETED_PASTE, false)
+    }
+
+    /// Non-fallible convenience query: an error is treated as "mode off"
+    /// (fail closed for multiline paste).
     pub fn bracketed_paste_mode(&self) -> bool {
-        self.mode_enabled(2004, false).unwrap_or(false)
+        self.try_bracketed_paste_mode().unwrap_or(false)
     }
 
     /// Encode a winit key event using Ghostty's authoritative keyboard
-    /// encoding. Returns None when the event produces no bytes.
+    /// encoding. Physical key identity and winit's UTF-8 text are the only
+    /// inputs to the encoder; the event handles and every setter/sync result
+    /// are checked and the event is freed exactly once by RAII.
     pub fn encode_key(
         &mut self,
-        logical: &winit::keyboard::Key,
+        physical: &winit::keyboard::PhysicalKey,
         text: Option<&str>,
         pressed: bool,
         repeat: bool,
@@ -477,60 +752,59 @@ impl GhosttyTerminal {
     ) -> Result<KeyEncodeOutcome, GhosttyError> {
         unsafe {
             const RESULT_OUT_OF_SPACE: i32 = -3;
-            let mut ev: GhosttyKeyEventHandle = std::ptr::null_mut();
-            check_result(
-                "ghostty_key_event_new",
-                ghostty_key_event_new(std::ptr::null(), &mut ev),
-            )?;
-            let ev = check_handle("ghostty_key_event_new", ev)?;
+            let ev = KeyEvent::new()?;
+            #[cfg(test)]
+            if self.fail_key_after_new.replace(false) {
+                return Err(GhosttyError::Result {
+                    op: "ghostty_key_event_set_key",
+                    code: -2,
+                });
+            }
+            let handle = ev.handle();
             let action = if !pressed {
-                0
+                GHOSTTY_KEY_ACTION_RELEASE
             } else if repeat {
-                2
+                GHOSTTY_KEY_ACTION_REPEAT
             } else {
-                1
+                GHOSTTY_KEY_ACTION_PRESS
             };
             check_result(
                 "ghostty_key_event_set_action",
-                ghostty_key_event_set_action(ev, action),
+                ghostty_key_event_set_action(handle, action),
             )?;
-            let key_code = map_key(logical);
+            let key_code = map_physical_key(physical);
             check_result(
                 "ghostty_key_event_set_key",
-                ghostty_key_event_set_key(ev, key_code),
+                ghostty_key_event_set_key(handle, key_code),
             )?;
             let mut gmods: u16 = 0;
             if mods.contains(winit::keyboard::ModifiersState::SHIFT) {
-                gmods |= 1;
+                gmods |= GHOSTTY_MODS_SHIFT;
             }
             if mods.contains(winit::keyboard::ModifiersState::CONTROL) {
-                gmods |= 1 << 1;
+                gmods |= GHOSTTY_MODS_CTRL;
             }
             if mods.contains(winit::keyboard::ModifiersState::ALT) {
-                gmods |= 1 << 2;
+                gmods |= GHOSTTY_MODS_ALT;
             }
             if mods.contains(winit::keyboard::ModifiersState::SUPER) {
-                gmods |= 1 << 3;
+                gmods |= GHOSTTY_MODS_SUPER;
             }
             check_result(
                 "ghostty_key_event_set_mods",
-                ghostty_key_event_set_mods(ev, gmods),
+                ghostty_key_event_set_mods(handle, gmods),
             )?;
-            if let Some(t) = text {
+            // The pinned header requires omitting C0/DEL text; valid Unicode
+            // stays borrowed from the winit event for the whole encode call.
+            if let Some(t) = valid_key_text(text) {
                 let s = GhosttyString {
                     ptr: t.as_ptr(),
                     len: t.len(),
                 };
                 check_result(
                     "ghostty_key_event_set_utf8",
-                    ghostty_key_event_set_utf8(ev, s),
+                    ghostty_key_event_set_utf8(handle, s),
                 )?;
-                if let Some(c) = t.chars().next() {
-                    check_result(
-                        "ghostty_key_event_set_unshifted_codepoint",
-                        ghostty_key_event_set_unshifted_codepoint(ev, c as u32),
-                    )?;
-                }
             }
             check_result(
                 "ghostty_key_encoder_set_from_terminal",
@@ -539,36 +813,32 @@ impl GhosttyTerminal {
             let mut needed = 0usize;
             let r = ghostty_key_encoder_encode(
                 self.key_encoder,
-                ev,
+                handle,
                 std::ptr::null_mut(),
                 0,
                 &mut needed,
             );
             if r == RESULT_SUCCESS {
-                ghostty_key_event_free(ev);
                 return Ok(KeyEncodeOutcome::NoOutput);
             }
             if r != RESULT_OUT_OF_SPACE {
-                ghostty_key_event_free(ev);
                 return Err(GhosttyError::Result {
                     op: "ghostty_key_encoder_encode",
                     code: r,
                 });
             }
             if needed == 0 {
-                ghostty_key_event_free(ev);
                 return Ok(KeyEncodeOutcome::NoOutput);
             }
             let mut buf = vec![0u8; needed];
             let mut written = 0usize;
             let r = ghostty_key_encoder_encode(
                 self.key_encoder,
-                ev,
+                handle,
                 buf.as_mut_ptr(),
                 buf.len(),
                 &mut written,
             );
-            ghostty_key_event_free(ev);
             if r != RESULT_SUCCESS {
                 return Err(GhosttyError::Result {
                     op: "ghostty_key_encoder_encode",
@@ -588,8 +858,33 @@ impl GhosttyTerminal {
         }
     }
 
+    /// Test seam: fail the next mode query.
+    #[cfg(test)]
+    pub(crate) fn fail_next_mode_query(&self) {
+        self.fail_mode_query.set(true);
+    }
+
+    /// Test seam: fail the next key encode after the event handle exists.
+    #[cfg(test)]
+    pub(crate) fn fail_next_key_after_new(&self) {
+        self.fail_key_after_new.set(true);
+    }
+
+    /// Test seam: fail the next paste encode call.
+    #[cfg(test)]
+    pub(crate) fn fail_next_paste_encode(&self) {
+        self.fail_paste_encode.set(true);
+    }
+
     /// Authoritative paste encoding/sanitization via libghostty-vt.
     pub fn paste_encode(&self, text: &str, bracketed: bool) -> Result<Vec<u8>, GhosttyError> {
+        #[cfg(test)]
+        if self.fail_paste_encode.replace(false) {
+            return Err(GhosttyError::Result {
+                op: "ghostty_paste_encode",
+                code: -2,
+            });
+        }
         unsafe {
             const RESULT_OUT_OF_SPACE: i32 = -3;
             let mut data = text.as_bytes().to_vec();
@@ -902,37 +1197,186 @@ impl Drop for GhosttyTerminal {
     }
 }
 
-fn map_key(logical: &winit::keyboard::Key) -> i32 {
-    use winit::keyboard::Key;
-    use winit::keyboard::NamedKey;
-    match logical {
-        Key::Named(NamedKey::Enter) => 58,
-        Key::Named(NamedKey::Backspace) => 53,
-        Key::Named(NamedKey::Tab) => 64,
-        Key::Named(NamedKey::Escape) => 120,
-        Key::Named(NamedKey::ArrowUp) => 78,
-        Key::Named(NamedKey::ArrowDown) => 75,
-        Key::Named(NamedKey::ArrowLeft) => 76,
-        Key::Named(NamedKey::ArrowRight) => 77,
-        Key::Named(NamedKey::Home) => 71,
-        Key::Named(NamedKey::End) => 69,
-        Key::Named(NamedKey::Delete) => 68,
-        Key::Named(NamedKey::Insert) => 72,
-        Key::Named(NamedKey::PageUp) => 74,
-        Key::Named(NamedKey::PageDown) => 73,
-        Key::Named(NamedKey::F1) => 121,
-        Key::Named(NamedKey::F2) => 122,
-        Key::Named(NamedKey::F3) => 123,
-        Key::Named(NamedKey::F4) => 124,
-        Key::Named(NamedKey::F5) => 125,
-        Key::Named(NamedKey::F6) => 126,
-        Key::Named(NamedKey::F7) => 127,
-        Key::Named(NamedKey::F8) => 128,
-        Key::Named(NamedKey::F9) => 129,
-        Key::Named(NamedKey::F10) => 130,
-        Key::Named(NamedKey::F11) => 131,
-        Key::Named(NamedKey::F12) => 132,
-        _ => 0, // unidentified
+/// Map a winit physical key to the pinned Ghostty physical key enum.
+///
+/// Only direct W3C-key-code correspondences are mapped. Winit 0.30 exposes
+/// no distinct physical codes for Ghostty's keypad navigation keys
+/// (`NUMPAD_UP`/`DOWN`/`LEFT`/`RIGHT`/`BEGIN`/`HOME`/`END`/`INSERT`/`DELETE`/
+/// `PAGE_UP`/`PAGE_DOWN`/`SEPARATOR`), so those stay `UNIDENTIFIED`; any
+/// unknown physical key also maps to `UNIDENTIFIED`, never inferred from the
+/// logical key.
+fn map_physical_key(physical: &winit::keyboard::PhysicalKey) -> i32 {
+    use winit::keyboard::{KeyCode, PhysicalKey};
+    match physical {
+        PhysicalKey::Code(code) => match code {
+            KeyCode::Backquote => GHOSTTY_KEY_BACKQUOTE,
+            KeyCode::Backslash => GHOSTTY_KEY_BACKSLASH,
+            KeyCode::BracketLeft => GHOSTTY_KEY_BRACKET_LEFT,
+            KeyCode::BracketRight => GHOSTTY_KEY_BRACKET_RIGHT,
+            KeyCode::Comma => GHOSTTY_KEY_COMMA,
+            KeyCode::Digit0 => GHOSTTY_KEY_DIGIT_0,
+            KeyCode::Digit1 => GHOSTTY_KEY_DIGIT_1,
+            KeyCode::Digit2 => GHOSTTY_KEY_DIGIT_2,
+            KeyCode::Digit3 => GHOSTTY_KEY_DIGIT_3,
+            KeyCode::Digit4 => GHOSTTY_KEY_DIGIT_4,
+            KeyCode::Digit5 => GHOSTTY_KEY_DIGIT_5,
+            KeyCode::Digit6 => GHOSTTY_KEY_DIGIT_6,
+            KeyCode::Digit7 => GHOSTTY_KEY_DIGIT_7,
+            KeyCode::Digit8 => GHOSTTY_KEY_DIGIT_8,
+            KeyCode::Digit9 => GHOSTTY_KEY_DIGIT_9,
+            KeyCode::Equal => GHOSTTY_KEY_EQUAL,
+            KeyCode::IntlBackslash => GHOSTTY_KEY_INTL_BACKSLASH,
+            KeyCode::IntlRo => GHOSTTY_KEY_INTL_RO,
+            KeyCode::IntlYen => GHOSTTY_KEY_INTL_YEN,
+            KeyCode::KeyA => GHOSTTY_KEY_A,
+            KeyCode::KeyB => GHOSTTY_KEY_B,
+            KeyCode::KeyC => GHOSTTY_KEY_C,
+            KeyCode::KeyD => GHOSTTY_KEY_D,
+            KeyCode::KeyE => GHOSTTY_KEY_E,
+            KeyCode::KeyF => GHOSTTY_KEY_F,
+            KeyCode::KeyG => GHOSTTY_KEY_G,
+            KeyCode::KeyH => GHOSTTY_KEY_H,
+            KeyCode::KeyI => GHOSTTY_KEY_I,
+            KeyCode::KeyJ => GHOSTTY_KEY_J,
+            KeyCode::KeyK => GHOSTTY_KEY_K,
+            KeyCode::KeyL => GHOSTTY_KEY_L,
+            KeyCode::KeyM => GHOSTTY_KEY_M,
+            KeyCode::KeyN => GHOSTTY_KEY_N,
+            KeyCode::KeyO => GHOSTTY_KEY_O,
+            KeyCode::KeyP => GHOSTTY_KEY_P,
+            KeyCode::KeyQ => GHOSTTY_KEY_Q,
+            KeyCode::KeyR => GHOSTTY_KEY_R,
+            KeyCode::KeyS => GHOSTTY_KEY_S,
+            KeyCode::KeyT => GHOSTTY_KEY_T,
+            KeyCode::KeyU => GHOSTTY_KEY_U,
+            KeyCode::KeyV => GHOSTTY_KEY_V,
+            KeyCode::KeyW => GHOSTTY_KEY_W,
+            KeyCode::KeyX => GHOSTTY_KEY_X,
+            KeyCode::KeyY => GHOSTTY_KEY_Y,
+            KeyCode::KeyZ => GHOSTTY_KEY_Z,
+            KeyCode::Minus => GHOSTTY_KEY_MINUS,
+            KeyCode::Period => GHOSTTY_KEY_PERIOD,
+            KeyCode::Quote => GHOSTTY_KEY_QUOTE,
+            KeyCode::Semicolon => GHOSTTY_KEY_SEMICOLON,
+            KeyCode::Slash => GHOSTTY_KEY_SLASH,
+            KeyCode::AltLeft => GHOSTTY_KEY_ALT_LEFT,
+            KeyCode::AltRight => GHOSTTY_KEY_ALT_RIGHT,
+            KeyCode::Backspace => GHOSTTY_KEY_BACKSPACE,
+            KeyCode::CapsLock => GHOSTTY_KEY_CAPS_LOCK,
+            KeyCode::ContextMenu => GHOSTTY_KEY_CONTEXT_MENU,
+            KeyCode::ControlLeft => GHOSTTY_KEY_CONTROL_LEFT,
+            KeyCode::ControlRight => GHOSTTY_KEY_CONTROL_RIGHT,
+            KeyCode::Enter => GHOSTTY_KEY_ENTER,
+            KeyCode::SuperLeft => GHOSTTY_KEY_META_LEFT,
+            KeyCode::SuperRight => GHOSTTY_KEY_META_RIGHT,
+            KeyCode::ShiftLeft => GHOSTTY_KEY_SHIFT_LEFT,
+            KeyCode::ShiftRight => GHOSTTY_KEY_SHIFT_RIGHT,
+            KeyCode::Space => GHOSTTY_KEY_SPACE,
+            KeyCode::Tab => GHOSTTY_KEY_TAB,
+            KeyCode::Convert => GHOSTTY_KEY_CONVERT,
+            KeyCode::KanaMode => GHOSTTY_KEY_KANA_MODE,
+            KeyCode::NonConvert => GHOSTTY_KEY_NON_CONVERT,
+            KeyCode::Delete => GHOSTTY_KEY_DELETE,
+            KeyCode::End => GHOSTTY_KEY_END,
+            KeyCode::Help => GHOSTTY_KEY_HELP,
+            KeyCode::Home => GHOSTTY_KEY_HOME,
+            KeyCode::Insert => GHOSTTY_KEY_INSERT,
+            KeyCode::PageDown => GHOSTTY_KEY_PAGE_DOWN,
+            KeyCode::PageUp => GHOSTTY_KEY_PAGE_UP,
+            KeyCode::ArrowDown => GHOSTTY_KEY_ARROW_DOWN,
+            KeyCode::ArrowLeft => GHOSTTY_KEY_ARROW_LEFT,
+            KeyCode::ArrowRight => GHOSTTY_KEY_ARROW_RIGHT,
+            KeyCode::ArrowUp => GHOSTTY_KEY_ARROW_UP,
+            KeyCode::NumLock => GHOSTTY_KEY_NUM_LOCK,
+            KeyCode::Numpad0 => GHOSTTY_KEY_NUMPAD_0,
+            KeyCode::Numpad1 => GHOSTTY_KEY_NUMPAD_1,
+            KeyCode::Numpad2 => GHOSTTY_KEY_NUMPAD_2,
+            KeyCode::Numpad3 => GHOSTTY_KEY_NUMPAD_3,
+            KeyCode::Numpad4 => GHOSTTY_KEY_NUMPAD_4,
+            KeyCode::Numpad5 => GHOSTTY_KEY_NUMPAD_5,
+            KeyCode::Numpad6 => GHOSTTY_KEY_NUMPAD_6,
+            KeyCode::Numpad7 => GHOSTTY_KEY_NUMPAD_7,
+            KeyCode::Numpad8 => GHOSTTY_KEY_NUMPAD_8,
+            KeyCode::Numpad9 => GHOSTTY_KEY_NUMPAD_9,
+            KeyCode::NumpadAdd => GHOSTTY_KEY_NUMPAD_ADD,
+            KeyCode::NumpadBackspace => GHOSTTY_KEY_NUMPAD_BACKSPACE,
+            KeyCode::NumpadClear => GHOSTTY_KEY_NUMPAD_CLEAR,
+            KeyCode::NumpadClearEntry => GHOSTTY_KEY_NUMPAD_CLEAR_ENTRY,
+            KeyCode::NumpadComma => GHOSTTY_KEY_NUMPAD_COMMA,
+            KeyCode::NumpadDecimal => GHOSTTY_KEY_NUMPAD_DECIMAL,
+            KeyCode::NumpadDivide => GHOSTTY_KEY_NUMPAD_DIVIDE,
+            KeyCode::NumpadEnter => GHOSTTY_KEY_NUMPAD_ENTER,
+            KeyCode::NumpadEqual => GHOSTTY_KEY_NUMPAD_EQUAL,
+            KeyCode::NumpadMemoryAdd => GHOSTTY_KEY_NUMPAD_MEMORY_ADD,
+            KeyCode::NumpadMemoryClear => GHOSTTY_KEY_NUMPAD_MEMORY_CLEAR,
+            KeyCode::NumpadMemoryRecall => GHOSTTY_KEY_NUMPAD_MEMORY_RECALL,
+            KeyCode::NumpadMemoryStore => GHOSTTY_KEY_NUMPAD_MEMORY_STORE,
+            KeyCode::NumpadMemorySubtract => GHOSTTY_KEY_NUMPAD_MEMORY_SUBTRACT,
+            KeyCode::NumpadMultiply => GHOSTTY_KEY_NUMPAD_MULTIPLY,
+            KeyCode::NumpadParenLeft => GHOSTTY_KEY_NUMPAD_PAREN_LEFT,
+            KeyCode::NumpadParenRight => GHOSTTY_KEY_NUMPAD_PAREN_RIGHT,
+            KeyCode::NumpadSubtract => GHOSTTY_KEY_NUMPAD_SUBTRACT,
+            KeyCode::Escape => GHOSTTY_KEY_ESCAPE,
+            KeyCode::F1 => GHOSTTY_KEY_F1,
+            KeyCode::F2 => GHOSTTY_KEY_F2,
+            KeyCode::F3 => GHOSTTY_KEY_F3,
+            KeyCode::F4 => GHOSTTY_KEY_F4,
+            KeyCode::F5 => GHOSTTY_KEY_F5,
+            KeyCode::F6 => GHOSTTY_KEY_F6,
+            KeyCode::F7 => GHOSTTY_KEY_F7,
+            KeyCode::F8 => GHOSTTY_KEY_F8,
+            KeyCode::F9 => GHOSTTY_KEY_F9,
+            KeyCode::F10 => GHOSTTY_KEY_F10,
+            KeyCode::F11 => GHOSTTY_KEY_F11,
+            KeyCode::F12 => GHOSTTY_KEY_F12,
+            KeyCode::F13 => GHOSTTY_KEY_F13,
+            KeyCode::F14 => GHOSTTY_KEY_F14,
+            KeyCode::F15 => GHOSTTY_KEY_F15,
+            KeyCode::F16 => GHOSTTY_KEY_F16,
+            KeyCode::F17 => GHOSTTY_KEY_F17,
+            KeyCode::F18 => GHOSTTY_KEY_F18,
+            KeyCode::F19 => GHOSTTY_KEY_F19,
+            KeyCode::F20 => GHOSTTY_KEY_F20,
+            KeyCode::F21 => GHOSTTY_KEY_F21,
+            KeyCode::F22 => GHOSTTY_KEY_F22,
+            KeyCode::F23 => GHOSTTY_KEY_F23,
+            KeyCode::F24 => GHOSTTY_KEY_F24,
+            KeyCode::F25 => GHOSTTY_KEY_F25,
+            KeyCode::Fn => GHOSTTY_KEY_FN,
+            KeyCode::FnLock => GHOSTTY_KEY_FN_LOCK,
+            KeyCode::PrintScreen => GHOSTTY_KEY_PRINT_SCREEN,
+            KeyCode::ScrollLock => GHOSTTY_KEY_SCROLL_LOCK,
+            KeyCode::Pause => GHOSTTY_KEY_PAUSE,
+            KeyCode::BrowserBack => GHOSTTY_KEY_BROWSER_BACK,
+            KeyCode::BrowserFavorites => GHOSTTY_KEY_BROWSER_FAVORITES,
+            KeyCode::BrowserForward => GHOSTTY_KEY_BROWSER_FORWARD,
+            KeyCode::BrowserHome => GHOSTTY_KEY_BROWSER_HOME,
+            KeyCode::BrowserRefresh => GHOSTTY_KEY_BROWSER_REFRESH,
+            KeyCode::BrowserSearch => GHOSTTY_KEY_BROWSER_SEARCH,
+            KeyCode::BrowserStop => GHOSTTY_KEY_BROWSER_STOP,
+            KeyCode::Eject => GHOSTTY_KEY_EJECT,
+            KeyCode::LaunchApp1 => GHOSTTY_KEY_LAUNCH_APP_1,
+            KeyCode::LaunchApp2 => GHOSTTY_KEY_LAUNCH_APP_2,
+            KeyCode::LaunchMail => GHOSTTY_KEY_LAUNCH_MAIL,
+            KeyCode::MediaPlayPause => GHOSTTY_KEY_MEDIA_PLAY_PAUSE,
+            KeyCode::MediaSelect => GHOSTTY_KEY_MEDIA_SELECT,
+            KeyCode::MediaStop => GHOSTTY_KEY_MEDIA_STOP,
+            KeyCode::MediaTrackNext => GHOSTTY_KEY_MEDIA_TRACK_NEXT,
+            KeyCode::MediaTrackPrevious => GHOSTTY_KEY_MEDIA_TRACK_PREVIOUS,
+            KeyCode::Power => GHOSTTY_KEY_POWER,
+            KeyCode::Sleep => GHOSTTY_KEY_SLEEP,
+            KeyCode::AudioVolumeDown => GHOSTTY_KEY_AUDIO_VOLUME_DOWN,
+            KeyCode::AudioVolumeMute => GHOSTTY_KEY_AUDIO_VOLUME_MUTE,
+            KeyCode::AudioVolumeUp => GHOSTTY_KEY_AUDIO_VOLUME_UP,
+            KeyCode::WakeUp => GHOSTTY_KEY_WAKE_UP,
+            KeyCode::Copy => GHOSTTY_KEY_COPY,
+            KeyCode::Cut => GHOSTTY_KEY_CUT,
+            KeyCode::Paste => GHOSTTY_KEY_PASTE,
+            // Ghostty has no direct enum values for these winit codes
+            // (F26-F35, NumpadHash/NumpadStar, Lang1-5, Meta/Hyper/etc.).
+            _ => GHOSTTY_KEY_UNIDENTIFIED,
+        },
+        PhysicalKey::Unidentified(_) => GHOSTTY_KEY_UNIDENTIFIED,
     }
 }
 
@@ -1012,9 +1456,11 @@ mod tests {
         );
     }
 
-    /// The `#[repr(C)]` mirrors must match the sizes the C ABI promises.
+    /// The `#[repr(C)]` mirrors must match the sizes the ABI promises.
     #[test]
     fn abi_layouts_match_the_pinned_header() {
+        assert_eq!(std::mem::size_of::<GhosttyTerminalModeConfig>(), 4);
+        assert_eq!(std::mem::align_of::<GhosttyTerminalModeConfig>(), 2);
         assert_eq!(std::mem::size_of::<GhosttyStyleColor>(), 4);
         assert_eq!(std::mem::align_of::<GhosttyStyleColor>(), 1);
         assert_eq!(std::mem::size_of::<GhosttyStyle>(), 16);
@@ -1139,5 +1585,586 @@ mod tests {
             let _ = term.take_replies();
             drop(term);
         }
+    }
+
+    use winit::keyboard::{KeyCode, ModifiersState, NativeKeyCode, PhysicalKey};
+
+    fn encode_outcome(
+        term: &mut GhosttyTerminal,
+        physical: PhysicalKey,
+        text: Option<&str>,
+        pressed: bool,
+        repeat: bool,
+        mods: ModifiersState,
+    ) -> Result<KeyEncodeOutcome, GhosttyError> {
+        term.encode_key(&physical, text, pressed, repeat, &mods)
+    }
+
+    fn encode_bytes(
+        term: &mut GhosttyTerminal,
+        physical: PhysicalKey,
+        text: Option<&str>,
+        mods: ModifiersState,
+    ) -> Vec<u8> {
+        match encode_outcome(term, physical, text, true, false, mods).unwrap() {
+            KeyEncodeOutcome::Encoded(bytes) => bytes,
+            KeyEncodeOutcome::NoOutput => Vec::new(),
+        }
+    }
+
+    fn assert_map(code: KeyCode, expected: i32) {
+        assert_eq!(
+            map_physical_key(&PhysicalKey::Code(code)),
+            expected,
+            "map {code:?}"
+        );
+    }
+
+    #[test]
+    fn physical_key_mapping_covers_direct_pinned_codes() {
+        assert_map(KeyCode::Backquote, 1);
+        assert_map(KeyCode::Backslash, 2);
+        assert_map(KeyCode::BracketLeft, 3);
+        assert_map(KeyCode::BracketRight, 4);
+        assert_map(KeyCode::Comma, 5);
+        assert_map(KeyCode::Digit0, 6);
+        assert_map(KeyCode::Digit1, 7);
+        assert_map(KeyCode::Digit2, 8);
+        assert_map(KeyCode::Digit3, 9);
+        assert_map(KeyCode::Digit4, 10);
+        assert_map(KeyCode::Digit5, 11);
+        assert_map(KeyCode::Digit6, 12);
+        assert_map(KeyCode::Digit7, 13);
+        assert_map(KeyCode::Digit8, 14);
+        assert_map(KeyCode::Digit9, 15);
+        assert_map(KeyCode::Equal, 16);
+        assert_map(KeyCode::IntlBackslash, 17);
+        assert_map(KeyCode::IntlRo, 18);
+        assert_map(KeyCode::IntlYen, 19);
+        assert_map(KeyCode::KeyA, 20);
+        assert_map(KeyCode::KeyB, 21);
+        assert_map(KeyCode::KeyC, 22);
+        assert_map(KeyCode::KeyD, 23);
+        assert_map(KeyCode::KeyE, 24);
+        assert_map(KeyCode::KeyF, 25);
+        assert_map(KeyCode::KeyG, 26);
+        assert_map(KeyCode::KeyH, 27);
+        assert_map(KeyCode::KeyI, 28);
+        assert_map(KeyCode::KeyJ, 29);
+        assert_map(KeyCode::KeyK, 30);
+        assert_map(KeyCode::KeyL, 31);
+        assert_map(KeyCode::KeyM, 32);
+        assert_map(KeyCode::KeyN, 33);
+        assert_map(KeyCode::KeyO, 34);
+        assert_map(KeyCode::KeyP, 35);
+        assert_map(KeyCode::KeyQ, 36);
+        assert_map(KeyCode::KeyR, 37);
+        assert_map(KeyCode::KeyS, 38);
+        assert_map(KeyCode::KeyT, 39);
+        assert_map(KeyCode::KeyU, 40);
+        assert_map(KeyCode::KeyV, 41);
+        assert_map(KeyCode::KeyW, 42);
+        assert_map(KeyCode::KeyX, 43);
+        assert_map(KeyCode::KeyY, 44);
+        assert_map(KeyCode::KeyZ, 45);
+        assert_map(KeyCode::Minus, 46);
+        assert_map(KeyCode::Period, 47);
+        assert_map(KeyCode::Quote, 48);
+        assert_map(KeyCode::Semicolon, 49);
+        assert_map(KeyCode::Slash, 50);
+        assert_map(KeyCode::AltLeft, 51);
+        assert_map(KeyCode::AltRight, 52);
+        assert_map(KeyCode::Backspace, 53);
+        assert_map(KeyCode::CapsLock, 54);
+        assert_map(KeyCode::ContextMenu, 55);
+        assert_map(KeyCode::ControlLeft, 56);
+        assert_map(KeyCode::ControlRight, 57);
+        assert_map(KeyCode::Enter, 58);
+        assert_map(KeyCode::SuperLeft, 59);
+        assert_map(KeyCode::SuperRight, 60);
+        assert_map(KeyCode::ShiftLeft, 61);
+        assert_map(KeyCode::ShiftRight, 62);
+        assert_map(KeyCode::Space, 63);
+        assert_map(KeyCode::Tab, 64);
+        assert_map(KeyCode::Convert, 65);
+        assert_map(KeyCode::KanaMode, 66);
+        assert_map(KeyCode::NonConvert, 67);
+        assert_map(KeyCode::Delete, 68);
+        assert_map(KeyCode::End, 69);
+        assert_map(KeyCode::Help, 70);
+        assert_map(KeyCode::Home, 71);
+        assert_map(KeyCode::Insert, 72);
+        assert_map(KeyCode::PageDown, 73);
+        assert_map(KeyCode::PageUp, 74);
+        assert_map(KeyCode::ArrowDown, 75);
+        assert_map(KeyCode::ArrowLeft, 76);
+        assert_map(KeyCode::ArrowRight, 77);
+        assert_map(KeyCode::ArrowUp, 78);
+        assert_map(KeyCode::NumLock, 79);
+        assert_map(KeyCode::Numpad0, 80);
+        assert_map(KeyCode::Numpad1, 81);
+        assert_map(KeyCode::Numpad2, 82);
+        assert_map(KeyCode::Numpad3, 83);
+        assert_map(KeyCode::Numpad4, 84);
+        assert_map(KeyCode::Numpad5, 85);
+        assert_map(KeyCode::Numpad6, 86);
+        assert_map(KeyCode::Numpad7, 87);
+        assert_map(KeyCode::Numpad8, 88);
+        assert_map(KeyCode::Numpad9, 89);
+        assert_map(KeyCode::NumpadAdd, 90);
+        assert_map(KeyCode::NumpadBackspace, 91);
+        assert_map(KeyCode::NumpadClear, 92);
+        assert_map(KeyCode::NumpadClearEntry, 93);
+        assert_map(KeyCode::NumpadComma, 94);
+        assert_map(KeyCode::NumpadDecimal, 95);
+        assert_map(KeyCode::NumpadDivide, 96);
+        assert_map(KeyCode::NumpadEnter, 97);
+        assert_map(KeyCode::NumpadEqual, 98);
+        assert_map(KeyCode::NumpadMemoryAdd, 99);
+        assert_map(KeyCode::NumpadMemoryClear, 100);
+        assert_map(KeyCode::NumpadMemoryRecall, 101);
+        assert_map(KeyCode::NumpadMemoryStore, 102);
+        assert_map(KeyCode::NumpadMemorySubtract, 103);
+        assert_map(KeyCode::NumpadMultiply, 104);
+        assert_map(KeyCode::NumpadParenLeft, 105);
+        assert_map(KeyCode::NumpadParenRight, 106);
+        assert_map(KeyCode::NumpadSubtract, 107);
+        assert_map(KeyCode::Escape, 120);
+        assert_map(KeyCode::F1, 121);
+        assert_map(KeyCode::F2, 122);
+        assert_map(KeyCode::F3, 123);
+        assert_map(KeyCode::F4, 124);
+        assert_map(KeyCode::F5, 125);
+        assert_map(KeyCode::F6, 126);
+        assert_map(KeyCode::F7, 127);
+        assert_map(KeyCode::F8, 128);
+        assert_map(KeyCode::F9, 129);
+        assert_map(KeyCode::F10, 130);
+        assert_map(KeyCode::F11, 131);
+        assert_map(KeyCode::F12, 132);
+        assert_map(KeyCode::F13, 133);
+        assert_map(KeyCode::F14, 134);
+        assert_map(KeyCode::F15, 135);
+        assert_map(KeyCode::F16, 136);
+        assert_map(KeyCode::F17, 137);
+        assert_map(KeyCode::F18, 138);
+        assert_map(KeyCode::F19, 139);
+        assert_map(KeyCode::F20, 140);
+        assert_map(KeyCode::F21, 141);
+        assert_map(KeyCode::F22, 142);
+        assert_map(KeyCode::F23, 143);
+        assert_map(KeyCode::F24, 144);
+        assert_map(KeyCode::F25, 145);
+        assert_map(KeyCode::Fn, 146);
+        assert_map(KeyCode::FnLock, 147);
+        assert_map(KeyCode::PrintScreen, 148);
+        assert_map(KeyCode::ScrollLock, 149);
+        assert_map(KeyCode::Pause, 150);
+        assert_map(KeyCode::BrowserBack, 151);
+        assert_map(KeyCode::BrowserFavorites, 152);
+        assert_map(KeyCode::BrowserForward, 153);
+        assert_map(KeyCode::BrowserHome, 154);
+        assert_map(KeyCode::BrowserRefresh, 155);
+        assert_map(KeyCode::BrowserSearch, 156);
+        assert_map(KeyCode::BrowserStop, 157);
+        assert_map(KeyCode::Eject, 158);
+        assert_map(KeyCode::LaunchApp1, 159);
+        assert_map(KeyCode::LaunchApp2, 160);
+        assert_map(KeyCode::LaunchMail, 161);
+        assert_map(KeyCode::MediaPlayPause, 162);
+        assert_map(KeyCode::MediaSelect, 163);
+        assert_map(KeyCode::MediaStop, 164);
+        assert_map(KeyCode::MediaTrackNext, 165);
+        assert_map(KeyCode::MediaTrackPrevious, 166);
+        assert_map(KeyCode::Power, 167);
+        assert_map(KeyCode::Sleep, 168);
+        assert_map(KeyCode::AudioVolumeDown, 169);
+        assert_map(KeyCode::AudioVolumeMute, 170);
+        assert_map(KeyCode::AudioVolumeUp, 171);
+        assert_map(KeyCode::WakeUp, 172);
+        assert_map(KeyCode::Copy, 173);
+        assert_map(KeyCode::Cut, 174);
+        assert_map(KeyCode::Paste, 175);
+    }
+
+    #[test]
+    fn unmapped_or_unknown_physical_keys_are_unidentified() {
+        for code in [
+            KeyCode::NumpadHash,
+            KeyCode::NumpadStar,
+            KeyCode::Lang1,
+            KeyCode::Lang2,
+            KeyCode::Lang3,
+            KeyCode::Lang4,
+            KeyCode::Lang5,
+            KeyCode::Hiragana,
+            KeyCode::Katakana,
+            KeyCode::Meta,
+            KeyCode::Hyper,
+            KeyCode::Turbo,
+            KeyCode::Abort,
+            KeyCode::Resume,
+            KeyCode::Suspend,
+            KeyCode::Again,
+            KeyCode::Find,
+            KeyCode::Open,
+            KeyCode::Props,
+            KeyCode::Select,
+            KeyCode::Undo,
+            KeyCode::F26,
+            KeyCode::F35,
+        ] {
+            assert_map(code, GHOSTTY_KEY_UNIDENTIFIED);
+        }
+        assert_eq!(
+            map_physical_key(&PhysicalKey::Unidentified(NativeKeyCode::Xkb(7))),
+            GHOSTTY_KEY_UNIDENTIFIED
+        );
+    }
+
+    #[test]
+    fn exact_keyboard_protocol_bytes() {
+        let mut term = terminal();
+        let empty = ModifiersState::empty();
+        let code = |c| PhysicalKey::Code(c);
+
+        assert_eq!(
+            encode_bytes(&mut term, code(KeyCode::ArrowUp), None, empty),
+            vec![0x1b, b'[', b'A']
+        );
+        assert_eq!(
+            encode_bytes(&mut term, code(KeyCode::F1), None, empty),
+            vec![0x1b, b'O', b'P']
+        );
+        assert_eq!(
+            encode_bytes(&mut term, code(KeyCode::PageUp), None, empty),
+            vec![0x1b, b'[', b'5', b'~']
+        );
+        // F13/F25 and keypad keys are mapped by physical identity.
+        assert_eq!(
+            encode_bytes(&mut term, code(KeyCode::F13), None, empty),
+            vec![0x1b, b'[', b'2', b'5', b'~']
+        );
+        assert_eq!(
+            encode_bytes(&mut term, code(KeyCode::F25), None, empty),
+            vec![0x1b, b'[', b'4', b'6', b'~']
+        );
+        assert_eq!(
+            encode_bytes(&mut term, code(KeyCode::Numpad5), Some("5"), empty),
+            b"5".to_vec()
+        );
+        assert_eq!(
+            encode_bytes(&mut term, code(KeyCode::NumpadEnter), None, empty),
+            b"\r".to_vec()
+        );
+        assert_eq!(
+            encode_bytes(&mut term, code(KeyCode::NumpadAdd), None, empty),
+            b"+".to_vec()
+        );
+        assert_eq!(
+            encode_bytes(&mut term, code(KeyCode::NumpadMultiply), None, empty),
+            b"*".to_vec()
+        );
+    }
+
+    #[test]
+    fn modifiers_repeat_release_unicode_enter_and_control_bytes() {
+        let mut term = terminal();
+        let empty = ModifiersState::empty();
+        let code = |c| PhysicalKey::Code(c);
+
+        assert_eq!(
+            encode_bytes(&mut term, code(KeyCode::KeyA), Some("a"), empty),
+            b"a".to_vec()
+        );
+        assert_eq!(
+            encode_bytes(&mut term, code(KeyCode::KeyA), Some("é"), empty),
+            "é".as_bytes().to_vec()
+        );
+        assert_eq!(
+            encode_bytes(&mut term, code(KeyCode::Enter), Some("\r"), empty),
+            b"\r".to_vec()
+        );
+        assert_eq!(
+            encode_bytes(&mut term, code(KeyCode::Tab), Some("\t"), empty),
+            b"\t".to_vec()
+        );
+        assert_eq!(
+            encode_bytes(&mut term, code(KeyCode::Backspace), Some("\x7f"), empty),
+            vec![0x7f]
+        );
+        // C0/DEL text is dropped per the pinned header; Ctrl+C still encodes
+        // from physical key + modifiers instead of taking a C0 text path.
+        assert_eq!(
+            encode_bytes(
+                &mut term,
+                code(KeyCode::KeyC),
+                Some("c"),
+                ModifiersState::CONTROL
+            ),
+            vec![0x03]
+        );
+        assert_eq!(
+            encode_bytes(
+                &mut term,
+                code(KeyCode::KeyC),
+                Some("\x03"),
+                ModifiersState::CONTROL
+            ),
+            vec![0x03]
+        );
+        assert_eq!(
+            encode_bytes(
+                &mut term,
+                code(KeyCode::KeyC),
+                None,
+                ModifiersState::CONTROL
+            ),
+            vec![0x03]
+        );
+        assert_eq!(
+            encode_bytes(
+                &mut term,
+                code(KeyCode::KeyA),
+                Some("a"),
+                ModifiersState::ALT
+            ),
+            vec![0x1b, b'a']
+        );
+        assert_eq!(
+            encode_bytes(
+                &mut term,
+                code(KeyCode::ArrowUp),
+                None,
+                ModifiersState::SHIFT
+            ),
+            vec![0x1b, b'[', b'1', b';', b'2', b'A']
+        );
+        assert_eq!(
+            encode_bytes(&mut term, code(KeyCode::Tab), None, ModifiersState::SHIFT),
+            vec![0x1b, b'[', b'Z']
+        );
+        // Unknown physical key: valid Unicode only, never logical fallback.
+        let unknown = PhysicalKey::Unidentified(NativeKeyCode::Unidentified);
+        assert_eq!(
+            encode_bytes(&mut term, unknown, Some("é"), empty),
+            "é".as_bytes().to_vec()
+        );
+        assert!(encode_bytes(&mut term, unknown, None, empty).is_empty());
+        assert!(encode_bytes(&mut term, unknown, Some("\r"), empty).is_empty());
+        assert!(encode_bytes(&mut term, unknown, Some("\x7f"), empty).is_empty());
+
+        // Action/repeat are forwarded; release produces no bytes in legacy mode.
+        let press = encode_outcome(
+            &mut term,
+            code(KeyCode::KeyA),
+            Some("a"),
+            true,
+            false,
+            empty,
+        )
+        .unwrap();
+        assert_eq!(press, KeyEncodeOutcome::Encoded(b"a".to_vec()));
+        let repeat =
+            encode_outcome(&mut term, code(KeyCode::KeyA), Some("a"), true, true, empty).unwrap();
+        assert_eq!(repeat, KeyEncodeOutcome::Encoded(b"a".to_vec()));
+        let release = encode_outcome(
+            &mut term,
+            code(KeyCode::KeyA),
+            Some("a"),
+            false,
+            false,
+            empty,
+        )
+        .unwrap();
+        assert_eq!(release, KeyEncodeOutcome::NoOutput);
+    }
+
+    #[test]
+    fn valid_key_text_filters_c0_and_del_without_copying() {
+        assert_eq!(valid_key_text(Some("a")), Some("a"));
+        assert_eq!(valid_key_text(Some("é")), Some("é"));
+        assert_eq!(valid_key_text(Some("")), None);
+        assert_eq!(valid_key_text(None), None);
+        assert_eq!(valid_key_text(Some("\r")), None);
+        assert_eq!(valid_key_text(Some("\t")), None);
+        assert_eq!(valid_key_text(Some("\x1b[201~")), None);
+        assert_eq!(valid_key_text(Some("\x7f")), None);
+    }
+
+    #[test]
+    fn valid_key_text_filters_pua_function_key_range_at_inclusive_boundaries() {
+        // Pinned key/event.h: U+F700-U+F8FF is macOS PUA function-key text.
+        assert_eq!(valid_key_text(Some("\u{f6ff}")), Some("\u{f6ff}"));
+        assert_eq!(valid_key_text(Some("\u{f700}")), None);
+        assert_eq!(valid_key_text(Some("\u{f8ff}")), None);
+        assert_eq!(valid_key_text(Some("\u{f900}")), Some("\u{f900}"));
+        // Any string containing a PUA code unit is rejected as a whole.
+        assert_eq!(valid_key_text(Some("a\u{f700}b")), None);
+        assert_eq!(valid_key_text(Some("é\u{f8ff}✓")), None);
+        // Ordinary Unicode outside the range stays valid.
+        for text in ["é", "✓", "漢字", "🙂", "\u{f6ff}", "\u{f900}"] {
+            assert_eq!(valid_key_text(Some(text)), Some(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn negotiated_terminal_modes_change_encoding() {
+        let mut term = terminal();
+        let empty = ModifiersState::empty();
+        let up = PhysicalKey::Code(KeyCode::ArrowUp);
+
+        assert!(!term.mode_enabled(1, false).unwrap());
+        assert_eq!(
+            encode_bytes(&mut term, up, None, empty),
+            vec![0x1b, b'[', b'A']
+        );
+        term.feed(b"\x1b[?1h");
+        assert!(term.mode_enabled(1, false).unwrap());
+        assert_eq!(
+            encode_bytes(&mut term, up, None, empty),
+            vec![0x1b, b'O', b'A']
+        );
+        term.feed(b"\x1b[?1l");
+        assert_eq!(
+            encode_bytes(&mut term, up, None, empty),
+            vec![0x1b, b'[', b'A']
+        );
+
+        let backspace = PhysicalKey::Code(KeyCode::Backspace);
+        assert_eq!(encode_bytes(&mut term, backspace, None, empty), vec![0x7f]);
+        term.feed(b"\x1b[?67h");
+        assert!(term.mode_enabled(67, false).unwrap());
+        assert_eq!(encode_bytes(&mut term, backspace, None, empty), vec![0x08]);
+        term.feed(b"\x1b[?67l");
+        assert_eq!(encode_bytes(&mut term, backspace, None, empty), vec![0x7f]);
+
+        assert!(!term.mode_enabled(2004, false).unwrap());
+        term.feed(b"\x1b[?2004h");
+        assert!(term.mode_enabled(2004, false).unwrap());
+        assert!(term.try_bracketed_paste_mode().unwrap());
+
+        // Kitty keyboard protocol flags from the terminal state.
+        term.feed(b"\x1b[>3u");
+        let arrow = PhysicalKey::Code(KeyCode::ArrowUp);
+        assert_eq!(
+            encode_outcome(&mut term, arrow, None, true, false, empty).unwrap(),
+            KeyEncodeOutcome::Encoded(vec![0x1b, b'[', b'1', b';', b'1', b':', b'1', b'A'])
+        );
+        assert_eq!(
+            encode_outcome(&mut term, arrow, None, true, true, empty).unwrap(),
+            KeyEncodeOutcome::Encoded(vec![0x1b, b'[', b'1', b';', b'1', b':', b'2', b'A'])
+        );
+        assert_eq!(
+            encode_outcome(&mut term, arrow, None, false, false, empty).unwrap(),
+            KeyEncodeOutcome::Encoded(vec![0x1b, b'[', b'1', b';', b'1', b':', b'3', b'A'])
+        );
+        assert_eq!(
+            encode_bytes(&mut term, PhysicalKey::Code(KeyCode::F13), None, empty),
+            vec![0x1b, b'[', b'5', b'7', b'3', b'7', b'6', b'u']
+        );
+    }
+
+    #[test]
+    fn paste_encoding_frames_sanitizes_and_preserves_multiline_rules() {
+        let term = terminal();
+
+        assert_eq!(
+            term.paste_encode("one\ntwo", false).unwrap(),
+            vec![b'o', b'n', b'e', b'\r', b't', b'w', b'o']
+        );
+        assert_eq!(
+            term.paste_encode("one\ntwo", true).unwrap(),
+            vec![
+                0x1b, b'[', b'2', b'0', b'0', b'~', b'o', b'n', b'e', b'\n', b't', b'w', b'o',
+                0x1b, b'[', b'2', b'0', b'1', b'~'
+            ]
+        );
+
+        // Exact input: a NUL b ESC DEL c BEL BS TAB LF CR d
+        let controls = "a\0b\x1b\x7fc\x07\x08\t\n\rd";
+        assert_eq!(controls.len(), 12);
+        assert_eq!(
+            term.paste_encode(controls, false).unwrap(),
+            vec![b'a', b' ', b'b', b' ', b' ', b'c', 0x07, b' ', b'\t', b'\r', b'\r', b'd']
+        );
+        assert_eq!(
+            term.paste_encode(controls, true).unwrap(),
+            vec![
+                0x1b, b'[', b'2', b'0', b'0', b'~', b'a', b' ', b'b', b' ', b' ', b'c', 0x07, b' ',
+                b'\t', b'\n', b'\r', b'd', 0x1b, b'[', b'2', b'0', b'1', b'~'
+            ]
+        );
+
+        let terminator = "a\x1b[201~b";
+        assert_eq!(
+            term.paste_encode(terminator, false).unwrap(),
+            vec![b'a', b' ', b'[', b'2', b'0', b'1', b'~', b'b']
+        );
+        let framed = term.paste_encode(terminator, true).unwrap();
+        assert_eq!(
+            framed,
+            vec![
+                0x1b, b'[', b'2', b'0', b'0', b'~', b'a', b' ', b'[', b'2', b'0', b'1', b'~', b'b',
+                0x1b, b'[', b'2', b'0', b'1', b'~'
+            ]
+        );
+        assert!(term.paste_encode("", false).unwrap().is_empty());
+        assert_eq!(
+            term.paste_encode("", true).unwrap(),
+            vec![0x1b, b'[', b'2', b'0', b'0', b'~', 0x1b, b'[', b'2', b'0', b'1', b'~']
+        );
+    }
+
+    #[test]
+    fn paste_and_mode_query_failure_seams_are_fail_closed() {
+        let term = terminal();
+
+        term.fail_next_paste_encode();
+        let err = term.paste_encode("a", false).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                GhosttyError::Result {
+                    op: "ghostty_paste_encode",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(term.paste_encode("a", false).unwrap(), b"a".to_vec());
+
+        term.fail_next_mode_query();
+        assert!(term.try_bracketed_paste_mode().is_err());
+        assert!(!term.bracketed_paste_mode());
+        assert!(!term.try_bracketed_paste_mode().unwrap());
+    }
+
+    #[test]
+    fn key_event_raii_frees_exactly_once_on_success_and_failure() {
+        let mut term = terminal();
+        let up = PhysicalKey::Code(KeyCode::ArrowUp);
+        let empty = ModifiersState::empty();
+
+        KEY_EVENT_FREES.with(|count| count.set(0));
+        assert_eq!(
+            encode_outcome(&mut term, up, None, true, false, empty).unwrap(),
+            KeyEncodeOutcome::Encoded(vec![0x1b, b'[', b'A'])
+        );
+        assert_eq!(KEY_EVENT_FREES.with(|c| c.get()), 1);
+
+        term.fail_next_key_after_new();
+        let err = encode_outcome(&mut term, up, None, true, false, empty).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                GhosttyError::Result {
+                    op: "ghostty_key_event_set_key",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(KEY_EVENT_FREES.with(|c| c.get()), 2);
     }
 }
