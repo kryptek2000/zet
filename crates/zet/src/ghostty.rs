@@ -50,6 +50,44 @@ const CELL_CODEPOINT: i32 = 1;
 // `GhosttyTerminalOption`: USERDATA=1, WRITE_PTY=2.
 const TERMINAL_OPT_USERDATA: i32 = 1;
 const TERMINAL_OPT_WRITE_PTY: i32 = 2;
+// `GhosttyTerminalData`: ACTIVE_SCREEN=6, MOUSE_TRACKING=11.
+const TERMINAL_DATA_ACTIVE_SCREEN: i32 = 6;
+const TERMINAL_DATA_MOUSE_TRACKING: i32 = 11;
+
+// `GhosttyMouseAction` (`mouse/event.h`): PRESS=0, RELEASE=1, MOTION=2.
+const GHOSTTY_MOUSE_ACTION_PRESS: i32 = 0;
+const GHOSTTY_MOUSE_ACTION_RELEASE: i32 = 1;
+const GHOSTTY_MOUSE_ACTION_MOTION: i32 = 2;
+
+// `GhosttyMouseButton` (`mouse/event.h`).
+const GHOSTTY_MOUSE_BUTTON_LEFT: i32 = 1;
+const GHOSTTY_MOUSE_BUTTON_RIGHT: i32 = 2;
+const GHOSTTY_MOUSE_BUTTON_MIDDLE: i32 = 3;
+const GHOSTTY_MOUSE_BUTTON_FOUR: i32 = 4;
+const GHOSTTY_MOUSE_BUTTON_FIVE: i32 = 5;
+const GHOSTTY_MOUSE_BUTTON_SIX: i32 = 6;
+const GHOSTTY_MOUSE_BUTTON_SEVEN: i32 = 7;
+const GHOSTTY_MOUSE_BUTTON_EIGHT: i32 = 8;
+const GHOSTTY_MOUSE_BUTTON_NINE: i32 = 9;
+const GHOSTTY_MOUSE_BUTTON_TEN: i32 = 10;
+const GHOSTTY_MOUSE_BUTTON_ELEVEN: i32 = 11;
+
+// `GhosttyMouseEncoderOption` (`mouse/encoder.h`).
+const MOUSE_ENCODER_OPT_SIZE: i32 = 3;
+const MOUSE_ENCODER_OPT_ANY_BUTTON_PRESSED: i32 = 4;
+const MOUSE_ENCODER_OPT_TRACK_LAST_CELL: i32 = 5;
+
+// `GhosttyResult` codes used by the mouse encoder.
+const RESULT_OUT_OF_SPACE: i32 = -3;
+
+/// Maximum bytes accepted for one encoded mouse report. The pinned header
+/// documents 128 bytes as enough for typical events; this bound is generous
+/// while still refusing an ABI-broken size request instead of allocating it.
+const MAX_MOUSE_REPORT_BYTES: usize = 1024;
+
+// `GhosttyTerminalScreen` (`terminal.h`): PRIMARY=0, ALTERNATE=1.
+const GHOSTTY_TERMINAL_SCREEN_PRIMARY: i32 = 0;
+const GHOSTTY_TERMINAL_SCREEN_ALTERNATE: i32 = 1;
 
 // `GhosttyStyleFlags` bits (`style.h`): BOLD=1<<0, INVERSE=1<<4.
 const STYLE_FLAG_BOLD: u16 = 1 << 0;
@@ -249,6 +287,237 @@ pub enum KeyEncodeOutcome {
     NoOutput,
 }
 
+/// Normalized mouse action for the pinned Ghostty mouse encoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseAction {
+    Press,
+    Release,
+    Motion,
+}
+
+impl MouseAction {
+    fn native(self) -> i32 {
+        match self {
+            MouseAction::Press => GHOSTTY_MOUSE_ACTION_PRESS,
+            MouseAction::Release => GHOSTTY_MOUSE_ACTION_RELEASE,
+            MouseAction::Motion => GHOSTTY_MOUSE_ACTION_MOTION,
+        }
+    }
+}
+
+/// Mouse button identity in the pinned Ghostty enum.
+///
+/// `Unknown` deliberately fails closed in the encoder (no report) instead of
+/// guessing which extended button a host event meant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseButton {
+    Unknown,
+    Left,
+    Right,
+    Middle,
+    Four,
+    Five,
+    Six,
+    Seven,
+    Eight,
+    Nine,
+    Ten,
+    Eleven,
+}
+
+impl MouseButton {
+    fn native(self) -> i32 {
+        match self {
+            MouseButton::Unknown => 0,
+            MouseButton::Left => GHOSTTY_MOUSE_BUTTON_LEFT,
+            MouseButton::Right => GHOSTTY_MOUSE_BUTTON_RIGHT,
+            MouseButton::Middle => GHOSTTY_MOUSE_BUTTON_MIDDLE,
+            MouseButton::Four => GHOSTTY_MOUSE_BUTTON_FOUR,
+            MouseButton::Five => GHOSTTY_MOUSE_BUTTON_FIVE,
+            MouseButton::Six => GHOSTTY_MOUSE_BUTTON_SIX,
+            MouseButton::Seven => GHOSTTY_MOUSE_BUTTON_SEVEN,
+            MouseButton::Eight => GHOSTTY_MOUSE_BUTTON_EIGHT,
+            MouseButton::Nine => GHOSTTY_MOUSE_BUTTON_NINE,
+            MouseButton::Ten => GHOSTTY_MOUSE_BUTTON_TEN,
+            MouseButton::Eleven => GHOSTTY_MOUSE_BUTTON_ELEVEN,
+        }
+    }
+}
+
+/// Pixel geometry of the rendered terminal viewport.
+///
+/// Coordinates originate at the window's top-left in physical pixels, while
+/// the Ghostty mouse encoder expects surface-space pixels for its own
+/// viewport-sized screen. `origin_x`/`origin_y` are the terminal viewport's
+/// pixel offset (rail/tab-bar/panel chrome) and are translated exactly once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MouseGeometry {
+    pub origin_x: u32,
+    pub origin_y: u32,
+    pub cols: u32,
+    pub rows: u32,
+    pub cell_width: u32,
+    pub cell_height: u32,
+}
+
+impl MouseGeometry {
+    /// Build geometry from cell-space layout coordinates and the actual
+    /// renderer cell size. Returns `None` for zero dimensions or overflow so
+    /// callers fail closed without inventing coordinates.
+    pub fn from_cell_viewport(
+        vp_x: u32,
+        vp_y: u32,
+        cols: u32,
+        rows: u32,
+        cell_width: u32,
+        cell_height: u32,
+    ) -> Option<Self> {
+        if cols == 0 || rows == 0 || cell_width == 0 || cell_height == 0 {
+            return None;
+        }
+        vp_x.checked_mul(cell_width)?;
+        vp_y.checked_mul(cell_height)?;
+        cols.checked_mul(cell_width)?;
+        rows.checked_mul(cell_height)?;
+        Some(Self {
+            origin_x: vp_x * cell_width,
+            origin_y: vp_y * cell_height,
+            cols,
+            rows,
+            cell_width,
+            cell_height,
+        })
+    }
+
+    pub fn width_px(self) -> Option<u32> {
+        self.cols.checked_mul(self.cell_width)
+    }
+
+    pub fn height_px(self) -> Option<u32> {
+        self.rows.checked_mul(self.cell_height)
+    }
+
+    /// Translate a window-space pixel position into viewport-local pixels.
+    /// Non-finite or overflowing positions return `None`.
+    ///
+    /// Out-of-viewport coordinates are preserved as signed local pixels so the
+    /// pinned Ghostty mouse encoder can apply its own semantics: when the
+    /// authoritative tracking query succeeds and tracking remains active,
+    /// capture forwards a release to the encoder, while protocol bytes are
+    /// emitted only when the active mode/format permits them (outside
+    /// position alone does not suppress a mode-eligible release). On a query
+    /// error or disabled tracking, the captured button is cleared without
+    /// protocol output. Out-of-viewport motion is reported only for
+    /// motion-capable modes while a button is held.
+    pub fn local_position(self, x: f64, y: f64) -> Option<(f64, f64)> {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let width = self.width_px()?;
+        let height = self.height_px()?;
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let local_x = x - self.origin_x as f64;
+        let local_y = y - self.origin_y as f64;
+        if !local_x.is_finite()
+            || !local_y.is_finite()
+            || !(local_x as f32).is_finite()
+            || !(local_y as f32).is_finite()
+        {
+            return None;
+        }
+        Some((local_x, local_y))
+    }
+
+    /// Translate a window-space pixel position into viewport-local pixels
+    /// only when it lies inside the terminal viewport. Non-finite or
+    /// out-of-viewport positions return `None`.
+    pub fn local_point(self, x: f64, y: f64) -> Option<(f64, f64)> {
+        let width = self.width_px()?;
+        let height = self.height_px()?;
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let (local_x, local_y) = self.local_position(x, y)?;
+        if local_x < 0.0 || local_y < 0.0 || local_x > width as f64 || local_y > height as f64 {
+            return None;
+        }
+        Some((local_x, local_y))
+    }
+
+    fn encoder_size(self) -> Result<GhosttyMouseEncoderSize, GhosttyError> {
+        let width = self.width_px();
+        let height = self.height_px();
+        let (Some(width), Some(height)) = (width, height) else {
+            return Err(GhosttyError::InvalidMouseGeometry {
+                cols: self.cols,
+                rows: self.rows,
+                cell_width: self.cell_width,
+                cell_height: self.cell_height,
+            });
+        };
+        if width == 0
+            || height == 0
+            || self.cell_width == 0
+            || self.cell_height == 0
+            || self.cols == 0
+            || self.rows == 0
+        {
+            return Err(GhosttyError::InvalidMouseGeometry {
+                cols: self.cols,
+                rows: self.rows,
+                cell_width: self.cell_width,
+                cell_height: self.cell_height,
+            });
+        }
+        Ok(GhosttyMouseEncoderSize {
+            size: std::mem::size_of::<GhosttyMouseEncoderSize>(),
+            screen_width: width,
+            screen_height: height,
+            cell_width: self.cell_width,
+            cell_height: self.cell_height,
+            padding_top: 0,
+            padding_bottom: 0,
+            padding_right: 0,
+            padding_left: 0,
+        })
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GhosttyMouseEncoderSize {
+    size: usize,
+    screen_width: u32,
+    screen_height: u32,
+    cell_width: u32,
+    cell_height: u32,
+    padding_top: u32,
+    padding_bottom: u32,
+    padding_right: u32,
+    padding_left: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct GhosttyMousePosition {
+    x: f32,
+    y: f32,
+}
+
+/// Normalized host mouse input for the Ghostty encoder.
+#[derive(Debug, Clone, Copy)]
+pub struct MouseInput {
+    pub action: MouseAction,
+    pub button: Option<MouseButton>,
+    pub mods: winit::keyboard::ModifiersState,
+    pub x: f64,
+    pub y: f64,
+    pub geometry: MouseGeometry,
+    pub any_button_pressed: bool,
+}
+
 /// Cell geometry handed to the library's pixel math. ZET draws with the GPU
 /// cell size; the library only needs this for size reports and image layout.
 const CELL_WIDTH_PX: u32 = 8;
@@ -317,6 +586,10 @@ const _: () = {
     assert!(std::mem::align_of::<GhosttyStyle>() == 2);
     assert!(std::mem::size_of::<GhosttyRenderStateCursor>() == 24);
     assert!(std::mem::align_of::<GhosttyRenderStateCursor>() == 8);
+    assert!(std::mem::size_of::<GhosttyMouseEncoderSize>() == 40);
+    assert!(std::mem::align_of::<GhosttyMouseEncoderSize>() == 8);
+    assert!(std::mem::size_of::<GhosttyMousePosition>() == 8);
+    assert!(std::mem::align_of::<GhosttyMousePosition>() == 4);
 };
 
 type GhosttyTerminalHandle = *mut c_void;
@@ -436,10 +709,48 @@ extern "C" {
         buf_len: usize,
         out_written: *mut usize,
     ) -> GhosttyResult;
+    fn ghostty_mouse_event_new(
+        allocator: *const c_void,
+        event: *mut GhosttyMouseEventHandle,
+    ) -> GhosttyResult;
+    fn ghostty_mouse_event_free(event: GhosttyMouseEventHandle);
+    fn ghostty_mouse_event_set_action(event: GhosttyMouseEventHandle, action: i32)
+        -> GhosttyResult;
+    fn ghostty_mouse_event_set_button(event: GhosttyMouseEventHandle, button: i32)
+        -> GhosttyResult;
+    fn ghostty_mouse_event_clear_button(event: GhosttyMouseEventHandle) -> GhosttyResult;
+    fn ghostty_mouse_event_set_mods(event: GhosttyMouseEventHandle, mods: u16) -> GhosttyResult;
+    fn ghostty_mouse_event_set_position(
+        event: GhosttyMouseEventHandle,
+        position: GhosttyMousePosition,
+    ) -> GhosttyResult;
+    fn ghostty_mouse_encoder_new(
+        allocator: *const c_void,
+        encoder: *mut GhosttyMouseEncoderHandle,
+    ) -> GhosttyResult;
+    fn ghostty_mouse_encoder_free(encoder: GhosttyMouseEncoderHandle);
+    fn ghostty_mouse_encoder_set(
+        encoder: GhosttyMouseEncoderHandle,
+        option: i32,
+        value: *const c_void,
+    ) -> GhosttyResult;
+    fn ghostty_mouse_encoder_set_from_terminal(
+        encoder: GhosttyMouseEncoderHandle,
+        terminal: GhosttyTerminalHandle,
+    ) -> GhosttyResult;
+    fn ghostty_mouse_encoder_encode(
+        encoder: GhosttyMouseEncoderHandle,
+        event: GhosttyMouseEventHandle,
+        buf: *mut u8,
+        buf_len: usize,
+        out_written: *mut usize,
+    ) -> GhosttyResult;
 }
 
 type GhosttyKeyEventHandle = *mut c_void;
 type GhosttyKeyEncoderHandle = *mut c_void;
+type GhosttyMouseEventHandle = *mut c_void;
+type GhosttyMouseEncoderHandle = *mut c_void;
 
 /// RAII owner for one `GhosttyKeyEvent` handle.
 ///
@@ -482,6 +793,52 @@ impl Drop for KeyEvent {
     fn drop(&mut self) {
         if !self.handle.is_null() {
             free_key_event(self.handle);
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+/// RAII owner for one `GhosttyMouseEvent` handle.
+///
+/// Like [`KeyEvent`], `Drop` is the single free path so every setter/encode
+/// error and unwind releases the event exactly once.
+struct MouseEvent {
+    handle: GhosttyMouseEventHandle,
+}
+
+impl MouseEvent {
+    fn new() -> Result<Self, GhosttyError> {
+        let mut handle: GhosttyMouseEventHandle = std::ptr::null_mut();
+        unsafe {
+            check_result(
+                "ghostty_mouse_event_new",
+                ghostty_mouse_event_new(std::ptr::null(), &mut handle),
+            )?;
+        }
+        let handle = check_handle("ghostty_mouse_event_new", handle)?;
+        Ok(Self { handle })
+    }
+
+    fn handle(&self) -> GhosttyMouseEventHandle {
+        self.handle
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static MOUSE_EVENT_FREES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn free_mouse_event(handle: GhosttyMouseEventHandle) {
+    #[cfg(test)]
+    MOUSE_EVENT_FREES.with(|count| count.set(count.get() + 1));
+    unsafe { ghostty_mouse_event_free(handle) }
+}
+
+impl Drop for MouseEvent {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            free_mouse_event(self.handle);
             self.handle = std::ptr::null_mut();
         }
     }
@@ -533,6 +890,15 @@ pub enum GhosttyError {
         expected_cols: u16,
         actual_cols: u16,
     },
+    /// Mouse geometry was empty or could not be converted to pixel bounds.
+    InvalidMouseGeometry {
+        cols: u32,
+        rows: u32,
+        cell_width: u32,
+        cell_height: u32,
+    },
+    /// A library-reported encoded output exceeded the adapter's safety bound.
+    OutputLimitExceeded { op: &'static str, needed: usize },
 }
 impl fmt::Display for GhosttyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -557,6 +923,18 @@ impl fmt::Display for GhosttyError {
                 f,
                 "incomplete frame: expected {expected_cols}x{expected_rows}, got {actual_cols}x{actual_rows}"
             ),
+            GhosttyError::InvalidMouseGeometry {
+                cols,
+                rows,
+                cell_width,
+                cell_height,
+            } => write!(
+                f,
+                "invalid mouse geometry: {cols}x{rows} cells at {cell_width}x{cell_height} px"
+            ),
+            GhosttyError::OutputLimitExceeded { op, needed } => {
+                write!(f, "{op} requires {needed} bytes, above safety limit")
+            }
         }
     }
 }
@@ -610,12 +988,29 @@ pub struct GhosttyTerminal {
     render_state: GhosttyRenderState,
     replies: Box<PtyReplySink>,
     key_encoder: GhosttyKeyEncoderHandle,
+    mouse_encoder: GhosttyMouseEncoderHandle,
+    /// Set whenever the terminal stream may have changed mouse modes or
+    /// alternate screen state; next mouse encode syncs from the terminal.
+    mouse_dirty: bool,
+    /// Last encoder geometry installed so unchanged geometry does not reset
+    /// the encoder's motion-deduplication cell.
+    mouse_size: Option<GhosttyMouseEncoderSize>,
     #[cfg(test)]
     fail_key_after_new: std::cell::Cell<bool>,
     #[cfg(test)]
     fail_mode_query: std::cell::Cell<bool>,
     #[cfg(test)]
     fail_paste_encode: std::cell::Cell<bool>,
+    #[cfg(test)]
+    fail_mouse_after_new: std::cell::Cell<bool>,
+    #[cfg(test)]
+    fail_mouse_sync: std::cell::Cell<bool>,
+    #[cfg(test)]
+    fail_mouse_encode: std::cell::Cell<bool>,
+    #[cfg(test)]
+    fail_mouse_tracking_query: std::cell::Cell<bool>,
+    #[cfg(test)]
+    fail_active_screen_query: std::cell::Cell<bool>,
 }
 
 impl GhosttyTerminal {
@@ -648,12 +1043,25 @@ impl GhosttyTerminal {
                 render_state,
                 replies: Box::new(PtyReplySink::default()),
                 key_encoder: std::ptr::null_mut(),
+                mouse_encoder: std::ptr::null_mut(),
+                mouse_dirty: true,
+                mouse_size: None,
                 #[cfg(test)]
                 fail_key_after_new: std::cell::Cell::new(false),
                 #[cfg(test)]
                 fail_mode_query: std::cell::Cell::new(false),
                 #[cfg(test)]
                 fail_paste_encode: std::cell::Cell::new(false),
+                #[cfg(test)]
+                fail_mouse_after_new: std::cell::Cell::new(false),
+                #[cfg(test)]
+                fail_mouse_sync: std::cell::Cell::new(false),
+                #[cfg(test)]
+                fail_mouse_encode: std::cell::Cell::new(false),
+                #[cfg(test)]
+                fail_mouse_tracking_query: std::cell::Cell::new(false),
+                #[cfg(test)]
+                fail_active_screen_query: std::cell::Cell::new(false),
             };
             // Responses are only truthful if the callback is installed before
             // the first byte arrives; a failure here fails construction.
@@ -666,6 +1074,24 @@ impl GhosttyTerminal {
             )?;
             let encoder = check_handle("ghostty_key_encoder_new", encoder)?;
             this.key_encoder = encoder;
+            // Mouse encoder is configured from authoritative terminal state
+            // and the renderer's actual viewport geometry before each encode.
+            let mut mouse_encoder: GhosttyMouseEncoderHandle = std::ptr::null_mut();
+            check_result(
+                "ghostty_mouse_encoder_new",
+                ghostty_mouse_encoder_new(std::ptr::null(), &mut mouse_encoder),
+            )?;
+            let mouse_encoder = check_handle("ghostty_mouse_encoder_new", mouse_encoder)?;
+            this.mouse_encoder = mouse_encoder;
+            let track_last_cell = true;
+            check_result(
+                "ghostty_mouse_encoder_set(track_last_cell)",
+                ghostty_mouse_encoder_set(
+                    this.mouse_encoder,
+                    MOUSE_ENCODER_OPT_TRACK_LAST_CELL,
+                    &track_last_cell as *const bool as *const c_void,
+                ),
+            )?;
             Ok(this)
         }
     }
@@ -692,6 +1118,7 @@ impl GhosttyTerminal {
     /// actually report a result (construction, resize, render state).
     pub fn feed(&mut self, bytes: &[u8]) {
         unsafe { ghostty_terminal_vt_write(self.term, bytes.as_ptr(), bytes.len()) }
+        self.mouse_dirty = true;
     }
 
     /// Take the responses produced since the last call, in program order.
@@ -736,6 +1163,227 @@ impl GhosttyTerminal {
     /// (fail closed for multiline paste).
     pub fn bracketed_paste_mode(&self) -> bool {
         self.try_bracketed_paste_mode().unwrap_or(false)
+    }
+
+    /// Query the authoritative active screen from Ghostty.
+    pub fn active_screen_alternate(&self) -> Result<bool, GhosttyError> {
+        #[cfg(test)]
+        if self.fail_active_screen_query.replace(false) {
+            return Err(GhosttyError::Result {
+                op: "ghostty_terminal_get(active_screen)",
+                code: -2,
+            });
+        }
+        let mut screen: i32 = -1;
+        unsafe {
+            check_result(
+                "ghostty_terminal_get(active_screen)",
+                ghostty_terminal_get(
+                    self.term,
+                    TERMINAL_DATA_ACTIVE_SCREEN,
+                    &mut screen as *mut i32 as *mut c_void,
+                ),
+            )?;
+        }
+        match screen {
+            GHOSTTY_TERMINAL_SCREEN_PRIMARY => Ok(false),
+            GHOSTTY_TERMINAL_SCREEN_ALTERNATE => Ok(true),
+            _ => Err(GhosttyError::Result {
+                op: "ghostty_terminal_get(active_screen)",
+                code: -1,
+            }),
+        }
+    }
+
+    /// Query whether Ghostty has any mouse tracking mode enabled.
+    pub fn mouse_tracking_active(&self) -> Result<bool, GhosttyError> {
+        #[cfg(test)]
+        if self.fail_mouse_tracking_query.replace(false) {
+            return Err(GhosttyError::Result {
+                op: "ghostty_terminal_get(mouse_tracking)",
+                code: -2,
+            });
+        }
+        let mut tracking = false;
+        unsafe {
+            check_result(
+                "ghostty_terminal_get(mouse_tracking)",
+                ghostty_terminal_get(
+                    self.term,
+                    TERMINAL_DATA_MOUSE_TRACKING,
+                    &mut tracking as *mut bool as *mut c_void,
+                ),
+            )?;
+        }
+        Ok(tracking)
+    }
+
+    /// Sync the mouse encoder options from authoritative terminal state and
+    /// the renderer's actual viewport geometry.
+    fn sync_mouse_encoder(&mut self, size: &GhosttyMouseEncoderSize) -> Result<(), GhosttyError> {
+        #[cfg(test)]
+        if self.fail_mouse_sync.replace(false) {
+            return Err(GhosttyError::Result {
+                op: "ghostty_mouse_encoder_set_from_terminal",
+                code: -2,
+            });
+        }
+        unsafe {
+            if self.mouse_dirty {
+                check_result(
+                    "ghostty_mouse_encoder_set_from_terminal",
+                    ghostty_mouse_encoder_set_from_terminal(self.mouse_encoder, self.term),
+                )?;
+                self.mouse_dirty = false;
+            }
+            if self.mouse_size.as_ref() != Some(size) {
+                check_result(
+                    "ghostty_mouse_encoder_set(size)",
+                    ghostty_mouse_encoder_set(
+                        self.mouse_encoder,
+                        MOUSE_ENCODER_OPT_SIZE,
+                        size as *const GhosttyMouseEncoderSize as *const c_void,
+                    ),
+                )?;
+                self.mouse_size = Some(*size);
+            }
+        }
+        Ok(())
+    }
+
+    /// Encode one mouse event through Ghostty's authoritative event+encoder
+    /// APIs. Positions outside the terminal viewport are passed to the pinned
+    /// encoder with signed local coordinates: the window forwards a captured
+    /// release here only after the authoritative tracking query succeeds and
+    /// tracking remains active, while protocol bytes are emitted only when the
+    /// active mode/format permits them (outside position alone does not suppress
+    /// a mode-eligible release). On a tracking-query error or disabled tracking
+    /// the captured button is cleared without protocol output. Out-of-viewport
+    /// motion is reported only in motion-capable modes while a button is held.
+    /// Non-finite coordinates, disabled tracking, unsupported buttons and FFI
+    /// errors yield no fallback bytes (or an error the caller fails closed on);
+    /// no legacy translator participates.
+    pub fn encode_mouse(&mut self, input: MouseInput) -> Result<Option<Vec<u8>>, GhosttyError> {
+        let MouseInput {
+            action,
+            button,
+            mods,
+            x,
+            y,
+            geometry,
+            any_button_pressed,
+        } = input;
+        let size = geometry.encoder_size()?;
+        let Some((local_x, local_y)) = geometry.local_position(x, y) else {
+            return Ok(None);
+        };
+        unsafe {
+            let ev = MouseEvent::new()?;
+            #[cfg(test)]
+            if self.fail_mouse_after_new.replace(false) {
+                return Err(GhosttyError::Result {
+                    op: "ghostty_mouse_event_set_action",
+                    code: -2,
+                });
+            }
+            let handle = ev.handle();
+            check_result(
+                "ghostty_mouse_event_set_action",
+                ghostty_mouse_event_set_action(handle, action.native()),
+            )?;
+            match button {
+                Some(button) => check_result(
+                    "ghostty_mouse_event_set_button",
+                    ghostty_mouse_event_set_button(handle, button.native()),
+                )?,
+                None => check_result(
+                    "ghostty_mouse_event_clear_button",
+                    ghostty_mouse_event_clear_button(handle),
+                )?,
+            }
+            let gmods = map_mouse_mods(&mods);
+            check_result(
+                "ghostty_mouse_event_set_mods",
+                ghostty_mouse_event_set_mods(handle, gmods),
+            )?;
+            check_result(
+                "ghostty_mouse_event_set_position",
+                ghostty_mouse_event_set_position(
+                    handle,
+                    GhosttyMousePosition {
+                        x: local_x as f32,
+                        y: local_y as f32,
+                    },
+                ),
+            )?;
+            self.sync_mouse_encoder(&size)?;
+            check_result(
+                "ghostty_mouse_encoder_set(any_button_pressed)",
+                ghostty_mouse_encoder_set(
+                    self.mouse_encoder,
+                    MOUSE_ENCODER_OPT_ANY_BUTTON_PRESSED,
+                    &any_button_pressed as *const bool as *const c_void,
+                ),
+            )?;
+            #[cfg(test)]
+            if self.fail_mouse_encode.replace(false) {
+                return Err(GhosttyError::Result {
+                    op: "ghostty_mouse_encoder_encode",
+                    code: -2,
+                });
+            }
+            let mut needed = 0usize;
+            let r = ghostty_mouse_encoder_encode(
+                self.mouse_encoder,
+                handle,
+                std::ptr::null_mut(),
+                0,
+                &mut needed,
+            );
+            if r == RESULT_SUCCESS {
+                return Ok(None);
+            }
+            if r != RESULT_OUT_OF_SPACE {
+                return Err(GhosttyError::Result {
+                    op: "ghostty_mouse_encoder_encode",
+                    code: r,
+                });
+            }
+            if needed == 0 {
+                return Ok(None);
+            }
+            if needed > MAX_MOUSE_REPORT_BYTES {
+                return Err(GhosttyError::OutputLimitExceeded {
+                    op: "ghostty_mouse_encoder_encode",
+                    needed,
+                });
+            }
+            let mut buf = vec![0u8; needed];
+            let mut written = 0usize;
+            let r = ghostty_mouse_encoder_encode(
+                self.mouse_encoder,
+                handle,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut written,
+            );
+            if r != RESULT_SUCCESS {
+                return Err(GhosttyError::Result {
+                    op: "ghostty_mouse_encoder_encode",
+                    code: r,
+                });
+            }
+            if written > buf.len() {
+                return Err(GhosttyError::Result {
+                    op: "ghostty_mouse_encoder_encode",
+                    code: -1,
+                });
+            }
+            if written == 0 {
+                return Ok(None);
+            }
+            Ok(Some(buf[..written].to_vec()))
+        }
     }
 
     /// Encode a winit key event using Ghostty's authoritative keyboard
@@ -874,6 +1522,36 @@ impl GhosttyTerminal {
     #[cfg(test)]
     pub(crate) fn fail_next_paste_encode(&self) {
         self.fail_paste_encode.set(true);
+    }
+
+    /// Test seam: fail the next mouse encode after its event exists.
+    #[cfg(test)]
+    pub(crate) fn fail_next_mouse_after_new(&self) {
+        self.fail_mouse_after_new.set(true);
+    }
+
+    /// Test seam: fail the next mouse encoder sync.
+    #[cfg(test)]
+    pub(crate) fn fail_next_mouse_sync(&self) {
+        self.fail_mouse_sync.set(true);
+    }
+
+    /// Test seam: fail the next mouse encode call.
+    #[cfg(test)]
+    pub(crate) fn fail_next_mouse_encode(&self) {
+        self.fail_mouse_encode.set(true);
+    }
+
+    /// Test seam: fail the next mouse tracking query.
+    #[cfg(test)]
+    pub(crate) fn fail_next_mouse_tracking_query(&self) {
+        self.fail_mouse_tracking_query.set(true);
+    }
+
+    /// Test seam: fail the next active-screen query.
+    #[cfg(test)]
+    pub(crate) fn fail_next_active_screen_query(&self) {
+        self.fail_active_screen_query.set(true);
     }
 
     /// Authoritative paste encoding/sanitization via libghostty-vt.
@@ -1181,6 +1859,10 @@ unsafe fn read_cell(cells: GhosttyRenderStateRowCells) -> Result<GhosttyCell, Gh
 impl Drop for GhosttyTerminal {
     fn drop(&mut self) {
         unsafe {
+            if !self.mouse_encoder.is_null() {
+                ghostty_mouse_encoder_free(self.mouse_encoder);
+                self.mouse_encoder = std::ptr::null_mut();
+            }
             if !self.key_encoder.is_null() {
                 ghostty_key_encoder_free(self.key_encoder);
                 self.key_encoder = std::ptr::null_mut();
@@ -1195,6 +1877,23 @@ impl Drop for GhosttyTerminal {
             }
         }
     }
+}
+
+fn map_mouse_mods(mods: &winit::keyboard::ModifiersState) -> u16 {
+    let mut gmods = 0u16;
+    if mods.contains(winit::keyboard::ModifiersState::SHIFT) {
+        gmods |= GHOSTTY_MODS_SHIFT;
+    }
+    if mods.contains(winit::keyboard::ModifiersState::CONTROL) {
+        gmods |= GHOSTTY_MODS_CTRL;
+    }
+    if mods.contains(winit::keyboard::ModifiersState::ALT) {
+        gmods |= GHOSTTY_MODS_ALT;
+    }
+    if mods.contains(winit::keyboard::ModifiersState::SUPER) {
+        gmods |= GHOSTTY_MODS_SUPER;
+    }
+    gmods
 }
 
 /// Map a winit physical key to the pinned Ghostty physical key enum.
@@ -2166,5 +2865,814 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(KEY_EVENT_FREES.with(|c| c.get()), 2);
+    }
+
+    fn mouse_geom() -> MouseGeometry {
+        MouseGeometry::from_cell_viewport(0, 0, 80, 24, 10, 20).unwrap()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_mouse_result(
+        term: &mut GhosttyTerminal,
+        action: MouseAction,
+        button: Option<MouseButton>,
+        mods: ModifiersState,
+        x: f64,
+        y: f64,
+        geometry: MouseGeometry,
+        any_button_pressed: bool,
+    ) -> Result<Option<Vec<u8>>, GhosttyError> {
+        term.encode_mouse(MouseInput {
+            action,
+            button,
+            mods,
+            x,
+            y,
+            geometry,
+            any_button_pressed,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_mouse_bytes(
+        term: &mut GhosttyTerminal,
+        geom: MouseGeometry,
+        action: MouseAction,
+        button: Option<MouseButton>,
+        mods: ModifiersState,
+        x: f64,
+        y: f64,
+        any_button_pressed: bool,
+    ) -> Option<Vec<u8>> {
+        encode_mouse_result(term, action, button, mods, x, y, geom, any_button_pressed).unwrap()
+    }
+
+    #[test]
+    fn mouse_geometry_layouts_match_pinned_header() {
+        assert_eq!(std::mem::size_of::<GhosttyMouseEncoderSize>(), 40);
+        assert_eq!(std::mem::align_of::<GhosttyMouseEncoderSize>(), 8);
+        assert_eq!(std::mem::size_of::<GhosttyMousePosition>(), 8);
+        assert_eq!(std::mem::align_of::<GhosttyMousePosition>(), 4);
+        assert!(MouseGeometry::from_cell_viewport(0, 0, 0, 24, 10, 20).is_none());
+        assert!(MouseGeometry::from_cell_viewport(0, 0, 80, 0, 10, 20).is_none());
+        assert!(MouseGeometry::from_cell_viewport(0, 0, 80, 24, 0, 20).is_none());
+        assert!(MouseGeometry::from_cell_viewport(0, 0, 80, 24, 10, 0).is_none());
+        assert!(MouseGeometry::from_cell_viewport(u32::MAX, 0, 80, 24, 10, 20).is_none());
+    }
+
+    #[test]
+    fn mouse_tracking_modes_and_sgr_protocol_bytes_are_exact() {
+        let mut term = terminal();
+        let geom = mouse_geom();
+        let empty = ModifiersState::empty();
+        let press = |t: &mut GhosttyTerminal, b, x, y, any| {
+            encode_mouse_bytes(t, geom, MouseAction::Press, Some(b), empty, x, y, any)
+        };
+        let release = |t: &mut GhosttyTerminal, b, x, y| {
+            encode_mouse_bytes(t, geom, MouseAction::Release, Some(b), empty, x, y, false)
+        };
+
+        // Disabled: no output for any action/button.
+        assert_eq!(press(&mut term, MouseButton::Left, 0.0, 0.0, true), None);
+        assert_eq!(release(&mut term, MouseButton::Left, 0.0, 0.0), None);
+        assert_eq!(
+            encode_mouse_bytes(
+                &mut term,
+                geom,
+                MouseAction::Motion,
+                None,
+                empty,
+                0.0,
+                0.0,
+                false
+            ),
+            None
+        );
+
+        // Normal (1000) + SGR (1006).
+        term.feed(b"\x1b[?1000h\x1b[?1006h");
+        assert_eq!(
+            press(&mut term, MouseButton::Left, 0.0, 0.0, true),
+            Some(b"\x1b[<0;1;1M".to_vec())
+        );
+        assert_eq!(
+            release(&mut term, MouseButton::Left, 0.0, 0.0),
+            Some(b"\x1b[<0;1;1m".to_vec())
+        );
+        assert_eq!(
+            press(&mut term, MouseButton::Middle, 0.0, 0.0, true),
+            Some(b"\x1b[<1;1;1M".to_vec())
+        );
+        assert_eq!(
+            release(&mut term, MouseButton::Right, 10.0, 20.0),
+            Some(b"\x1b[<2;2;2m".to_vec())
+        );
+        assert_eq!(
+            press(&mut term, MouseButton::Four, 0.0, 0.0, true),
+            Some(b"\x1b[<64;1;1M".to_vec())
+        );
+        assert_eq!(
+            press(&mut term, MouseButton::Five, 0.0, 0.0, true),
+            Some(b"\x1b[<65;1;1M".to_vec())
+        );
+        // Normal mode ignores motion even while a button is held.
+        assert_eq!(
+            encode_mouse_bytes(
+                &mut term,
+                geom,
+                MouseAction::Motion,
+                Some(MouseButton::Left),
+                empty,
+                10.0,
+                20.0,
+                true
+            ),
+            None
+        );
+
+        // Button-event (1002): motion requires a held button; drag reports it.
+        term.feed(b"\x1b[?1000l\x1b[?1002h");
+        assert_eq!(
+            encode_mouse_bytes(
+                &mut term,
+                geom,
+                MouseAction::Motion,
+                None,
+                empty,
+                0.0,
+                0.0,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            encode_mouse_bytes(
+                &mut term,
+                geom,
+                MouseAction::Motion,
+                Some(MouseButton::Left),
+                empty,
+                10.0,
+                20.0,
+                true
+            ),
+            Some(b"\x1b[<32;2;2M".to_vec())
+        );
+        assert_eq!(
+            release(&mut term, MouseButton::Right, 20.0, 40.0),
+            Some(b"\x1b[<2;3;3m".to_vec())
+        );
+
+        // Any-event (1003): buttonless and dragged motion are reported.
+        term.feed(b"\x1b[?1002l\x1b[?1003h");
+        assert_eq!(
+            encode_mouse_bytes(
+                &mut term,
+                geom,
+                MouseAction::Motion,
+                None,
+                empty,
+                0.0,
+                0.0,
+                false
+            ),
+            Some(b"\x1b[<35;1;1M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_bytes(
+                &mut term,
+                geom,
+                MouseAction::Motion,
+                Some(MouseButton::Left),
+                empty,
+                10.0,
+                20.0,
+                true
+            ),
+            Some(b"\x1b[<32;2;2M".to_vec())
+        );
+
+        // Disabling returns to no output (no observer mode involved).
+        term.feed(b"\x1b[?1003l");
+        assert_eq!(press(&mut term, MouseButton::Left, 0.0, 0.0, true), None);
+        assert!(!term.mouse_tracking_active().unwrap());
+    }
+
+    #[test]
+    fn mouse_modifiers_x10_and_supported_format_modes_bytes() {
+        let mut term = terminal();
+        let geom = mouse_geom();
+        let empty = ModifiersState::empty();
+        let all = ModifiersState::SHIFT | ModifiersState::CONTROL | ModifiersState::ALT;
+
+        term.feed(b"\x1b[?9h");
+        assert_eq!(
+            encode_mouse_bytes(
+                &mut term,
+                geom,
+                MouseAction::Press,
+                Some(MouseButton::Left),
+                all,
+                0.0,
+                0.0,
+                true
+            ),
+            Some(vec![0x1b, b'[', b'M', 32, 33, 33])
+        );
+        assert_eq!(
+            encode_mouse_bytes(
+                &mut term,
+                geom,
+                MouseAction::Release,
+                Some(MouseButton::Left),
+                empty,
+                0.0,
+                0.0,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            encode_mouse_bytes(
+                &mut term,
+                geom,
+                MouseAction::Press,
+                Some(MouseButton::Four),
+                empty,
+                0.0,
+                0.0,
+                true
+            ),
+            None
+        );
+
+        term.feed(b"\x1b[?9l\x1b[?1000h\x1b[?1006h");
+        let sgr_mod = encode_mouse_bytes(
+            &mut term,
+            geom,
+            MouseAction::Press,
+            Some(MouseButton::Left),
+            all,
+            0.0,
+            0.0,
+            true,
+        );
+        // SGR button code 0 + shift(4) + alt(8) + ctrl(16) = 28.
+        assert_eq!(sgr_mod, Some(b"\x1b[<28;1;1M".to_vec()));
+        let super_only = encode_mouse_bytes(
+            &mut term,
+            geom,
+            MouseAction::Press,
+            Some(MouseButton::Left),
+            ModifiersState::SUPER,
+            0.0,
+            0.0,
+            true,
+        );
+        assert_eq!(super_only, Some(b"\x1b[<0;1;1M".to_vec()));
+
+        term.feed(b"\x1b[?1006l\x1b[?1005h");
+        assert_eq!(
+            encode_mouse_bytes(
+                &mut term,
+                geom,
+                MouseAction::Press,
+                Some(MouseButton::Left),
+                empty,
+                0.0,
+                0.0,
+                true
+            ),
+            Some(b"\x1b[M !!".to_vec())
+        );
+
+        term.feed(b"\x1b[?1005l\x1b[?1015h");
+        assert_eq!(
+            encode_mouse_bytes(
+                &mut term,
+                geom,
+                MouseAction::Press,
+                Some(MouseButton::Left),
+                empty,
+                10.0,
+                20.0,
+                true
+            ),
+            Some(b"\x1b[32;2;2M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_bytes(
+                &mut term,
+                geom,
+                MouseAction::Release,
+                Some(MouseButton::Left),
+                empty,
+                10.0,
+                20.0,
+                false
+            ),
+            Some(b"\x1b[35;2;2M".to_vec())
+        );
+
+        term.feed(b"\x1b[?1015l\x1b[?1016h");
+        assert_eq!(
+            encode_mouse_bytes(
+                &mut term,
+                geom,
+                MouseAction::Press,
+                Some(MouseButton::Left),
+                empty,
+                10.0,
+                20.0,
+                true
+            ),
+            Some(b"\x1b[<0;10;20M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_bytes(
+                &mut term,
+                geom,
+                MouseAction::Release,
+                Some(MouseButton::Left),
+                empty,
+                10.0,
+                20.0,
+                false
+            ),
+            Some(b"\x1b[<0;10;20m".to_vec())
+        );
+    }
+
+    #[test]
+    fn mouse_out_of_viewport_follows_pinned_release_and_motion_rules() {
+        let mut term = terminal();
+        let geom = mouse_geom();
+        let empty = ModifiersState::empty();
+        term.feed(b"\x1b[?1003h\x1b[?1006h");
+
+        // Any-event motion without a held button is dropped outside.
+        assert_eq!(
+            encode_mouse_bytes(
+                &mut term,
+                geom,
+                MouseAction::Motion,
+                None,
+                empty,
+                -5.0,
+                0.0,
+                false
+            ),
+            None
+        );
+        // Captured motion outside reports with the pinned clamped cell.
+        assert_eq!(
+            encode_mouse_bytes(
+                &mut term,
+                geom,
+                MouseAction::Motion,
+                Some(MouseButton::Left),
+                empty,
+                -5.0,
+                0.0,
+                true
+            ),
+            Some(b"\x1b[<32;1;1M".to_vec())
+        );
+        // This fixture's negotiated any-event SGR mode emits its
+        // outside-viewport release.
+        assert_eq!(
+            encode_mouse_bytes(
+                &mut term,
+                geom,
+                MouseAction::Release,
+                Some(MouseButton::Right),
+                empty,
+                900.0,
+                500.0,
+                false
+            ),
+            Some(b"\x1b[<2;80;24m".to_vec())
+        );
+        // Non-finite positions fail closed.
+        assert_eq!(
+            encode_mouse_bytes(
+                &mut term,
+                geom,
+                MouseAction::Release,
+                Some(MouseButton::Left),
+                empty,
+                f64::INFINITY,
+                0.0,
+                false
+            ),
+            None
+        );
+
+        // Normal mode suppresses outside press/motion but keeps the release.
+        term.feed(b"\x1b[?1003l\x1b[?1000h");
+        assert_eq!(
+            encode_mouse_bytes(
+                &mut term,
+                geom,
+                MouseAction::Press,
+                Some(MouseButton::Left),
+                empty,
+                -5.0,
+                0.0,
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            encode_mouse_bytes(
+                &mut term,
+                geom,
+                MouseAction::Release,
+                Some(MouseButton::Left),
+                empty,
+                900.0,
+                500.0,
+                false
+            ),
+            Some(b"\x1b[<0;80;24m".to_vec())
+        );
+    }
+
+    #[test]
+    fn mouse_viewport_translation_boundaries_resize_and_nondefault_cells() {
+        let mut term = terminal();
+        term.feed(b"\x1b[?1000h\x1b[?1006h");
+        let empty = ModifiersState::empty();
+        let press = |t: &mut GhosttyTerminal, geom: MouseGeometry, x: f64, y: f64| {
+            encode_mouse_bytes(
+                t,
+                geom,
+                MouseAction::Press,
+                Some(MouseButton::Left),
+                empty,
+                x,
+                y,
+                true,
+            )
+        };
+
+        // Nonzero viewport origin from rail + bar; cell 10x20, 80x24 cells.
+        let geom = MouseGeometry::from_cell_viewport(22, 3, 80, 24, 10, 20).unwrap();
+        assert_eq!((geom.origin_x, geom.origin_y), (220, 60));
+        assert_eq!((geom.width_px(), geom.height_px()), (Some(800), Some(480)));
+        // First cell, origin translated exactly once.
+        assert_eq!(
+            press(&mut term, geom, 220.0, 60.0),
+            Some(b"\x1b[<0;1;1M".to_vec())
+        );
+        // Offset by one full cell inside the viewport.
+        assert_eq!(
+            press(&mut term, geom, 230.0, 80.0),
+            Some(b"\x1b[<0;2;2M".to_vec())
+        );
+        // Last cell interior.
+        assert_eq!(
+            press(
+                &mut term,
+                geom,
+                220.0 + 79.0 * 10.0 + 9.0,
+                60.0 + 23.0 * 20.0 + 19.0
+            ),
+            Some(b"\x1b[<0;80;24M".to_vec())
+        );
+        // Pinned encoder boundary at exactly width/height maps to last cell.
+        assert_eq!(
+            press(&mut term, geom, 220.0 + 800.0, 60.0),
+            Some(b"\x1b[<0;80;1M".to_vec())
+        );
+        // Out of viewport on every side: no output.
+        for (x, y) in [
+            (219.0, 60.0),
+            (220.0, 59.0),
+            (220.0 + 801.0, 60.0),
+            (220.0, 60.0 + 481.0),
+            (10.0, 100.0),
+        ] {
+            assert_eq!(press(&mut term, geom, x, y), None, "point ({x},{y})");
+        }
+        assert_eq!(
+            encode_mouse_bytes(
+                &mut term,
+                geom,
+                MouseAction::Press,
+                Some(MouseButton::Left),
+                empty,
+                f64::NAN,
+                60.0,
+                true
+            ),
+            None
+        );
+
+        // Non-default cell geometry (17x29) with a new viewport origin.
+        let odd = MouseGeometry::from_cell_viewport(4, 2, 5, 4, 17, 29).unwrap();
+        assert_eq!((odd.origin_x, odd.origin_y), (68, 58));
+        assert_eq!(
+            press(
+                &mut term,
+                odd,
+                68.0 + 4.0 * 17.0 + 16.0,
+                58.0 + 3.0 * 29.0 + 28.0
+            ),
+            Some(b"\x1b[<0;5;4M".to_vec())
+        );
+        assert_eq!(press(&mut term, odd, 68.0 + 5.0 * 17.0 + 1.0, 58.0), None);
+
+        // Resize changes viewport cell count and geometry immediately.
+        let resized = MouseGeometry::from_cell_viewport(0, 0, 40, 10, 10, 20).unwrap();
+        assert_eq!(press(&mut term, resized, 799.0, 199.0), None);
+        assert_eq!(
+            press(&mut term, resized, 399.0, 199.0),
+            Some(b"\x1b[<0;40;10M".to_vec())
+        );
+        let moved = MouseGeometry::from_cell_viewport(22, 3, 40, 10, 10, 20).unwrap();
+        assert_eq!(
+            press(&mut term, moved, 220.0 + 399.0, 60.0 + 199.0),
+            Some(b"\x1b[<0;40;10M".to_vec())
+        );
+
+        // SGR-Pixels uses the same translated local pixel position.
+        term.feed(b"\x1b[?1006l\x1b[?1016h");
+        assert_eq!(
+            press(&mut term, geom, 220.0 + 10.0, 60.0 + 20.0),
+            Some(b"\x1b[<0;10;20M".to_vec())
+        );
+    }
+
+    #[test]
+    fn mouse_uses_actual_shaper_renderer_geometry() {
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        assert!(cw > 0 && ch > 0);
+        let mut term = terminal();
+        term.feed(b"\x1b[?1000h\x1b[?1006h");
+        let geom = MouseGeometry::from_cell_viewport(22, 3, 80, 24, cw, ch).unwrap();
+        let last_x = geom.origin_x as f64 + 79.0 * cw as f64 + (cw - 1) as f64;
+        let last_y = geom.origin_y as f64 + 23.0 * ch as f64 + (ch - 1) as f64;
+        assert_eq!(
+            encode_mouse_bytes(
+                &mut term,
+                geom,
+                MouseAction::Press,
+                Some(MouseButton::Left),
+                ModifiersState::empty(),
+                last_x,
+                last_y,
+                true
+            ),
+            Some(b"\x1b[<0;80;24M".to_vec())
+        );
+        // A coordinate inside the rail (left of viewport origin) is rejected.
+        assert_eq!(
+            encode_mouse_bytes(
+                &mut term,
+                geom,
+                MouseAction::Press,
+                Some(MouseButton::Left),
+                ModifiersState::empty(),
+                geom.origin_x as f64 - 1.0,
+                last_y,
+                true
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn mouse_alternate_screen_and_tracking_queries_track_authority() {
+        let mut term = terminal();
+        assert!(!term.active_screen_alternate().unwrap());
+        assert!(!term.mouse_tracking_active().unwrap());
+
+        term.feed(b"\x1b[?1049h");
+        assert!(term.active_screen_alternate().unwrap());
+        assert!(!term.mouse_tracking_active().unwrap());
+
+        term.feed(b"\x1b[?1000h\x1b[?1006h");
+        assert!(term.mouse_tracking_active().unwrap());
+        assert!(term.active_screen_alternate().unwrap());
+        let geom = mouse_geom();
+        assert_eq!(
+            encode_mouse_bytes(
+                &mut term,
+                geom,
+                MouseAction::Press,
+                Some(MouseButton::Left),
+                ModifiersState::empty(),
+                10.0,
+                20.0,
+                true
+            ),
+            Some(b"\x1b[<0;2;2M".to_vec())
+        );
+
+        term.feed(b"\x1b[?1000l\x1b[?1006l\x1b[?1049l");
+        assert!(!term.active_screen_alternate().unwrap());
+        assert!(!term.mouse_tracking_active().unwrap());
+    }
+
+    #[test]
+    fn mouse_unsupported_buttons_and_error_paths_fail_closed() {
+        let mut term = terminal();
+        let geom = mouse_geom();
+        term.feed(b"\x1b[?1003h\x1b[?1006h");
+        let empty = ModifiersState::empty();
+
+        // Encoder does not support ten/eleven; unknown also fails closed.
+        for button in [MouseButton::Unknown, MouseButton::Ten, MouseButton::Eleven] {
+            assert_eq!(
+                encode_mouse_bytes(
+                    &mut term,
+                    geom,
+                    MouseAction::Press,
+                    Some(button),
+                    empty,
+                    0.0,
+                    0.0,
+                    true
+                ),
+                None,
+                "{button:?}"
+            );
+        }
+
+        // Invalid geometry returns an error (no output).
+        let invalid = MouseGeometry {
+            origin_x: 0,
+            origin_y: 0,
+            cols: 0,
+            rows: 24,
+            cell_width: 10,
+            cell_height: 20,
+        };
+        assert!(matches!(
+            encode_mouse_result(
+                &mut term,
+                MouseAction::Press,
+                Some(MouseButton::Left),
+                empty,
+                0.0,
+                0.0,
+                invalid,
+                true
+            ),
+            Err(GhosttyError::InvalidMouseGeometry { .. })
+        ));
+
+        // Every FFI failure seam returns an error and emits no fallback bytes.
+        term.fail_next_mouse_after_new();
+        assert!(matches!(
+            encode_mouse_result(
+                &mut term,
+                MouseAction::Press,
+                Some(MouseButton::Left),
+                empty,
+                0.0,
+                0.0,
+                geom,
+                true
+            ),
+            Err(GhosttyError::Result { .. })
+        ));
+        term.fail_next_mouse_sync();
+        assert!(matches!(
+            encode_mouse_result(
+                &mut term,
+                MouseAction::Press,
+                Some(MouseButton::Left),
+                empty,
+                0.0,
+                0.0,
+                geom,
+                true
+            ),
+            Err(GhosttyError::Result {
+                op: "ghostty_mouse_encoder_set_from_terminal",
+                ..
+            })
+        ));
+        term.fail_next_mouse_encode();
+        assert!(matches!(
+            encode_mouse_result(
+                &mut term,
+                MouseAction::Press,
+                Some(MouseButton::Left),
+                empty,
+                0.0,
+                0.0,
+                geom,
+                true
+            ),
+            Err(GhosttyError::Result {
+                op: "ghostty_mouse_encoder_encode",
+                ..
+            })
+        ));
+        // A successful encode still works after the failure seams.
+        assert!(encode_mouse_bytes(
+            &mut term,
+            geom,
+            MouseAction::Press,
+            Some(MouseButton::Left),
+            empty,
+            0.0,
+            0.0,
+            true
+        )
+        .is_some());
+
+        term.fail_next_mouse_tracking_query();
+        assert!(term.mouse_tracking_active().is_err());
+        assert!(term.mouse_tracking_active().unwrap());
+        term.fail_next_active_screen_query();
+        assert!(term.active_screen_alternate().is_err());
+        assert!(!term.active_screen_alternate().unwrap());
+    }
+
+    #[test]
+    fn mouse_motion_dedupes_within_a_cell_and_resets_on_feed_or_resize() {
+        let mut term = terminal();
+        let geom = mouse_geom();
+        let empty = ModifiersState::empty();
+        term.feed(b"\x1b[?1003h\x1b[?1006h");
+        let motion = |t: &mut GhosttyTerminal, geom, x, y| {
+            encode_mouse_bytes(
+                t,
+                geom,
+                MouseAction::Motion,
+                Some(MouseButton::Left),
+                empty,
+                x,
+                y,
+                true,
+            )
+        };
+        assert_eq!(
+            motion(&mut term, geom, 10.0, 20.0),
+            Some(b"\x1b[<32;2;2M".to_vec())
+        );
+        // Same cell -> encoder dedupes without another write.
+        assert_eq!(motion(&mut term, geom, 19.0, 39.0), None);
+        // New cell -> reports.
+        assert_eq!(
+            motion(&mut term, geom, 20.0, 20.0),
+            Some(b"\x1b[<32;3;2M".to_vec())
+        );
+
+        // A feed invalidates and resyncs the encoder (clears last cell).
+        term.feed(b"");
+        assert_eq!(
+            motion(&mut term, geom, 20.0, 20.0),
+            Some(b"\x1b[<32;3;2M".to_vec())
+        );
+
+        // Geometry change resets last-cell state too.
+        let resized = MouseGeometry::from_cell_viewport(0, 0, 40, 10, 10, 20).unwrap();
+        assert_eq!(
+            motion(&mut term, resized, 20.0, 20.0),
+            Some(b"\x1b[<32;3;2M".to_vec())
+        );
+    }
+
+    #[test]
+    fn mouse_event_raii_frees_exactly_once_on_success_and_failure() {
+        let mut term = terminal();
+        let geom = mouse_geom();
+        term.feed(b"\x1b[?1000h\x1b[?1006h");
+        let empty = ModifiersState::empty();
+        MOUSE_EVENT_FREES.with(|c| c.set(0));
+
+        assert_eq!(
+            encode_mouse_bytes(
+                &mut term,
+                geom,
+                MouseAction::Press,
+                Some(MouseButton::Left),
+                empty,
+                0.0,
+                0.0,
+                true
+            ),
+            Some(b"\x1b[<0;1;1M".to_vec())
+        );
+        assert_eq!(MOUSE_EVENT_FREES.with(|c| c.get()), 1);
+
+        term.fail_next_mouse_after_new();
+        assert!(encode_mouse_result(
+            &mut term,
+            MouseAction::Press,
+            Some(MouseButton::Left),
+            empty,
+            0.0,
+            0.0,
+            geom,
+            true
+        )
+        .is_err());
+        assert_eq!(MOUSE_EVENT_FREES.with(|c| c.get()), 2);
     }
 }

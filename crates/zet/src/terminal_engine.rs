@@ -288,8 +288,10 @@ impl TerminalEngine {
         }
     }
 
-    /// Return mouse-reporting state only when this engine can authoritatively
-    /// provide it. `None` means the caller must not synthesize PTY input.
+    /// Return mouse-reporting state only for the legacy `zet-term` tuple.
+    /// `None` means the caller must not synthesize legacy PTY input; Ghostty
+    /// authoritative reporting goes through [`Self::encode_mouse`] instead of
+    /// guessing a mode/format tuple from lossy queries.
     pub fn mouse_state(&self, observer: &Terminal) -> Option<(u16, bool, bool)> {
         match self {
             TerminalEngine::ZetTerm => Some((
@@ -302,11 +304,39 @@ impl TerminalEngine {
         }
     }
 
-    pub fn alt_active(&self, observer: &Terminal) -> bool {
+    /// Whether the active screen is the alternate screen, queried from the
+    /// authoritative engine. Ghostty query failure is returned as an error
+    /// (unknown state), never mapped to the primary screen.
+    pub fn alt_active(&self, observer: &Terminal) -> Result<bool, EngineError> {
         match self {
-            TerminalEngine::ZetTerm => observer.alt_active(),
+            TerminalEngine::ZetTerm => Ok(observer.alt_active()),
             #[cfg(feature = "ghostty-vt")]
-            TerminalEngine::Ghostty(_) => false,
+            TerminalEngine::Ghostty(ghostty) => ghostty
+                .active_screen_alternate()
+                .map_err(|e: GhosttyError| EngineError::Runtime(e.to_string())),
+        }
+    }
+
+    /// Encode a mouse event through the Ghostty authority. `zet-term` has no
+    /// Ghostty mouse encoder and yields no bytes; callers only use this path
+    /// when [`Self::is_ghostty`] is true.
+    #[cfg(feature = "ghostty-vt")]
+    pub fn encode_mouse(
+        &mut self,
+        input: crate::ghostty::MouseInput,
+    ) -> Result<Option<Vec<u8>>, crate::ghostty::GhosttyError> {
+        match self {
+            TerminalEngine::ZetTerm => Ok(None),
+            TerminalEngine::Ghostty(ghostty) => ghostty.encode_mouse(input),
+        }
+    }
+
+    /// Query the Ghostty authority for mouse tracking state.
+    #[cfg(feature = "ghostty-vt")]
+    pub fn mouse_tracking_active(&self) -> Result<bool, crate::ghostty::GhosttyError> {
+        match self {
+            TerminalEngine::ZetTerm => Ok(false),
+            TerminalEngine::Ghostty(ghostty) => ghostty.mouse_tracking_active(),
         }
     }
     /// The authoritative frame, when the engine renders one.
@@ -337,6 +367,24 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use std::os::unix::ffi::OsStringExt;
+
+    #[cfg(feature = "ghostty-vt")]
+    fn press_mouse_input(
+        action: crate::ghostty::MouseAction,
+        button: crate::ghostty::MouseButton,
+        mods: winit::keyboard::ModifiersState,
+        geometry: crate::ghostty::MouseGeometry,
+    ) -> crate::ghostty::MouseInput {
+        crate::ghostty::MouseInput {
+            action,
+            button: Some(button),
+            mods,
+            x: 0.0,
+            y: 0.0,
+            geometry,
+            any_button_pressed: true,
+        }
+    }
 
     /// The default (unset) selection is the in-tree engine.
     #[test]
@@ -467,6 +515,157 @@ mod tests {
 
     #[cfg(feature = "ghostty-vt")]
     #[test]
+    fn ghostty_alt_screen_authority_tracks_ghostty_not_observer() {
+        let mut engine = init_ghostty_with(|| GhosttyTerminal::new(80, 24)).unwrap();
+        let mut observer = Terminal::new(80, 24);
+        assert!(!engine.alt_active(&observer).unwrap());
+
+        engine.feed(b"\x1b[?1049h", &mut observer).unwrap();
+        // A fresh observer is not on the alternate screen; Ghostty is.
+        let legacy_disabled = Terminal::new(80, 24);
+        assert!(!legacy_disabled.alt_active());
+        assert!(
+            engine.alt_active(&legacy_disabled).unwrap(),
+            "Ghostty alternate screen must be authoritative, not the passive observer"
+        );
+
+        engine.feed(b"\x1b[?1049l", &mut observer).unwrap();
+        let legacy_still_off = Terminal::new(80, 24);
+        assert!(!engine.alt_active(&legacy_still_off).unwrap());
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn ghostty_alt_screen_query_failure_is_explicit_unknown_not_primary() {
+        let mut engine = init_ghostty_with(|| GhosttyTerminal::new(80, 24)).unwrap();
+        let mut observer = Terminal::new(80, 24);
+        engine.feed(b"\x1b[?1049h", &mut observer).unwrap();
+        if let TerminalEngine::Ghostty(ghostty) = &engine {
+            ghostty.fail_next_active_screen_query();
+        }
+        let err = engine.alt_active(&observer).unwrap_err();
+        assert!(matches!(err, EngineError::Runtime(_)), "{err:?}");
+        assert!(
+            err.to_string()
+                .contains("ghostty_terminal_get(active_screen)"),
+            "error must identify the failed authoritative query: {err}"
+        );
+        assert!(
+            engine.alt_active(&observer).unwrap(),
+            "the next query still reports the authoritative alternate screen"
+        );
+        let legacy = TerminalEngine::init(EngineKind::ZetTerm).unwrap();
+        let legacy_observer = Terminal::new(80, 24);
+        assert!(!legacy.alt_active(&legacy_observer).unwrap());
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn ghostty_mouse_is_observer_independent_and_never_falls_back() {
+        use crate::ghostty::{MouseAction, MouseButton, MouseGeometry};
+
+        let empty = winit::keyboard::ModifiersState::empty();
+        let geom = MouseGeometry::from_cell_viewport(0, 0, 80, 24, 10, 20).unwrap();
+        let mut engine = init_ghostty_with(|| GhosttyTerminal::new(80, 24)).unwrap();
+        let mut observer = Terminal::new(80, 24);
+        // Observer has legacy mouse modes; Ghostty has none: no PTY bytes.
+        observer.feed(b"\x1b[?1000h\x1b[?1006h");
+        assert!(observer.mouse_mode() != 0 && observer.mouse_sgr());
+        assert!(!engine.mouse_tracking_active().unwrap());
+        assert_eq!(
+            engine
+                .encode_mouse(press_mouse_input(
+                    MouseAction::Press,
+                    MouseButton::Left,
+                    empty,
+                    geom
+                ))
+                .unwrap(),
+            None
+        );
+
+        // Ghostty has tracking; a fresh observer has none: Ghostty bytes win.
+        engine
+            .feed(b"\x1b[?1000h\x1b[?1006h", &mut observer)
+            .unwrap();
+        let fresh_observer = Terminal::new(80, 24);
+        assert!(fresh_observer.mouse_mode() == 0);
+        assert!(engine.mouse_tracking_active().unwrap());
+        assert_eq!(
+            engine
+                .encode_mouse(press_mouse_input(
+                    MouseAction::Press,
+                    MouseButton::Left,
+                    empty,
+                    geom
+                ))
+                .unwrap(),
+            Some(b"\x1b[<0;1;1M".to_vec())
+        );
+
+        // FFI error fails closed with an error and no legacy mouse_report bytes.
+        if let TerminalEngine::Ghostty(ghostty) = &engine {
+            ghostty.fail_next_mouse_encode();
+        }
+        let err = engine
+            .encode_mouse(press_mouse_input(
+                MouseAction::Press,
+                MouseButton::Left,
+                empty,
+                geom,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::ghostty::GhosttyError::Result {
+                    op: "ghostty_mouse_encoder_encode",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        // Alt-screen query error is explicit/unknown, never primary.
+        if let TerminalEngine::Ghostty(ghostty) = &engine {
+            ghostty.fail_next_active_screen_query();
+        }
+        let err = engine.alt_active(&observer).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("ghostty_terminal_get(active_screen)"),
+            "{err}"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn default_engine_mouse_api_yields_no_ghostty_bytes_and_keeps_legacy_tuple() {
+        use crate::ghostty::{MouseAction, MouseButton, MouseGeometry};
+
+        let mut engine = TerminalEngine::init(EngineKind::ZetTerm).unwrap();
+        let mut observer = Terminal::new(80, 24);
+        let empty = winit::keyboard::ModifiersState::empty();
+        let geom = MouseGeometry::from_cell_viewport(0, 0, 80, 24, 10, 20).unwrap();
+        assert!(!engine.mouse_tracking_active().unwrap());
+        assert_eq!(
+            engine
+                .encode_mouse(press_mouse_input(
+                    MouseAction::Press,
+                    MouseButton::Left,
+                    empty,
+                    geom
+                ))
+                .unwrap(),
+            None
+        );
+        assert!(!engine.alt_active(&observer).unwrap());
+        observer.feed(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
+        assert!(engine.alt_active(&observer).unwrap());
+        assert_eq!(engine.mouse_state(&observer), Some((1000, true, true)));
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
     fn ghostty_mode_does_not_derive_input_modes_from_observer() {
         let engine = init_ghostty_with(|| GhosttyTerminal::new(80, 24)).unwrap();
         let observer = Terminal::new(80, 24);
@@ -475,7 +674,7 @@ mod tests {
         assert!(!engine.allows_paste("one\ntwo"));
         assert!(!engine.allows_paste("one\rtwo"));
         assert!(engine.mouse_state(&observer).is_none());
-        assert!(!engine.alt_active(&observer));
+        assert!(!engine.alt_active(&observer).unwrap());
     }
     /// A runtime engine failure is reported as such; it is not a silent
     /// switch back to the legacy engine.

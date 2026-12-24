@@ -539,6 +539,13 @@ struct App {
     /// to the model instead — no modes, no chords.
     known: zet_pty::KnownCommands,
     mouse_px: Option<(f64, f64)>,
+    /// Mouse buttons currently held, in press order. Used for Ghostty motion
+    /// button identity and `any_button_pressed`; ZET chrome clicks that are
+    /// not delivered to the app never enter this set.
+    #[cfg(feature = "ghostty-vt")]
+    mouse_pressed: Vec<MouseButton>,
+    #[cfg(all(test, feature = "ghostty-vt"))]
+    test_cell_px: Option<(u32, u32)>,
     last_frame: std::time::Instant,
     needs_draw: bool,
     perf_t0: Option<std::time::Instant>,
@@ -707,6 +714,19 @@ fn apply_erase_character(ghostty_mode: bool, mut bytes: Vec<u8>, erase: u8) -> V
         bytes = vec![erase];
     }
     bytes
+}
+
+/// Map winit mouse buttons to the pinned Ghostty enum. Unsupported host
+/// buttons map to `Unknown`, which the Ghostty encoder fails closed on.
+#[cfg(feature = "ghostty-vt")]
+fn ghostty_mouse_button(button: MouseButton) -> crate::ghostty::MouseButton {
+    use crate::ghostty::MouseButton as G;
+    match button {
+        MouseButton::Left => G::Left,
+        MouseButton::Right => G::Right,
+        MouseButton::Middle => G::Middle,
+        MouseButton::Back | MouseButton::Forward | MouseButton::Other(_) => G::Unknown,
+    }
 }
 
 impl App {
@@ -886,15 +906,21 @@ impl App {
             }
         }
         // Alt switch swaps the visible grid: any selection addresses
-        // stale rows, so drop it (both directions).
+        // stale rows, so drop it (both directions). An unknown query result
+        // leaves the previous authoritative state untouched.
         let alt = {
             let tab = &self.tabs[i];
             tab.engine.alt_active(&tab.term)
         };
-        if alt != self.tabs[i].was_alt {
-            self.tabs[i].selection = None;
-            self.tabs[i].selecting = false;
-            self.tabs[i].was_alt = alt;
+        match alt {
+            Ok(alt) => {
+                if alt != self.tabs[i].was_alt {
+                    self.tabs[i].selection = None;
+                    self.tabs[i].selecting = false;
+                    self.tabs[i].was_alt = alt;
+                }
+            }
+            Err(e) => eprintln!("zet: ghostty alternate-screen query failed: {e}"),
         }
         died
     }
@@ -1321,10 +1347,17 @@ impl App {
     /// Highlight the whole buffer (scrollback + grid) for copying.
     /// Follow with Ctrl+Shift+C or right-click to copy it.
     fn select_all(&mut self) {
-        // Alt screen owns its grid: no scrollback above it.
+        // Alt screen owns its grid: no scrollback above it. An unknown
+        // authoritative query fails closed instead of assuming primary.
         let alt = {
             let tab = &self.tabs[self.active];
-            tab.engine.alt_active(&tab.term)
+            match tab.engine.alt_active(&tab.term) {
+                Ok(alt) => alt,
+                Err(e) => {
+                    eprintln!("zet: ghostty alternate-screen query failed: {e}");
+                    return;
+                }
+            }
         };
         let total = if alt {
             self.rows
@@ -6528,6 +6561,406 @@ impl App {
             }
         }
     }
+
+    /// Actual terminal viewport pixel geometry from the renderer and layout.
+    #[cfg(feature = "ghostty-vt")]
+    fn terminal_mouse_geometry(&self) -> Option<crate::ghostty::MouseGeometry> {
+        let cell_px = self.renderer.as_ref().map(|r| r.cell_px());
+        #[cfg(test)]
+        let cell_px = cell_px.or(self.test_cell_px);
+        let (cw, ch) = cell_px?;
+        let vp = self.frame_layout().term;
+        crate::ghostty::MouseGeometry::from_cell_viewport(vp.x, vp.y, vp.cols, vp.rows, cw, ch)
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    fn write_mouse_bytes(&mut self, bytes: &[u8]) {
+        if let Some(s) = &mut self.tabs[self.active].session {
+            if let Err(e) = s.write_all(bytes) {
+                eprintln!("zet: PTY mouse write failed: {e}");
+            }
+        }
+    }
+
+    /// Historical local mouse handling: panel/tab focus, selection, copy.
+    fn handle_local_mouse_input(&mut self, state: ElementState, button: MouseButton) {
+        match (button, state) {
+            // Left-drag selects; click without drag clears.
+            (MouseButton::Left, ElementState::Pressed) => {
+                if let Some((x, y)) = self.mouse_px {
+                    if let Some(r) = &self.renderer {
+                        let (cw, ch) = r.cell_px();
+                        self.handle_mouse_click(x, y, cw, ch);
+                    } else {
+                        self.handle_mouse_click(x, y, 1, 1);
+                    }
+                }
+            }
+            (MouseButton::Left, ElementState::Released) => {
+                self.tabs[self.active].selecting = false;
+                if self.tabs[self.active]
+                    .selection
+                    .is_some_and(|s| s.is_empty())
+                {
+                    self.tabs[self.active].selection = None;
+                } else if self.tabs[self.active].selection.is_some() {
+                    // Select-to-copy: a finished drag lands in the
+                    // clipboard with confirmation, no second gesture.
+                    self.copy_selection();
+                }
+            }
+            // Right-click copies the selection (terminal convention).
+            (MouseButton::Right, ElementState::Pressed) => {
+                self.copy_selection();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_mouse_input_event(&mut self, state: ElementState, button: MouseButton) {
+        if self.mission_overlay_owns_pointer() {
+            return;
+        }
+        self.needs_draw = true;
+        // Clicking inside the live terminal is interaction: retire the
+        // identity before selection or PTY routing runs.
+        if state == ElementState::Pressed && self.mouse_cell().is_some() {
+            self.welcome.dismiss();
+        }
+        #[cfg(feature = "ghostty-vt")]
+        if self
+            .tabs
+            .get(self.active)
+            .is_some_and(|t| t.engine.is_ghostty())
+        {
+            self.handle_ghostty_mouse_input(state, button);
+            return;
+        }
+        self.handle_local_mouse_input(state, button);
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    fn handle_ghostty_mouse_input(&mut self, state: ElementState, button: MouseButton) {
+        let was_app_button = self.mouse_pressed.contains(&button);
+        if state == ElementState::Released {
+            self.mouse_pressed.retain(|b| *b != button);
+        }
+        let geometry = self.terminal_mouse_geometry();
+        let position = self.mouse_px;
+        let inside = match (geometry, position) {
+            (Some(geometry), Some((x, y))) => geometry.local_point(x, y).is_some(),
+            _ => false,
+        };
+        // ZET chrome (tab bar, rail, inspector, overlay) always owns presses
+        // that begin outside the terminal, even while the app captures the
+        // terminal area. The captured button is cleared on release before any
+        // routing. When the authoritative tracking query succeeds and tracking
+        // remains active, an out-of-viewport captured release is forwarded to
+        // the encoder so the TUI cannot keep a stuck button; protocol bytes
+        // are still emitted only when the active mode/format permits them,
+        // and outside position alone does not suppress a mode-eligible
+        // release. If the tracking query errors or tracking is disabled, the
+        // captured button is cleared without protocol output.
+        if state == ElementState::Pressed && !inside {
+            if !was_app_button {
+                self.handle_local_mouse_input(state, button);
+            }
+            return;
+        }
+        if state == ElementState::Released && !inside && !was_app_button {
+            self.handle_local_mouse_input(state, button);
+            return;
+        }
+        let (Some(geometry), Some((x, y))) = (geometry, position) else {
+            if !was_app_button {
+                self.handle_local_mouse_input(state, button);
+            }
+            return;
+        };
+        let tracking = match self.tabs[self.active].engine.mouse_tracking_active() {
+            Ok(tracking) => tracking,
+            Err(e) => {
+                eprintln!("zet: ghostty mouse mode query failed: {e}");
+                return;
+            }
+        };
+        if !tracking {
+            if !was_app_button {
+                self.handle_local_mouse_input(state, button);
+            }
+            return;
+        }
+        if state == ElementState::Pressed {
+            if !self.mouse_pressed.contains(&button) {
+                self.mouse_pressed.push(button);
+            }
+            if button == MouseButton::Left {
+                self.focus = Focus::Terminal;
+                self.needs_draw = true;
+            }
+        }
+        let action = match state {
+            ElementState::Pressed => crate::ghostty::MouseAction::Press,
+            ElementState::Released => crate::ghostty::MouseAction::Release,
+        };
+        let any_button_pressed = !self.mouse_pressed.is_empty();
+        let mapped = ghostty_mouse_button(button);
+        let mods = self.mods;
+        let result = self.tabs[self.active]
+            .engine
+            .encode_mouse(crate::ghostty::MouseInput {
+                action,
+                button: Some(mapped),
+                mods,
+                x,
+                y,
+                geometry,
+                any_button_pressed,
+            });
+        match result {
+            Ok(Some(bytes)) if !bytes.is_empty() => self.write_mouse_bytes(&bytes),
+            Ok(_) => {}
+            Err(e) => eprintln!("zet: ghostty mouse encode error: {e}"),
+        }
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    fn handle_ghostty_cursor_moved(&mut self) {
+        let Some((x, y)) = self.mouse_px else {
+            return;
+        };
+        let Some(geometry) = self.terminal_mouse_geometry() else {
+            return;
+        };
+        let tracking = match self.tabs[self.active].engine.mouse_tracking_active() {
+            Ok(tracking) => tracking,
+            Err(e) => {
+                eprintln!("zet: ghostty mouse mode query failed: {e}");
+                return;
+            }
+        };
+        if !tracking {
+            if self.tabs[self.active].selecting {
+                if let Some(cell) = self.mouse_cell() {
+                    if let Some(sel) = &mut self.tabs[self.active].selection {
+                        sel.active = zet_gpu::selection::CellPos {
+                            col: cell.col,
+                            row: cell.row,
+                        };
+                        self.needs_draw = true;
+                    }
+                }
+            }
+            return;
+        }
+        // Pass out-of-viewport coordinates to the pinned encoder so captured
+        // drags keep reporting on motion-capable modes; the encoder drops
+        // out-of-viewport motion when no button is held.
+        let button = self
+            .mouse_pressed
+            .first()
+            .copied()
+            .map(ghostty_mouse_button);
+        let any_button_pressed = !self.mouse_pressed.is_empty();
+        let mods = self.mods;
+        let result = self.tabs[self.active]
+            .engine
+            .encode_mouse(crate::ghostty::MouseInput {
+                action: crate::ghostty::MouseAction::Motion,
+                button,
+                mods,
+                x,
+                y,
+                geometry,
+                any_button_pressed,
+            });
+        match result {
+            Ok(Some(bytes)) if !bytes.is_empty() => self.write_mouse_bytes(&bytes),
+            Ok(_) => {}
+            Err(e) => eprintln!("zet: ghostty mouse encode error: {e}"),
+        }
+    }
+
+    fn handle_cursor_moved_event(&mut self, position: winit::dpi::PhysicalPosition<f64>) {
+        if self.mission_overlay_owns_pointer() {
+            return;
+        }
+        let previous = self.mouse_px;
+        self.mouse_px = Some((position.x, position.y));
+        if previous != self.mouse_px {
+            self.needs_draw = true;
+        }
+        #[cfg(feature = "ghostty-vt")]
+        if self
+            .tabs
+            .get(self.active)
+            .is_some_and(|t| t.engine.is_ghostty())
+        {
+            self.handle_ghostty_cursor_moved();
+            return;
+        }
+        if self.tabs[self.active].selecting {
+            if let Some(cell) = self.mouse_cell() {
+                if let Some(sel) = &mut self.tabs[self.active].selection {
+                    sel.active = zet_gpu::selection::CellPos {
+                        col: cell.col,
+                        row: cell.row,
+                    };
+                    self.needs_draw = true;
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    fn handle_ghostty_mouse_wheel(&mut self, lines: isize) {
+        if lines == 0 {
+            return;
+        }
+        let Some((x, y)) = self.mouse_px else {
+            return;
+        };
+        let Some(geometry) = self.terminal_mouse_geometry() else {
+            return;
+        };
+        if geometry.local_point(x, y).is_none() {
+            return;
+        }
+        let tracking = match self.tabs[self.active].engine.mouse_tracking_active() {
+            Ok(tracking) => tracking,
+            Err(e) => {
+                eprintln!("zet: ghostty mouse mode query failed: {e}");
+                return;
+            }
+        };
+        if !tracking {
+            let alt = {
+                let tab = &self.tabs[self.active];
+                match tab.engine.alt_active(&tab.term) {
+                    Ok(alt) => alt,
+                    Err(e) => {
+                        eprintln!("zet: ghostty alternate-screen query failed: {e}");
+                        return;
+                    }
+                }
+            };
+            if !alt {
+                self.tabs[self.active].selection = None;
+                self.tabs[self.active].selecting = false;
+                if lines > 0 {
+                    self.tabs[self.active].term.scroll_view_up(lines as usize);
+                } else {
+                    self.tabs[self.active]
+                        .term
+                        .scroll_view_down(lines.saturating_abs() as usize);
+                }
+            }
+            return;
+        }
+        let count = lines.saturating_abs().min(10) as usize;
+        let button = if lines > 0 {
+            crate::ghostty::MouseButton::Four
+        } else {
+            crate::ghostty::MouseButton::Five
+        };
+        let mods = self.mods;
+        let any_button_pressed = !self.mouse_pressed.is_empty();
+        let mut out = Vec::new();
+        for _ in 0..count {
+            match self.tabs[self.active]
+                .engine
+                .encode_mouse(crate::ghostty::MouseInput {
+                    action: crate::ghostty::MouseAction::Press,
+                    button: Some(button),
+                    mods,
+                    x,
+                    y,
+                    geometry,
+                    any_button_pressed,
+                }) {
+                Ok(Some(bytes)) => out.extend_from_slice(&bytes),
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("zet: ghostty mouse encode error: {e}");
+                    return;
+                }
+            }
+        }
+        if !out.is_empty() {
+            self.write_mouse_bytes(&out);
+        }
+    }
+
+    fn handle_mouse_wheel_event(&mut self, delta: MouseScrollDelta) {
+        if self.mission_overlay_owns_pointer() {
+            return;
+        }
+        self.needs_draw = true;
+        // Wheel interaction over the terminal retires the identity
+        // before scrollback or mouse protocol handling changes the
+        // view underneath it.
+        if self.terminal_mouse_cell().is_some() {
+            self.welcome.dismiss();
+        }
+        // Wheel notch: 3 lines (LineDelta) or ~1 line per 20px.
+        let lines = match delta {
+            MouseScrollDelta::LineDelta(_, y) => (y * 3.0).round() as isize,
+            MouseScrollDelta::PixelDelta(p) => (p.y / 20.0).round() as isize,
+        };
+        #[cfg(feature = "ghostty-vt")]
+        if self
+            .tabs
+            .get(self.active)
+            .is_some_and(|t| t.engine.is_ghostty())
+        {
+            self.handle_ghostty_mouse_wheel(lines);
+            return;
+        }
+        let action = {
+            let tab = &self.tabs[self.active];
+            match tab.engine.mouse_state(&tab.term) {
+                Some((mouse_mode, mouse_sgr, alt_active)) => mouse_report::wheel_action(
+                    mouse_mode,
+                    mouse_sgr,
+                    alt_active,
+                    lines,
+                    self.terminal_mouse_cell(),
+                ),
+                // Ghostty mode never reaches this legacy tuple path.
+                None => mouse_report::WheelAction::Scroll(lines),
+            }
+        };
+        match action {
+            mouse_report::WheelAction::Report(events) => {
+                if let Some(s) = &mut self.tabs[self.active].session {
+                    for bytes in events {
+                        let _ = s.write_all(&bytes);
+                    }
+                }
+            }
+            mouse_report::WheelAction::AltArrows { up, count } => {
+                if let Some(s) = &mut self.tabs[self.active].session {
+                    let seq: &[u8] = if up { b"\x1b[A" } else { b"\x1b[B" };
+                    for _ in 0..count {
+                        let _ = s.write_all(seq);
+                    }
+                }
+            }
+            mouse_report::WheelAction::Scroll(lines) => {
+                // Scrollback selection belongs to the previous view.
+                self.tabs[self.active].selection = None;
+                self.tabs[self.active].selecting = false;
+                if lines > 0 {
+                    self.tabs[self.active].term.scroll_view_up(lines as usize);
+                } else {
+                    self.tabs[self.active]
+                        .term
+                        .scroll_view_down(lines.saturating_abs() as usize);
+                }
+            }
+            mouse_report::WheelAction::Ignore => {}
+        }
+    }
 }
 
 /// Keychain search order, shared by spec validation and client builds
@@ -6974,129 +7407,13 @@ impl ApplicationHandler for App {
                 // No re-arm here: about_to_wait drives the heartbeat.
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                if self.mission_overlay_owns_pointer() {
-                    return;
-                }
-                self.needs_draw = true;
-                // Clicking inside the live terminal is interaction: retire
-                // the identity before selection or PTY routing runs.
-                if state == ElementState::Pressed && self.mouse_cell().is_some() {
-                    self.welcome.dismiss();
-                }
-                match (button, state) {
-                    // Left-drag selects; click without drag clears.
-                    (MouseButton::Left, ElementState::Pressed) => {
-                        if let Some((x, y)) = self.mouse_px {
-                            if let Some(r) = &self.renderer {
-                                let (cw, ch) = r.cell_px();
-                                self.handle_mouse_click(x, y, cw, ch);
-                            } else {
-                                self.handle_mouse_click(x, y, 1, 1);
-                            }
-                        }
-                    }
-                    (MouseButton::Left, ElementState::Released) => {
-                        self.tabs[self.active].selecting = false;
-                        if self.tabs[self.active]
-                            .selection
-                            .is_some_and(|s| s.is_empty())
-                        {
-                            self.tabs[self.active].selection = None;
-                        } else if self.tabs[self.active].selection.is_some() {
-                            // Select-to-copy: a finished drag lands in the
-                            // clipboard with confirmation, no second gesture.
-                            self.copy_selection();
-                        }
-                    }
-                    // Right-click copies the selection (terminal convention).
-                    (MouseButton::Right, ElementState::Pressed) => {
-                        self.copy_selection();
-                    }
-                    _ => {}
-                }
+                self.handle_mouse_input_event(state, button);
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if self.mission_overlay_owns_pointer() {
-                    return;
-                }
-                self.needs_draw = true;
-                // Wheel interaction over the terminal retires the identity
-                // before scrollback or mouse protocol handling changes the
-                // view underneath it.
-                if self.terminal_mouse_cell().is_some() {
-                    self.welcome.dismiss();
-                }
-                // Wheel notch: 3 lines (LineDelta) or ~1 line per 20px.
-                let lines = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => (y * 3.0).round() as isize,
-                    MouseScrollDelta::PixelDelta(p) => (p.y / 20.0).round() as isize,
-                };
-                let action = {
-                    let tab = &self.tabs[self.active];
-                    match tab.engine.mouse_state(&tab.term) {
-                        Some((mouse_mode, mouse_sgr, alt_active)) => mouse_report::wheel_action(
-                            mouse_mode,
-                            mouse_sgr,
-                            alt_active,
-                            lines,
-                            self.terminal_mouse_cell(),
-                        ),
-                        // Ghostty mode does not yet expose authoritative mouse
-                        // modes, so scrolling never fabricates PTY input.
-                        None => mouse_report::WheelAction::Scroll(lines),
-                    }
-                };
-                match action {
-                    mouse_report::WheelAction::Report(events) => {
-                        if let Some(s) = &mut self.tabs[self.active].session {
-                            for bytes in events {
-                                let _ = s.write_all(&bytes);
-                            }
-                        }
-                    }
-                    mouse_report::WheelAction::AltArrows { up, count } => {
-                        if let Some(s) = &mut self.tabs[self.active].session {
-                            let seq: &[u8] = if up { b"\x1b[A" } else { b"\x1b[B" };
-                            for _ in 0..count {
-                                let _ = s.write_all(seq);
-                            }
-                        }
-                    }
-                    mouse_report::WheelAction::Scroll(lines) => {
-                        // Scrollback selection belongs to the previous view.
-                        self.tabs[self.active].selection = None;
-                        self.tabs[self.active].selecting = false;
-                        if lines > 0 {
-                            self.tabs[self.active].term.scroll_view_up(lines as usize);
-                        } else {
-                            self.tabs[self.active]
-                                .term
-                                .scroll_view_down(lines.saturating_abs() as usize);
-                        }
-                    }
-                    mouse_report::WheelAction::Ignore => {}
-                }
+                self.handle_mouse_wheel_event(delta);
             }
             WindowEvent::CursorMoved { position, .. } => {
-                if self.mission_overlay_owns_pointer() {
-                    return;
-                }
-                let previous = self.mouse_px;
-                self.mouse_px = Some((position.x, position.y));
-                if previous != self.mouse_px {
-                    self.needs_draw = true;
-                }
-                if self.tabs[self.active].selecting {
-                    if let Some(cell) = self.mouse_cell() {
-                        if let Some(sel) = &mut self.tabs[self.active].selection {
-                            sel.active = zet_gpu::selection::CellPos {
-                                col: cell.col,
-                                row: cell.row,
-                            };
-                            self.needs_draw = true;
-                        }
-                    }
-                }
+                self.handle_cursor_moved_event(position);
             }
             _ => {}
         }
@@ -7184,6 +7501,10 @@ pub fn run(goal: Option<String>) -> std::io::Result<()> {
         startup_spec,
         known: zet_pty::KnownCommands::from_env(),
         mouse_px: None,
+        #[cfg(feature = "ghostty-vt")]
+        mouse_pressed: Vec::new(),
+        #[cfg(all(test, feature = "ghostty-vt"))]
+        test_cell_px: None,
         last_frame: std::time::Instant::now(),
         needs_draw: true,
         perf_t0,
@@ -7391,6 +7712,8 @@ mod tests {
 mod layout_fit_tests {
     use super::App;
     use super::Tab;
+    #[cfg(feature = "ghostty-vt")]
+    use winit::event::{ElementState, MouseButton, MouseScrollDelta};
     use zet_blocks::Store;
 
     fn make_test_tab() -> Tab {
@@ -7477,6 +7800,10 @@ mod layout_fit_tests {
             startup_spec: None,
             known: zet_pty::KnownCommands::from_env(),
             mouse_px: None,
+            #[cfg(feature = "ghostty-vt")]
+            mouse_pressed: Vec::new(),
+            #[cfg(all(test, feature = "ghostty-vt"))]
+            test_cell_px: None,
             last_frame: std::time::Instant::now(),
             needs_draw: true,
             perf_t0: None,
@@ -10270,6 +10597,573 @@ mod layout_fit_tests {
             "complete PTY stream to EOF must be exactly one ordered write"
         );
     }
+
+    #[cfg(feature = "ghostty-vt")]
+    fn s2b_ghostty_mouse_app(
+        cols: usize,
+        rows: usize,
+        layout: crate::window::layout::Layout,
+        cell_px: (u32, u32),
+        session: Option<zet_pty::Session>,
+        feed: &[u8],
+    ) -> App {
+        let mut app = make_test_app(cols, rows, layout);
+        let mut tab = make_test_tab();
+        tab.engine = super::TerminalEngine::init(super::EngineKind::Ghostty).unwrap();
+        if !feed.is_empty() {
+            tab.engine.feed(feed, &mut tab.term).unwrap();
+        }
+        tab.session = session;
+        app.tabs = vec![tab];
+        app.active = 0;
+        app.test_cell_px = Some(cell_px);
+        app
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2b_ghostty_mouse_writes_exact_bytes_once_and_keeps_local_shortcuts() {
+        use winit::dpi::PhysicalPosition;
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let (session, probe) = PtyProbe::spawn();
+        let mut app = s2b_ghostty_mouse_app(
+            104,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            Some(session),
+            b"\x1b[?1000h\x1b[?1006h",
+        );
+        app.focus = super::Focus::Inspector;
+        // Cell (1, 2) in terminal space (0-indexed): click inside cell.
+        let x = cw as f64 + 1.0;
+        let y = 2.0 * ch as f64 + 1.0;
+        app.handle_cursor_moved_event(PhysicalPosition::new(x, y));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        assert_eq!(app.focus, super::Focus::Terminal);
+        assert!(
+            app.tabs[0].selection.is_none(),
+            "app-captured click must not start local selection"
+        );
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        // Right-click is also app-owned while tracking is active (no local copy).
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Right);
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Right);
+        app.handle_mouse_wheel_event(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+            0.0, 20.0,
+        )));
+        // Ctrl+Shift+C stays a ZET local shortcut and emits no PTY bytes.
+        app.tabs[0].selection = Some(zet_gpu::selection::Selection::new((0, 0), (0, 0)));
+        app.handle_key_event(
+            winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyC),
+            winit::keyboard::Key::Character("c".into()),
+            Some("c"),
+            true,
+            false,
+            winit::keyboard::ModifiersState::CONTROL | winit::keyboard::ModifiersState::SHIFT,
+            None,
+        );
+
+        let mut session = app.tabs[0].session.take().unwrap();
+        let captured = probe.finish(&mut session);
+        assert_eq!(
+            captured,
+            b"\x1b[<0;2;3M\x1b[<0;2;3m\x1b[<2;2;3M\x1b[<2;2;3m\x1b[<64;2;3M".to_vec(),
+            "exact mouse bytes once each in order; local copy writes nothing"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2b_ghostty_disabled_out_of_viewport_and_error_write_nothing_but_local_selection_works() {
+        use winit::dpi::PhysicalPosition;
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let (session, probe) = PtyProbe::spawn();
+        let mut app = s2b_ghostty_mouse_app(
+            104,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            Some(session),
+            b"",
+        );
+        let x = cw as f64 + 1.0;
+        let y = ch as f64 + 1.0;
+        app.handle_cursor_moved_event(PhysicalPosition::new(x, y));
+        // Tracking disabled: button events stay local and write no PTY bytes.
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        assert!(
+            app.tabs[0].selection.is_some(),
+            "local selection ownership survives when Ghostty tracking is disabled"
+        );
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        app.handle_mouse_wheel_event(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+            0.0, 20.0,
+        )));
+        let mut session = app.tabs[0].session.take().unwrap();
+        let captured = probe.finish(&mut session);
+        assert!(
+            captured.is_empty(),
+            "disabled Ghostty mouse modes must write no PTY bytes: {captured:?}"
+        );
+
+        // Tracking enabled but pointer in ZET rail (out of terminal viewport):
+        // panel handling owns the click and no PTY bytes are emitted.
+        let (session, probe) = PtyProbe::spawn();
+        let mut app = s2b_ghostty_mouse_app(
+            104,
+            24,
+            crate::window::layout::LayoutMode::Workspace.layout(),
+            (1, 1),
+            Some(session),
+            b"\x1b[?1003h\x1b[?1006h",
+        );
+        app.handle_cursor_moved_event(PhysicalPosition::new(10.0, 10.0));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        assert_eq!(app.focus, super::Focus::Rail);
+        assert!(app.tabs[0].selection.is_none());
+        let mut session = app.tabs[0].session.take().unwrap();
+        let captured = probe.finish(&mut session);
+        assert!(
+            captured.is_empty(),
+            "out-of-viewport/rail click must not reach the PTY: {captured:?}"
+        );
+
+        // FFI encode error fails closed with no PTY bytes and no local selection.
+        let (session, probe) = PtyProbe::spawn();
+        let mut app = s2b_ghostty_mouse_app(
+            104,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            Some(session),
+            b"\x1b[?1003h\x1b[?1006h",
+        );
+        app.mouse_px = Some((x, y));
+        if let super::TerminalEngine::Ghostty(ghostty) = &app.tabs[0].engine {
+            ghostty.fail_next_mouse_encode();
+        }
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        assert!(app.tabs[0].selection.is_none());
+        let mut session = app.tabs[0].session.take().unwrap();
+        let captured = probe.finish(&mut session);
+        assert!(
+            captured.is_empty(),
+            "Ghostty mouse encode error must fail closed: {captured:?}"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2b_ghostty_window_mouse_uses_viewport_origin_last_cell_and_resize() {
+        use winit::dpi::PhysicalPosition;
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let (session, probe) = PtyProbe::spawn();
+        let mut app = s2b_ghostty_mouse_app(
+            104,
+            24,
+            crate::window::layout::LayoutMode::Workspace.layout(),
+            (cw, ch),
+            Some(session),
+            b"\x1b[?1000h\x1b[?1006h",
+        );
+        let vp = app.frame_layout().term;
+        assert!(
+            vp.x > 0 && vp.y > 0,
+            "workspace terminal has nonzero origin"
+        );
+        let first_x = vp.x as f64 * cw as f64;
+        let first_y = vp.y as f64 * ch as f64;
+        let last_x = (vp.x + vp.cols - 1) as f64 * cw as f64 + (cw - 1) as f64;
+        let last_y = (vp.y + vp.rows - 1) as f64 * ch as f64 + (ch - 1) as f64;
+        app.handle_cursor_moved_event(PhysicalPosition::new(first_x, first_y));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        app.handle_cursor_moved_event(PhysicalPosition::new(last_x, last_y));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        // Above the terminal viewport (chrome bar) and left of it (rail):
+        app.handle_cursor_moved_event(PhysicalPosition::new(first_x, first_y - 1.0));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        app.handle_cursor_moved_event(PhysicalPosition::new(first_x - 1.0, first_y + 1.0));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        // Resize geometry: update window cell dimensions to a smaller viewport.
+        app.cols = 80;
+        app.rows = 20;
+        let resized = app.frame_layout().term;
+        let resized_last_x = (resized.x + resized.cols - 1) as f64 * cw as f64 + (cw - 1) as f64;
+        let resized_last_y = (resized.y + resized.rows - 1) as f64 * ch as f64 + (ch - 1) as f64;
+        app.handle_cursor_moved_event(PhysicalPosition::new(resized_last_x, resized_last_y));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(b"\x1b[<0;1;1M");
+        expected.extend_from_slice(b"\x1b[<0;1;1m");
+        expected.extend_from_slice(format!("\x1b[<0;{};{}M", vp.cols, vp.rows).as_bytes());
+        expected.extend_from_slice(format!("\x1b[<0;{};{}m", vp.cols, vp.rows).as_bytes());
+        expected
+            .extend_from_slice(format!("\x1b[<0;{};{}M", resized.cols, resized.rows).as_bytes());
+        expected
+            .extend_from_slice(format!("\x1b[<0;{};{}m", resized.cols, resized.rows).as_bytes());
+        let mut session = app.tabs[0].session.take().unwrap();
+        let captured = probe.finish(&mut session);
+        assert_eq!(
+            captured, expected,
+            "viewport origin/last cell/resize translation and out-of-viewport silence"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2b_ghostty_drag_and_motion_window_path_writes_exact_bytes() {
+        use winit::dpi::PhysicalPosition;
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let (session, probe) = PtyProbe::spawn();
+        let mut app = s2b_ghostty_mouse_app(
+            104,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            Some(session),
+            b"\x1b[?1003h\x1b[?1006h",
+        );
+        // First cell (0,0) direct position avoids an extra pre-press motion.
+        app.mouse_px = Some((1.0, 1.0));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        // Drag into cell (2,1) reports motion with left button held.
+        app.handle_cursor_moved_event(PhysicalPosition::new(
+            2.0 * cw as f64 + 1.0,
+            ch as f64 + 1.0,
+        ));
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        let mut session = app.tabs[0].session.take().unwrap();
+        let captured = probe.finish(&mut session);
+        assert_eq!(
+            captured,
+            b"\x1b[<0;1;1M\x1b[<32;3;2M\x1b[<0;3;2m".to_vec(),
+            "press, dragged motion and release each write exactly once"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2b_ghostty_mouse_overlay_suppresses_all_pointer_paths() {
+        use winit::dpi::PhysicalPosition;
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let (session, probe) = PtyProbe::spawn();
+        let mut app = s2b_ghostty_mouse_app(
+            104,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            Some(session),
+            b"\x1b[?1003h\x1b[?1006h",
+        );
+        app.mouse_px = Some((cw as f64 + 1.0, ch as f64 + 1.0));
+        let before = app.mouse_px;
+        app.mission.begin_input();
+        app.handle_cursor_moved_event(PhysicalPosition::new(500.0, 500.0));
+        assert_eq!(app.mouse_px, before, "overlay owns pointer movement");
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        app.handle_mouse_wheel_event(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+            0.0, 20.0,
+        )));
+        assert!(app.tabs[0].selection.is_none());
+
+        let mut session = app.tabs[0].session.take().unwrap();
+        let captured = probe.finish(&mut session);
+        assert!(
+            captured.is_empty(),
+            "mission overlay must suppress background mouse PTY paths: {captured:?}"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    fn s2b_frame_rows(app: &App) -> Vec<String> {
+        let Some(frame) = &app.tabs[0].ghostty_frame else {
+            return Vec::new();
+        };
+        (0..frame.rows)
+            .map(|y| {
+                (0..frame.cols)
+                    .map(|x| frame.cell(x, y).map(|cell| cell.ch).unwrap_or(' '))
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    fn s2b_frame_has(app: &App, needle: &str) -> bool {
+        s2b_frame_rows(app).iter().any(|row| row.contains(needle))
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2b_ghostty_drag_and_release_outside_viewport_keep_capture_and_clear_button() {
+        use winit::dpi::PhysicalPosition;
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let (session, probe) = PtyProbe::spawn();
+        let mut app = s2b_ghostty_mouse_app(
+            104,
+            24,
+            crate::window::layout::LayoutMode::Workspace.layout(),
+            (cw, ch),
+            Some(session),
+            b"\x1b[?1003h\x1b[?1006h",
+        );
+        let vp = app.frame_layout().term;
+        assert!(vp.x > 0 && vp.y > 0);
+        let start_x = (vp.x + 1) as f64 * cw as f64 + 1.0;
+        let start_y = (vp.y + 1) as f64 * ch as f64 + 1.0;
+        app.mouse_px = Some((start_x, start_y));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        // Drag out past the right edge of the terminal viewport.
+        let outside_x = (vp.x + vp.cols) as f64 * cw as f64 + cw as f64;
+        app.handle_cursor_moved_event(PhysicalPosition::new(outside_x, start_y));
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        assert!(
+            app.mouse_pressed.is_empty(),
+            "release outside must clear app mouse capture"
+        );
+        assert!(app.tabs[0].selection.is_none());
+        // Any-event motion after release must be buttonless, not stuck-left.
+        let inside_x = (vp.x + 2) as f64 * cw as f64 + 1.0;
+        let inside_y = (vp.y + 2) as f64 * ch as f64 + 1.0;
+        app.handle_cursor_moved_event(PhysicalPosition::new(inside_x, inside_y));
+        let mut session = app.tabs[0].session.take().unwrap();
+        let captured = probe.finish(&mut session);
+        let expected = format!(
+            "\x1b[<0;2;2M\x1b[<32;{};2M\x1b[<0;{};2m\x1b[<35;3;3M",
+            vp.cols, vp.cols
+        );
+        assert_eq!(
+            captured,
+            expected.into_bytes(),
+            "press, out-of-viewport drag, out-of-viewport release, and buttonless follow-up motion"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2b_ghostty_wheel_alt_query_failure_fails_closed_without_observer_scroll() {
+        use winit::dpi::PhysicalPosition;
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let (session, probe) = PtyProbe::spawn();
+        let mut app = s2b_ghostty_mouse_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            Some(session),
+            b"",
+        );
+        for i in 0..100 {
+            app.tabs[0].term.feed(format!("line {i}\r\n").as_bytes());
+        }
+        let before = app.tabs[0].term.view_offset();
+        assert!(app.tabs[0].term.scrollback_len() > before);
+        app.mouse_px = Some((cw as f64 + 1.0, ch as f64 + 1.0));
+        if let super::TerminalEngine::Ghostty(ghostty) = &app.tabs[0].engine {
+            ghostty.fail_next_active_screen_query();
+        }
+        app.handle_mouse_wheel_event(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+            0.0, 20.0,
+        )));
+        assert_eq!(
+            app.tabs[0].term.view_offset(),
+            before,
+            "unconfirmed alternate-screen query must fail closed, not scroll observer"
+        );
+        // The next query succeeds as primary and proves this fixture scrolls.
+        app.handle_mouse_wheel_event(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+            0.0, 20.0,
+        )));
+        assert_eq!(
+            app.tabs[0].term.view_offset(),
+            before + 1,
+            "successful primary query scrolls observer"
+        );
+        let mut session = app.tabs[0].session.take().unwrap();
+        let captured = probe.finish(&mut session);
+        assert!(
+            captured.is_empty(),
+            "wheel without tracking or alt arrows must not write PTY: {captured:?}"
+        );
+    }
+
+    #[cfg(all(feature = "ghostty-vt", unix))]
+    #[test]
+    #[ignore = "spawned by s2b_ghostty_tui_pty_fixture"]
+    fn s2b_tui_fixture_child() {
+        use std::io::{Read, Write};
+        use std::os::unix::io::AsFd as _;
+        let stdin = std::io::stdin();
+        let fd = stdin.as_fd();
+        let orig = nix::sys::termios::tcgetattr(fd).unwrap();
+        let mut raw = orig.clone();
+        nix::sys::termios::cfmakeraw(&mut raw);
+        nix::sys::termios::tcsetattr(fd, nix::sys::termios::SetArg::TCSANOW, &raw).unwrap();
+        let result = std::panic::catch_unwind(|| {
+            let mut out = std::io::stdout().lock();
+            out.write_all(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[2J\x1b[HTUI_READY\r\n")
+                .unwrap();
+            out.flush().unwrap();
+            let mut input = std::io::stdin().lock();
+            let mut got = Vec::new();
+            let mut one = [0u8; 1];
+            while got.len() < 64 {
+                let n = input.read(&mut one).unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.push(one[0]);
+                if one[0] == b'M' || one[0] == b'm' {
+                    break;
+                }
+            }
+            let hex: String = got.iter().map(|b| format!("{b:02x}")).collect();
+            out.write_all(
+                format!("\x1b[?1006l\x1b[?1000l\x1b[?1049l\x1b[2J\x1b[HZET_TUI_ACK={hex}\r\n")
+                    .as_bytes(),
+            )
+            .unwrap();
+            out.flush().unwrap();
+            assert_eq!(
+                got, b"\x1b[<0;2;2M",
+                "fixture received unexpected mouse report: {hex}"
+            );
+        });
+        let _ = nix::sys::termios::tcsetattr(fd, nix::sys::termios::SetArg::TCSANOW, &orig);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[cfg(all(feature = "ghostty-vt", unix))]
+    #[test]
+    fn s2b_ghostty_tui_pty_fixture_negotiates_and_confirms_app_mouse_event() {
+        use std::io::Read;
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let exe = std::env::current_exe().unwrap();
+        let session = zet_pty::Session::spawn(
+            exe.to_str().unwrap(),
+            &[
+                "--ignored",
+                "s2b_tui_fixture_child",
+                "--nocapture",
+                "--test-threads=1",
+            ],
+            80,
+            24,
+        )
+        .unwrap();
+        let mut reader = session.clone_reader().unwrap();
+        let output = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let sink = Arc::clone(&output);
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let reader_thread = std::thread::spawn(move || {
+            let mut buf = [0u8; 256];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        sink.lock().unwrap().extend_from_slice(&buf[..n]);
+                        if tx.send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let mut app = s2b_ghostty_mouse_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            Some(session),
+            b"",
+        );
+        app.tabs[0].rx = Some(rx);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            app.pump_tab(0);
+            if s2b_frame_has(&app, "TUI_READY") {
+                break;
+            }
+            if Instant::now() >= deadline {
+                if let Some(mut s) = app.tabs[0].session.take() {
+                    s.shutdown();
+                }
+                let _ = reader_thread.join();
+                panic!(
+                    "TUI fixture did not negotiate ready screen: {:?}",
+                    String::from_utf8_lossy(&output.lock().unwrap())
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            app.tabs[0].was_alt,
+            "TUI fixture must activate the alternate screen"
+        );
+        assert!(
+            app.tabs[0].engine.mouse_tracking_active().unwrap(),
+            "TUI fixture must negotiate mouse tracking"
+        );
+        let negotiated = output.lock().unwrap().clone();
+        assert!(
+            negotiated
+                .windows(b"\x1b[?1000h\x1b[?1006h".len())
+                .any(|w| w == b"\x1b[?1000h\x1b[?1006h"),
+            "TUI fixture must emit real mouse-mode sequences"
+        );
+        app.mouse_px = Some((cw as f64 + 1.0, ch as f64 + 1.0));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        let expected_report = b"\x1b[<0;2;2M";
+        let expected_hex: String = expected_report.iter().map(|b| format!("{b:02x}")).collect();
+        let ack = format!("ZET_TUI_ACK={expected_hex}");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            app.pump_tab(0);
+            if s2b_frame_has(&app, &ack) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                if let Some(mut s) = app.tabs[0].session.take() {
+                    s.shutdown();
+                }
+                let _ = reader_thread.join();
+                panic!(
+                    "TUI fixture did not confirm mouse report {ack}: {:?}",
+                    String::from_utf8_lossy(&output.lock().unwrap())
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !app.tabs[0].engine.mouse_tracking_active().unwrap(),
+            "fixture answer disabled mouse tracking"
+        );
+        assert!(!app.tabs[0].was_alt, "fixture answer left alternate screen");
+        assert!(
+            output
+                .lock()
+                .unwrap()
+                .windows(ack.len())
+                .any(|w| w == ack.as_bytes()),
+            "fixture confirmed the exact app-routed report"
+        );
+        if let Some(mut session) = app.tabs[0].session.take() {
+            session.shutdown();
+        }
+        let _ = reader_thread.join();
+    }
 }
 
 #[test]
@@ -10469,6 +11363,10 @@ mod p2b_signature_tests {
             startup_spec: None,
             known: zet_pty::KnownCommands::from_env(),
             mouse_px: None,
+            #[cfg(feature = "ghostty-vt")]
+            mouse_pressed: Vec::new(),
+            #[cfg(all(test, feature = "ghostty-vt"))]
+            test_cell_px: None,
             last_frame: std::time::Instant::now(),
             needs_draw: true,
             perf_t0: None,
@@ -10644,6 +11542,10 @@ mod p4a3_r3_acceptance {
             startup_spec: None,
             known: zet_pty::KnownCommands::from_env(),
             mouse_px: None,
+            #[cfg(feature = "ghostty-vt")]
+            mouse_pressed: Vec::new(),
+            #[cfg(all(test, feature = "ghostty-vt"))]
+            test_cell_px: None,
             last_frame: std::time::Instant::now(),
             needs_draw: true,
             perf_t0: None,
