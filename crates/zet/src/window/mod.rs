@@ -6360,7 +6360,19 @@ impl App {
         if is_enter && self.tabs[self.active].nl_rx.is_some() {
             return;
         }
-        if let Some(mut bytes) = translate(&logical, text, pressed, &mods) {
+        let translated = {
+            #[cfg(feature = "ghostty-vt")]
+            {
+                let engine = &mut self.tabs[self.active].engine;
+                engine.encode_key(&logical, text.as_deref(), pressed, &mods)
+            }
+            #[cfg(not(feature = "ghostty-vt"))]
+            {
+                None
+            }
+        };
+        let fallback = translate(&logical, text, pressed, &mods);
+        if let Some(mut bytes) = translated.or(fallback) {
             // Typing clears the mouse selection.
             if pressed {
                 self.tabs[self.active].selection = None;

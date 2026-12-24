@@ -210,7 +210,13 @@ impl TerminalEngine {
                 true
             }
             #[cfg(feature = "ghostty-vt")]
-            TerminalEngine::Ghostty(_) => !text.contains(['\n', '\r']),
+            TerminalEngine::Ghostty(ghostty) => {
+                if text.contains(['\n', '\r']) {
+                    ghostty.bracketed_paste_mode()
+                } else {
+                    true
+                }
+            }
         }
     }
     /// Terminal-mode-dependent input state must come from the authority.
@@ -220,7 +226,23 @@ impl TerminalEngine {
         match self {
             TerminalEngine::ZetTerm => observer.bracketed_paste(),
             #[cfg(feature = "ghostty-vt")]
-            TerminalEngine::Ghostty(_) => false,
+            TerminalEngine::Ghostty(ghostty) => ghostty.bracketed_paste_mode(),
+        }
+    }
+
+    /// Encode a key event through the authority. Ghostty uses its key
+    /// encoder; zet-term callers continue to use the shared translator.
+    #[cfg(feature = "ghostty-vt")]
+    pub fn encode_key(
+        &mut self,
+        logical: &winit::keyboard::Key,
+        text: Option<&str>,
+        pressed: bool,
+        mods: &winit::keyboard::ModifiersState,
+    ) -> Option<Vec<u8>> {
+        match self {
+            TerminalEngine::ZetTerm => None,
+            TerminalEngine::Ghostty(ghostty) => ghostty.encode_key(logical, text, pressed, mods),
         }
     }
 

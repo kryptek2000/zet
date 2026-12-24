@@ -81,6 +81,12 @@ struct GhosttyColorRgb {
 }
 
 #[repr(C)]
+struct GhosttyTerminalModeConfig {
+    mode: u16,
+    value: bool,
+}
+
+#[repr(C)]
 struct GhosttyStyle {
     fg_color: GhosttyStyleColor,
     bg_color: GhosttyStyleColor,
@@ -193,6 +199,52 @@ extern "C" {
         out: *mut c_void,
     ) -> GhosttyResult;
     fn ghostty_cell_get(cell: u64, key: i32, out: *mut c_void) -> GhosttyResult;
+    fn ghostty_terminal_get(
+        terminal: GhosttyTerminalHandle,
+        key: i32,
+        out: *mut c_void,
+    ) -> GhosttyResult;
+    fn ghostty_key_event_new(
+        allocator: *const c_void,
+        event: *mut GhosttyKeyEventHandle,
+    ) -> GhosttyResult;
+    fn ghostty_key_event_free(event: GhosttyKeyEventHandle);
+    fn ghostty_key_event_set_action(event: GhosttyKeyEventHandle, action: i32) -> GhosttyResult;
+    fn ghostty_key_event_set_key(event: GhosttyKeyEventHandle, key: i32) -> GhosttyResult;
+    fn ghostty_key_event_set_mods(event: GhosttyKeyEventHandle, mods: u16) -> GhosttyResult;
+    fn ghostty_key_event_set_utf8(
+        event: GhosttyKeyEventHandle,
+        utf8: GhosttyString,
+    ) -> GhosttyResult;
+    fn ghostty_key_event_set_unshifted_codepoint(
+        event: GhosttyKeyEventHandle,
+        cp: u32,
+    ) -> GhosttyResult;
+    fn ghostty_key_encoder_new(
+        allocator: *const c_void,
+        encoder: *mut GhosttyKeyEncoderHandle,
+    ) -> GhosttyResult;
+    fn ghostty_key_encoder_free(encoder: GhosttyKeyEncoderHandle);
+    fn ghostty_key_encoder_set_from_terminal(
+        encoder: GhosttyKeyEncoderHandle,
+        terminal: GhosttyTerminalHandle,
+    ) -> GhosttyResult;
+    fn ghostty_key_encoder_encode(
+        encoder: GhosttyKeyEncoderHandle,
+        event: GhosttyKeyEventHandle,
+        buf: *mut u8,
+        buf_len: usize,
+        out_written: *mut usize,
+    ) -> GhosttyResult;
+}
+
+type GhosttyKeyEventHandle = *mut c_void;
+type GhosttyKeyEncoderHandle = *mut c_void;
+
+#[repr(C)]
+struct GhosttyString {
+    ptr: *const u8,
+    len: usize,
 }
 
 /// Everything this adapter can refuse to do.
@@ -296,6 +348,7 @@ pub struct GhosttyTerminal {
     term: GhosttyTerminalHandle,
     render_state: GhosttyRenderState,
     replies: Box<PtyReplySink>,
+    key_encoder: GhosttyKeyEncoderHandle,
 }
 
 impl GhosttyTerminal {
@@ -327,10 +380,19 @@ impl GhosttyTerminal {
                 term,
                 render_state,
                 replies: Box::new(PtyReplySink::default()),
+                key_encoder: std::ptr::null_mut(),
             };
             // Responses are only truthful if the callback is installed before
             // the first byte arrives; a failure here fails construction.
             this.install_reply_callback()?;
+            // Key encoder is configured from terminal state before each encode.
+            let mut encoder: GhosttyKeyEncoderHandle = std::ptr::null_mut();
+            check_result(
+                "ghostty_key_encoder_new",
+                ghostty_key_encoder_new(std::ptr::null(), &mut encoder),
+            )?;
+            let encoder = check_handle("ghostty_key_encoder_new", encoder)?;
+            this.key_encoder = encoder;
             Ok(this)
         }
     }
@@ -362,6 +424,108 @@ impl GhosttyTerminal {
     /// Take the responses produced since the last call, in program order.
     pub fn take_replies(&mut self) -> Vec<Vec<u8>> {
         std::mem::take(&mut *self.replies.replies.borrow_mut())
+    }
+
+    /// Query an authoritative terminal mode.
+    pub fn mode_enabled(&self, mode_value: u16, ansi: bool) -> Result<bool, GhosttyError> {
+        let mode = if ansi {
+            mode_value | (1 << 15)
+        } else {
+            mode_value
+        };
+        let mut cfg = GhosttyTerminalModeConfig { mode, value: false };
+        unsafe {
+            check_result(
+                "ghostty_terminal_get(mode)",
+                ghostty_terminal_get(self.term, 37, &mut cfg as *mut _ as *mut c_void),
+            )?;
+        }
+        Ok(cfg.value)
+    }
+
+    pub fn bracketed_paste_mode(&self) -> bool {
+        self.mode_enabled(2004, false).unwrap_or(false)
+    }
+
+    /// Encode a winit key event using Ghostty's authoritative keyboard
+    /// encoding. Returns None when the event produces no bytes.
+    pub fn encode_key(
+        &mut self,
+        logical: &winit::keyboard::Key,
+        text: Option<&str>,
+        pressed: bool,
+        mods: &winit::keyboard::ModifiersState,
+    ) -> Option<Vec<u8>> {
+        unsafe {
+            let mut ev: GhosttyKeyEventHandle = std::ptr::null_mut();
+            if ghostty_key_event_new(std::ptr::null(), &mut ev) != RESULT_SUCCESS {
+                return None;
+            }
+            let ev = ev;
+            let action = if pressed { 1 } else { 0 };
+            let _ = ghostty_key_event_set_action(ev, action);
+            // Map common named keys; unidentified for text keys.
+            let key_code = map_key(logical);
+            let _ = ghostty_key_event_set_key(ev, key_code);
+            let mut gmods: u16 = 0;
+            if mods.contains(winit::keyboard::ModifiersState::SHIFT) {
+                gmods |= 1;
+            }
+            if mods.contains(winit::keyboard::ModifiersState::CONTROL) {
+                gmods |= 1 << 1;
+            }
+            if mods.contains(winit::keyboard::ModifiersState::ALT) {
+                gmods |= 1 << 2;
+            }
+            if mods.contains(winit::keyboard::ModifiersState::SUPER) {
+                gmods |= 1 << 3;
+            }
+            let _ = ghostty_key_event_set_mods(ev, gmods);
+            if let Some(t) = text {
+                let s = GhosttyString {
+                    ptr: t.as_ptr(),
+                    len: t.len(),
+                };
+                let _ = ghostty_key_event_set_utf8(ev, s);
+                if let Some(c) = t.chars().next() {
+                    let _ = ghostty_key_event_set_unshifted_codepoint(ev, c as u32);
+                }
+            }
+            let _ = ghostty_key_encoder_set_from_terminal(self.key_encoder, self.term);
+            // size query
+            let mut needed = 0usize;
+            let r = ghostty_key_encoder_encode(
+                self.key_encoder,
+                ev,
+                std::ptr::null_mut(),
+                0,
+                &mut needed,
+            );
+            if r != RESULT_SUCCESS && r != -3 {
+                // -3 is OUT_OF_SPACE expected
+                ghostty_key_event_free(ev);
+                return None;
+            }
+            if needed == 0 {
+                ghostty_key_event_free(ev);
+                return None;
+            }
+            let mut buf = vec![0u8; needed];
+            let mut written = 0usize;
+            let r = ghostty_key_encoder_encode(
+                self.key_encoder,
+                ev,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut written,
+            );
+            ghostty_key_event_free(ev);
+            if r == RESULT_SUCCESS {
+                Some(buf[..written].to_vec())
+            } else {
+                None
+            }
+        }
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<(), GhosttyError> {
@@ -610,6 +774,10 @@ unsafe fn read_cell(cells: GhosttyRenderStateRowCells) -> Result<GhosttyCell, Gh
 impl Drop for GhosttyTerminal {
     fn drop(&mut self) {
         unsafe {
+            if !self.key_encoder.is_null() {
+                ghostty_key_encoder_free(self.key_encoder);
+                self.key_encoder = std::ptr::null_mut();
+            }
             if !self.render_state.is_null() {
                 ghostty_render_state_free(self.render_state);
                 self.render_state = std::ptr::null_mut();
@@ -619,6 +787,25 @@ impl Drop for GhosttyTerminal {
                 self.term = std::ptr::null_mut();
             }
         }
+    }
+}
+
+fn map_key(logical: &winit::keyboard::Key) -> i32 {
+    use winit::keyboard::Key;
+    use winit::keyboard::NamedKey;
+    match logical {
+        Key::Named(NamedKey::Enter) => 58,
+        Key::Named(NamedKey::Backspace) => 53,
+        Key::Named(NamedKey::Tab) => 64,
+        Key::Named(NamedKey::Escape) => 120,
+        Key::Named(NamedKey::ArrowUp) => 78,
+        Key::Named(NamedKey::ArrowDown) => 75,
+        Key::Named(NamedKey::ArrowLeft) => 76,
+        Key::Named(NamedKey::ArrowRight) => 77,
+        Key::Named(NamedKey::Home) => 71,
+        Key::Named(NamedKey::End) => 69,
+        Key::Named(NamedKey::Delete) => 68,
+        _ => 0, // unidentified
     }
 }
 
