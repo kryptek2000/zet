@@ -12,14 +12,18 @@
 //! | PTY chunk consumption | `zet-term` | `libghostty-vt` |
 //! | Query responses written to the PTY | `zet-term` | `libghostty-vt` (via its write-PTY callback) |
 //! | Rendered frame | `zet-term` grid | Ghostty render state |
+//! | Primary-screen wheel scrolling | `zet-term` scrollback | Ghostty `ghostty_terminal_scroll_viewport` |
 //! | Recorder / shell state | `zet-term` | `zet-term`, as a passive observer |
+//! | Selection, copy, search, search highlights | `zet-term` | temporarily unavailable (observer-backed state is never used or presented) |
 //!
 //! In `ghostty` mode the `zet-term` grid still receives every chunk because
 //! the command recorder and shell-state machine read OSC 133 markers and row
 //! text from it, but its query responses are discarded: only one engine may
 //! answer the program on the other end of the PTY. Selection is resolved once
 //! per tab and never changes at runtime, so a run can never be half one engine
-//! and half the other.
+//! and half the other. Scrollback navigation uses Ghostty's authoritative
+//! viewport, and observer-backed selection/copy/search interactions are
+//! withheld until Ghostty-native replacements land; `zet-term` retains them.
 //!
 //! An explicit `ghostty` request that cannot be honoured is an error. It is
 //! never silently demoted to `zet-term`.
@@ -328,6 +332,18 @@ impl TerminalEngine {
         match self {
             TerminalEngine::ZetTerm => Ok(None),
             TerminalEngine::Ghostty(ghostty) => ghostty.encode_mouse(input),
+        }
+    }
+
+    /// Scroll the authoritative Ghostty viewport by a signed row delta.
+    /// `zet-term` keeps its own observer scrolling in the window path; callers
+    /// only use this for Ghostty mode. FFI errors propagate so callers fail
+    /// closed instead of synthesizing a fallback scroll.
+    #[cfg(feature = "ghostty-vt")]
+    pub fn scroll_viewport(&mut self, delta: isize) -> Result<(), crate::ghostty::GhosttyError> {
+        match self {
+            TerminalEngine::ZetTerm => Ok(()),
+            TerminalEngine::Ghostty(ghostty) => ghostty.scroll_viewport(delta),
         }
     }
 

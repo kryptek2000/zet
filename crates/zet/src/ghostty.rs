@@ -10,9 +10,14 @@
 //! Every ABI declaration below is mirrored from the pinned libghostty-vt
 //! headers, and every call that can fail is checked: constructors,
 //! allocations, render-state update/get, row iterator, row/cell accessors,
-//! cell decoding, resize, callback installation, and free. A frame is either
-//! a fully populated `cols * rows` grid with a cursor inside it, or an error —
-//! never a partially filled surface.
+//! cell decoding, resize, viewport scrolling, callback installation, and
+//! free. A frame is either a fully populated `cols * rows` grid with a cursor
+//! inside it, or an error — never a partially filled surface.
+//!
+//! Selection, copy and search remain `zet-term` observer features and are
+//! intentionally not exposed through this adapter yet; Ghostty mode withholds
+//! them rather than presenting observer data as Ghostty state. Viewport
+//! scrolling is authoritative here via `ghostty_terminal_scroll_viewport`.
 //!
 //! Query responses (device status reports, mode reports, and the rest) are
 //! delivered through the header's `GHOSTTY_TERMINAL_OPT_WRITE_PTY` callback
@@ -50,6 +55,10 @@ const CELL_CODEPOINT: i32 = 1;
 // `GhosttyTerminalOption`: USERDATA=1, WRITE_PTY=2.
 const TERMINAL_OPT_USERDATA: i32 = 1;
 const TERMINAL_OPT_WRITE_PTY: i32 = 2;
+// `GhosttyTerminalScrollViewportTag` (`terminal.h`): DELTA = 2.
+// A negative delta moves up into scrollback; positive moves down toward live.
+const GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA: i32 = 2;
+
 // `GhosttyTerminalData`: ACTIVE_SCREEN=6, MOUSE_TRACKING=11.
 const TERMINAL_DATA_ACTIVE_SCREEN: i32 = 6;
 const TERMINAL_DATA_MOUSE_TRACKING: i32 = 11;
@@ -549,6 +558,28 @@ struct GhosttyTerminalModeConfig {
     value: bool,
 }
 
+/// `GhosttyTerminalScrollViewportValue` from `terminal.h`: a union whose
+/// active arm is `intptr_t delta` for `GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA`.
+/// The two padding words keep the pinned 16-byte union layout.
+#[repr(C)]
+#[derive(Clone, Copy)]
+union GhosttyTerminalScrollViewportValue {
+    delta: isize,
+    #[allow(dead_code)]
+    row: usize,
+    #[allow(dead_code)]
+    delta_prompt: isize,
+    #[allow(dead_code)]
+    _padding: [u64; 2],
+}
+
+/// `GhosttyTerminalScrollViewport` from `terminal.h`: tagged union by value.
+#[repr(C)]
+struct GhosttyTerminalScrollViewport {
+    tag: i32,
+    value: GhosttyTerminalScrollViewportValue,
+}
+
 #[repr(C)]
 struct GhosttyStyle {
     fg_color: GhosttyStyleColor,
@@ -590,6 +621,10 @@ const _: () = {
     assert!(std::mem::align_of::<GhosttyMouseEncoderSize>() == 8);
     assert!(std::mem::size_of::<GhosttyMousePosition>() == 8);
     assert!(std::mem::align_of::<GhosttyMousePosition>() == 4);
+    assert!(std::mem::size_of::<GhosttyTerminalScrollViewportValue>() == 16);
+    assert!(std::mem::align_of::<GhosttyTerminalScrollViewportValue>() == 8);
+    assert!(std::mem::size_of::<GhosttyTerminalScrollViewport>() == 24);
+    assert!(std::mem::align_of::<GhosttyTerminalScrollViewport>() == 8);
 };
 
 type GhosttyTerminalHandle = *mut c_void;
@@ -624,6 +659,10 @@ extern "C" {
         value: *const c_void,
     ) -> GhosttyResult;
     fn ghostty_terminal_vt_write(terminal: GhosttyTerminalHandle, data: *const u8, len: usize);
+    fn ghostty_terminal_scroll_viewport(
+        terminal: GhosttyTerminalHandle,
+        behavior: GhosttyTerminalScrollViewport,
+    ) -> GhosttyResult;
     fn ghostty_terminal_resize(
         terminal: GhosttyTerminalHandle,
         cols: u16,
@@ -1011,6 +1050,8 @@ pub struct GhosttyTerminal {
     fail_mouse_tracking_query: std::cell::Cell<bool>,
     #[cfg(test)]
     fail_active_screen_query: std::cell::Cell<bool>,
+    #[cfg(test)]
+    fail_scroll_viewport: std::cell::Cell<bool>,
 }
 
 impl GhosttyTerminal {
@@ -1062,6 +1103,8 @@ impl GhosttyTerminal {
                 fail_mouse_tracking_query: std::cell::Cell::new(false),
                 #[cfg(test)]
                 fail_active_screen_query: std::cell::Cell::new(false),
+                #[cfg(test)]
+                fail_scroll_viewport: std::cell::Cell::new(false),
             };
             // Responses are only truthful if the callback is installed before
             // the first byte arrives; a failure here fails construction.
@@ -1124,6 +1167,31 @@ impl GhosttyTerminal {
     /// Take the responses produced since the last call, in program order.
     pub fn take_replies(&mut self) -> Vec<Vec<u8>> {
         std::mem::take(&mut *self.replies.replies.borrow_mut())
+    }
+
+    /// Scroll the authoritative Ghostty viewport by a signed row delta.
+    ///
+    /// Positive deltas move down toward live output; negative deltas move up
+    /// into scrollback. The pinned library clamps at both ends and leaves the
+    /// viewport untouched on failure; every FFI result code is checked here.
+    pub fn scroll_viewport(&mut self, delta: isize) -> Result<(), GhosttyError> {
+        #[cfg(test)]
+        if self.fail_scroll_viewport.replace(false) {
+            return Err(GhosttyError::Result {
+                op: "ghostty_terminal_scroll_viewport",
+                code: -2,
+            });
+        }
+        let behavior = GhosttyTerminalScrollViewport {
+            tag: GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA,
+            value: GhosttyTerminalScrollViewportValue { delta },
+        };
+        unsafe {
+            check_result(
+                "ghostty_terminal_scroll_viewport",
+                ghostty_terminal_scroll_viewport(self.term, behavior),
+            )
+        }
     }
 
     /// Query an authoritative terminal mode.
@@ -1552,6 +1620,12 @@ impl GhosttyTerminal {
     #[cfg(test)]
     pub(crate) fn fail_next_active_screen_query(&self) {
         self.fail_active_screen_query.set(true);
+    }
+
+    /// Test seam: fail the next viewport scroll.
+    #[cfg(test)]
+    pub(crate) fn fail_next_scroll_viewport(&self) {
+        self.fail_scroll_viewport.set(true);
     }
 
     /// Authoritative paste encoding/sanitization via libghostty-vt.
@@ -3674,5 +3748,145 @@ mod tests {
         )
         .is_err());
         assert_eq!(MOUSE_EVENT_FREES.with(|c| c.get()), 2);
+    }
+
+    fn scroll_test_terminal() -> GhosttyTerminal {
+        let mut term = GhosttyTerminal::new(20, 4).unwrap();
+        let lines = (0..8)
+            .map(|i| format!("RL{i}"))
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        term.feed(lines.as_bytes());
+        term
+    }
+
+    fn scroll_visible_rows(term: &mut GhosttyTerminal) -> Vec<String> {
+        let frame = term.frame().unwrap();
+        (0..frame.rows)
+            .map(|y| {
+                (0..frame.cols)
+                    .map(|x| frame.cell(x, y).map(|cell| cell.ch).unwrap_or(' '))
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn scroll_viewport_abi_matches_pinned_header() {
+        assert_eq!(std::mem::size_of::<GhosttyTerminalScrollViewport>(), 24);
+        assert_eq!(std::mem::align_of::<GhosttyTerminalScrollViewport>(), 8);
+        assert_eq!(
+            std::mem::size_of::<GhosttyTerminalScrollViewportValue>(),
+            16
+        );
+        assert_eq!(
+            std::mem::align_of::<GhosttyTerminalScrollViewportValue>(),
+            8
+        );
+        assert_eq!(GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA, 2);
+    }
+
+    #[test]
+    fn scroll_viewport_moves_up_down_clamps_and_returns_to_active() {
+        let mut term = scroll_test_terminal();
+        assert_eq!(
+            scroll_visible_rows(&mut term),
+            vec!["RL4", "RL5", "RL6", "RL7"]
+        );
+
+        term.scroll_viewport(-1).unwrap();
+        assert_eq!(
+            scroll_visible_rows(&mut term),
+            vec!["RL3", "RL4", "RL5", "RL6"]
+        );
+        term.scroll_viewport(1).unwrap();
+        assert_eq!(
+            scroll_visible_rows(&mut term),
+            vec!["RL4", "RL5", "RL6", "RL7"]
+        );
+        term.scroll_viewport(0).unwrap();
+        assert_eq!(
+            scroll_visible_rows(&mut term),
+            vec!["RL4", "RL5", "RL6", "RL7"]
+        );
+
+        term.scroll_viewport(-999).unwrap();
+        assert_eq!(
+            scroll_visible_rows(&mut term),
+            vec!["RL0", "RL1", "RL2", "RL3"]
+        );
+        term.scroll_viewport(-1).unwrap();
+        assert_eq!(
+            scroll_visible_rows(&mut term),
+            vec!["RL0", "RL1", "RL2", "RL3"]
+        );
+
+        term.scroll_viewport(999).unwrap();
+        assert_eq!(
+            scroll_visible_rows(&mut term),
+            vec!["RL4", "RL5", "RL6", "RL7"]
+        );
+        term.scroll_viewport(1).unwrap();
+        assert_eq!(
+            scroll_visible_rows(&mut term),
+            vec!["RL4", "RL5", "RL6", "RL7"]
+        );
+        // Extreme signed deltas must not panic; the pinned library clamps.
+        term.scroll_viewport(isize::MIN).unwrap();
+        assert_eq!(
+            scroll_visible_rows(&mut term),
+            vec!["RL0", "RL1", "RL2", "RL3"]
+        );
+        term.scroll_viewport(isize::MAX).unwrap();
+        assert_eq!(
+            scroll_visible_rows(&mut term),
+            vec!["RL4", "RL5", "RL6", "RL7"]
+        );
+    }
+
+    #[test]
+    fn scroll_viewport_ffi_failure_is_checked_and_does_not_move_viewport() {
+        let mut term = scroll_test_terminal();
+        let before = scroll_visible_rows(&mut term);
+
+        // Call the pinned library with an unknown tag: it must reject the
+        // behavior and leave the viewport untouched.
+        let invalid = GhosttyTerminalScrollViewport {
+            tag: 9999,
+            value: GhosttyTerminalScrollViewportValue { delta: -1 },
+        };
+        let code = unsafe { ghostty_terminal_scroll_viewport(term.term, invalid) };
+        assert_ne!(code, RESULT_SUCCESS);
+        assert_eq!(
+            check_result("ghostty_terminal_scroll_viewport", code).unwrap_err(),
+            GhosttyError::Result {
+                op: "ghostty_terminal_scroll_viewport",
+                code
+            }
+        );
+        assert_eq!(scroll_visible_rows(&mut term), before);
+
+        // The adapter's failure seam propagates the error with no move; the
+        // next call succeeds.
+        term.fail_next_scroll_viewport();
+        let err = term.scroll_viewport(-1).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                GhosttyError::Result {
+                    op: "ghostty_terminal_scroll_viewport",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(scroll_visible_rows(&mut term), before);
+        term.scroll_viewport(-1).unwrap();
+        assert_eq!(
+            scroll_visible_rows(&mut term),
+            vec!["RL3", "RL4", "RL5", "RL6"]
+        );
     }
 }

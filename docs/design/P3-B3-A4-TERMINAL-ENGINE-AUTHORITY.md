@@ -47,8 +47,9 @@ markers and row text from it. That observer may not talk back.
 | Observer responses | n/a | fed, then discarded by the engine |
 | Rendered frame | `zet-term` grid | Ghostty render state |
 | Recorder, shell state | `zet-term` | `zet-term` observer (same bytes) |
-| Text selection, search, scrollback view | `zet-term` | legacy state; **not rendered** (documented limitation) |
-| Mode-sensitive paste/mouse input | `zet-term` | paste via `ghostty_paste_encode`; multiline requires authoritative mode 2004; mouse events via pinned Ghostty mouse event/encoder from authoritative tracking/format and renderer viewport geometry; app-captured drag motion and release outside the viewport follow pinned semantics (outside motion only in motion-capable modes while a button is held; when the authoritative tracking query succeeds and tracking remains active, a captured release is forwarded to the encoder while emitted bytes depend on the negotiated mode/format; on query error or disabled tracking the captured button is cleared without protocol output); query/API errors fail closed; wheel without tracking requires a confirmed primary screen and an unknown/alternate result never scrolls the observer |
+| Text selection, copy, search, search highlights | `zet-term` | **temporarily unavailable** in Ghostty mode: observer-backed selection, copy, search and highlights are never created by Ghostty interactions, presented or used; `zet-term` keeps them until native Ghostty replacements land |
+| Viewport wheel scrolling (non-tracking) | `zet-term` scrollback | authoritative `ghostty_terminal_scroll_viewport` on the confirmed primary screen; `zet-term` observer viewport is never scrolled |
+| Mode-sensitive paste/mouse input | `zet-term` | paste via `ghostty_paste_encode`; multiline requires authoritative mode 2004; mouse events via pinned Ghostty mouse event/encoder from authoritative tracking/format and renderer viewport geometry; app-captured drag motion and release outside the viewport follow pinned semantics (outside motion only in motion-capable modes while a button is held; when the authoritative tracking query succeeds and tracking remains active, a captured release is forwarded to the encoder while emitted bytes depend on the negotiated mode/format; on query error or disabled tracking the captured button is cleared without protocol output); query/API errors fail closed; wheel reporting uses the pinned encoder while tracking is active; non-tracking wheel scrolling requires a confirmed primary screen, and alternate-screen, query or scroll-FFI errors never scroll either Ghostty history or the observer |
 | Welcome identity | planned from the grid | disabled (it would decorate the wrong surface) |
 
 If the authoritative engine fails at runtime (resize refused, render-state
@@ -63,7 +64,8 @@ Every call that reports a result is checked, and every handle is validated
 before use and before free:
 
 `ghostty_terminal_new`, `ghostty_terminal_set` (userdata + write-PTY),
-`ghostty_render_state_new`, `ghostty_terminal_resize`,
+`ghostty_render_state_new`, `ghostty_terminal_scroll_viewport`,
+`ghostty_terminal_resize`,
 `ghostty_render_state_update`, `ghostty_render_state_get` (cols, rows, row
 iterator, cursor), `ghostty_render_state_row_iterator_new`,
 `ghostty_render_state_get(ROW_ITERATOR)`, `ghostty_render_state_row_get(CELLS)`,
@@ -76,8 +78,12 @@ absorption); that is documented at the call site rather than ignored.
 
 The `#[repr(C)]` mirrors carry compile-time size/alignment assertions
 (`GhosttyStyleColor` 4/1, `GhosttyStyle` 16/2, `GhosttyRenderStateCursor`
-24/8) and a test repeats them. Any key constant is defined next to the header
-enum name and value it mirrors.
+24/8, `GhosttyTerminalScrollViewportValue` 16/8,
+`GhosttyTerminalScrollViewport` 24/8) and tests repeat them. Any key constant
+is defined next to the header enum name and value it mirrors. The scroll
+viewport tagged union is passed by value with the pinned `DELTA` tag and a
+signed row delta (negative moves up, positive moves down); a non-success
+result is an error and the viewport does not move.
 
 Frame validity: `cols * rows` is computed with `checked_mul`; a zero dimension is an error; the cell buffer is exactly `cols * rows`; every expected row and column must be yielded by the iterators; a cursor outside the frame is an error; a cursor without valid viewport coordinates is hidden; `zet-gpu`'s `GhosttyFrame::cell`/`cursor_in_bounds` make the renderer bounds-checked even if a caller hands it a short frame.
 
@@ -147,9 +153,12 @@ Input ownership is explicit:
 - ZET chrome (tab bar, rail, inspector, mission overlay) owns presses that
   begin outside the terminal viewport, even while the terminal application has
   enabled mouse tracking. The mission overlay suppresses all pointer paths.
-- A left press inside the terminal focuses the terminal; local clicks outside
-  or while tracking is disabled keep the historical focus, selection and
-  copy behavior.
+- A left press inside the terminal focuses the terminal. Local clicks outside
+  or while tracking is disabled keep focus/chrome ownership, but terminal
+  selection and copy are observer-backed and therefore **temporarily
+  unavailable** in Ghostty mode; `zet-term` keeps the historical selection and
+  copy behavior. Ghostty mode never starts, extends, renders or copies an
+  observer-backed selection.
 - Once a button press has been delivered to the application, out-of-viewport
   drag motion and release are preserved through the pinned encoder using
   signed viewport-local coordinates. Forwarding applies only when the
@@ -167,14 +176,40 @@ Input ownership is explicit:
   state, no legacy report bytes, and no panic.
 
 Wheel input in Ghostty mode is app-routed only when tracking is active and
-uses the pinned encoder for F4/F5 press reports (bounded per input). Without
-tracking, scrolling observer scrollback is allowed only when the authoritative
-alternate-screen query confirms the primary screen. Ghostty alternate-screen
-query failure is an explicit error/unknown result, never mapped to primary:
-`pump`, select-all and wheel handling fail closed, and wheel handling does not
-scroll the passive observer when the screen is unconfirmed. On a confirmed
-alternate screen the Ghostty path does not synthesize observer scrollback or
-legacy arrow fallback.
+uses the pinned encoder for F4/F5 press reports (bounded per input). Tracked
+wheel reporting keeps the exact S2B protocol bytes and does not scroll either
+terminal state. Without tracking, non-tracking wheel events scroll only the
+authoritative Ghostty primary-screen viewport through
+`ghostty_terminal_scroll_viewport` (negative delta up into history, positive
+delta down toward live), then refresh the Ghostty frame; the passive
+`zet-term` observer viewport and text are never scrolled or queried as
+authoritative state. Alternate-screen and authoritative query/FFI failures
+fail closed: no Ghostty history or observer viewport moves, and a failed
+scroll never claims a successful frame. Ghostty alternate-screen query failure
+is an explicit error/unknown result, never mapped to primary: `pump`,
+select-all and wheel handling fail closed, and wheel handling does not scroll
+the passive observer when the screen is unconfirmed. On a confirmed alternate
+screen the Ghostty path does not synthesize observer scrollback or legacy
+arrow fallback.
+
+## Scrollback, selection and search isolation (S2C first slice)
+
+The first S2C vertical slice makes Ghostty authoritative for primary-screen
+wheel scrolling while temporarily withdrawing observer-backed text
+interactions in Ghostty mode:
+
+- Non-tracking primary-screen wheel events scroll the Ghostty viewport with
+  checked FFI, safe delta conversion/clamping and explicit frame refresh.
+- Selection, copy, search mode, search matches and search highlights remain
+  observer-backed in `zet-term` only. In Ghostty mode these interactions are
+  **temporarily unavailable**: mouse selection/drag/autoscroll, select-all,
+  copy (including right-click and Ctrl+Shift+C), search entry/query/reveal and
+  search-highlight rendering never read, mutate, render or use `zet-term`
+  observer rows. Stale observer state may remain internally, but it is
+  suppressed while Ghostty is active and is never presented or used.
+- Tracked wheel reporting, app/chrome/mission-overlay ownership, legacy
+  `zet-term` wheel/selection/search behavior, and all S2A/S2B regressions are
+  preserved.
 
 ## Building the experimental engine
 
@@ -201,8 +236,11 @@ Pinned reference used for this slice:
 
 ## Known limitations (unchanged by F1)
 
-- Selection, search and scrollback remain `zet-term` features and are not
-  rendered in Ghostty mode.
+- Selection, copy and search/scrollback highlights are temporarily
+  unavailable in Ghostty mode (observer-backed state is never presented or
+  used). Non-tracking primary-screen scrollback navigation uses the
+  authoritative Ghostty viewport; `zet-term` keeps selection, copy, search and
+  scrollback behavior.
 - Palette is the adapter's approximation, not Ghostty's configured theme.
 - Wide-character tails/graphemes are drawn one cell at a time.
 - Cell geometry passed to the library for pixel math is the fixed 8×16
@@ -213,7 +251,9 @@ Pinned reference used for this slice:
   key/paste bytes, RAII cleanup on a failure seam, negotiated modes, PUA
   boundary filtering, busy-path emergency Ctrl+C/no-output/error/ownership
   behavior, exact mouse protocol bytes including out-of-viewport captured drag
-  and release, alternate-screen query failure, a self-contained headless PTY
+  and release, alternate-screen query failure, Ghostty-primary wheel
+  scrolling/clamping/observer isolation/error seams, observer selection/copy/
+  search isolation, a self-contained headless PTY
   TUI fixture, and real-PTY exact-stream-to-EOF checks.
 
 None of these is production-migration evidence. The engine stays opt-in and
