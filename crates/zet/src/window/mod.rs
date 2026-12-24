@@ -494,6 +494,7 @@ struct App {
     hook: Option<String>,
     wake: Option<EventLoopProxy<()>>,
     mods: ModifiersState,
+    key_repeat: bool,
     cols: usize,
     rows: usize,
     layout: crate::window::layout::Layout,
@@ -1223,8 +1224,30 @@ impl App {
             let tab = &self.tabs[self.active];
             tab.engine.bracketed_paste(&tab.term)
         };
+        let bytes = {
+            #[cfg(feature = "ghostty-vt")]
+            {
+                if self.tabs[self.active].engine.is_ghostty() {
+                    match self.tabs[self.active].engine.paste_encode(&text, bracketed) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            self.tabs[self.active]
+                                .ghost
+                                .notify(input, format!("(paste failed: {e})"));
+                            return;
+                        }
+                    }
+                } else {
+                    zet_gpu::input::paste_wrapped(&text, bracketed)
+                }
+            }
+            #[cfg(not(feature = "ghostty-vt"))]
+            {
+                zet_gpu::input::paste_wrapped(&text, bracketed)
+            }
+        };
         if let Some(s) = &mut self.tabs[self.active].session {
-            let _ = s.write_all(&zet_gpu::input::paste_wrapped(&text, bracketed));
+            let _ = s.write_all(&bytes);
         }
     }
 
@@ -6360,19 +6383,34 @@ impl App {
         if is_enter && self.tabs[self.active].nl_rx.is_some() {
             return;
         }
-        let translated = {
+        let bytes_opt: Option<Vec<u8>> = {
             #[cfg(feature = "ghostty-vt")]
             {
-                let engine = &mut self.tabs[self.active].engine;
-                engine.encode_key(&logical, text.as_deref(), pressed, &mods)
+                if self.tabs[self.active].engine.is_ghostty() {
+                    match self.tabs[self.active].engine.encode_key(
+                        &logical,
+                        text,
+                        pressed,
+                        self.key_repeat,
+                        &mods,
+                    ) {
+                        Ok(crate::ghostty::KeyEncodeOutcome::Encoded(b)) => Some(b),
+                        Ok(crate::ghostty::KeyEncodeOutcome::NoOutput) => None,
+                        Err(e) => {
+                            eprintln!("zet: ghostty key encode error: {e}");
+                            None
+                        }
+                    }
+                } else {
+                    translate(&logical, text, pressed, &mods)
+                }
             }
             #[cfg(not(feature = "ghostty-vt"))]
             {
-                None
+                translate(&logical, text, pressed, &mods)
             }
         };
-        let fallback = translate(&logical, text, pressed, &mods);
-        if let Some(mut bytes) = translated.or(fallback) {
+        if let Some(mut bytes) = bytes_opt {
             // Typing clears the mouse selection.
             if pressed {
                 self.tabs[self.active].selection = None;
@@ -6525,6 +6563,7 @@ impl ApplicationHandler for App {
                 self.mods = m.state();
             }
             WindowEvent::KeyboardInput { event, .. } => {
+                self.key_repeat = event.repeat;
                 self.handle_key_parts(
                     event.logical_key.clone(),
                     event.text.as_deref(),
@@ -7020,6 +7059,7 @@ pub fn run(goal: Option<String>) -> std::io::Result<()> {
         hook: hook.clone(),
         wake: Some(proxy),
         mods: ModifiersState::empty(),
+        key_repeat: false,
         cols: 80,
         rows: 24,
         layout: crate::window::layout::LayoutMode::TerminalFocus.layout(),
@@ -7312,6 +7352,7 @@ mod layout_fit_tests {
             hook: None,
             wake: None,
             mods: winit::keyboard::ModifiersState::empty(),
+            key_repeat: false,
             cols,
             rows,
             layout,
@@ -9820,6 +9861,7 @@ mod p2b_signature_tests {
             hook: None,
             wake: None,
             mods: winit::keyboard::ModifiersState::empty(),
+            key_repeat: false,
             cols,
             rows,
             layout: crate::window::layout::LayoutMode::TerminalFocus.layout(),
@@ -9996,6 +10038,7 @@ mod p4a3_r3_acceptance {
             hook: None,
             wake: None,
             mods: winit::keyboard::ModifiersState::empty(),
+            key_repeat: false,
             cols,
             rows,
             layout: crate::window::layout::LayoutMode::MissionControl.layout(),

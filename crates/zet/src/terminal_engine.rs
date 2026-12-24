@@ -222,6 +222,18 @@ impl TerminalEngine {
     /// Terminal-mode-dependent input state must come from the authority.
     /// Ghostty mode deliberately disables mode-sensitive legacy input until
     /// the corresponding Ghostty queries are implemented.
+    #[cfg(feature = "ghostty-vt")]
+    pub fn paste_encode(
+        &mut self,
+        text: &str,
+        bracketed: bool,
+    ) -> Result<Vec<u8>, crate::ghostty::GhosttyError> {
+        match self {
+            TerminalEngine::ZetTerm => Ok(zet_gpu::input::paste_wrapped(text, bracketed)),
+            TerminalEngine::Ghostty(ghostty) => ghostty.paste_encode(text, bracketed),
+        }
+    }
+
     pub fn bracketed_paste(&self, observer: &Terminal) -> bool {
         match self {
             TerminalEngine::ZetTerm => observer.bracketed_paste(),
@@ -238,11 +250,14 @@ impl TerminalEngine {
         logical: &winit::keyboard::Key,
         text: Option<&str>,
         pressed: bool,
+        repeat: bool,
         mods: &winit::keyboard::ModifiersState,
-    ) -> Option<Vec<u8>> {
+    ) -> Result<crate::ghostty::KeyEncodeOutcome, crate::ghostty::GhosttyError> {
         match self {
-            TerminalEngine::ZetTerm => None,
-            TerminalEngine::Ghostty(ghostty) => ghostty.encode_key(logical, text, pressed, mods),
+            TerminalEngine::ZetTerm => Ok(crate::ghostty::KeyEncodeOutcome::NoOutput),
+            TerminalEngine::Ghostty(ghostty) => {
+                ghostty.encode_key(logical, text, pressed, repeat, mods)
+            }
         }
     }
 

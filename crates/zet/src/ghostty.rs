@@ -55,6 +55,15 @@ const TERMINAL_OPT_WRITE_PTY: i32 = 2;
 const STYLE_FLAG_BOLD: u16 = 1 << 0;
 const STYLE_FLAG_INVERSE: u16 = 1 << 4;
 
+/// Result of an authoritative Ghostty key encode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyEncodeOutcome {
+    /// Bytes to write to the PTY.
+    Encoded(Vec<u8>),
+    /// The encoder intentionally produced no bytes.
+    NoOutput,
+}
+
 /// Cell geometry handed to the library's pixel math. ZET draws with the GPU
 /// cell size; the library only needs this for size reports and image layout.
 const CELL_WIDTH_PX: u32 = 8;
@@ -115,6 +124,7 @@ struct GhosttyRenderStateCursor {
 // The C ABI promises these layouts. If a header mirror drifts, fail the build
 // instead of reading garbage through a mismatched struct.
 const _: () = {
+    assert!(std::mem::size_of::<GhosttyTerminalModeConfig>() == 4);
     assert!(std::mem::size_of::<GhosttyStyleColor>() == 4);
     assert!(std::mem::align_of::<GhosttyStyleColor>() == 1);
     assert!(std::mem::size_of::<GhosttyStyle>() == 16);
@@ -199,6 +209,14 @@ extern "C" {
         out: *mut c_void,
     ) -> GhosttyResult;
     fn ghostty_cell_get(cell: u64, key: i32, out: *mut c_void) -> GhosttyResult;
+    fn ghostty_paste_encode(
+        data: *mut u8,
+        data_len: usize,
+        bracketed: bool,
+        buf: *mut u8,
+        buf_len: usize,
+        out_written: *mut usize,
+    ) -> GhosttyResult;
     fn ghostty_terminal_get(
         terminal: GhosttyTerminalHandle,
         key: i32,
@@ -454,19 +472,33 @@ impl GhosttyTerminal {
         logical: &winit::keyboard::Key,
         text: Option<&str>,
         pressed: bool,
+        repeat: bool,
         mods: &winit::keyboard::ModifiersState,
-    ) -> Option<Vec<u8>> {
+    ) -> Result<KeyEncodeOutcome, GhosttyError> {
         unsafe {
+            const RESULT_OUT_OF_SPACE: i32 = -3;
             let mut ev: GhosttyKeyEventHandle = std::ptr::null_mut();
-            if ghostty_key_event_new(std::ptr::null(), &mut ev) != RESULT_SUCCESS {
-                return None;
-            }
-            let ev = ev;
-            let action = if pressed { 1 } else { 0 };
-            let _ = ghostty_key_event_set_action(ev, action);
-            // Map common named keys; unidentified for text keys.
+            check_result(
+                "ghostty_key_event_new",
+                ghostty_key_event_new(std::ptr::null(), &mut ev),
+            )?;
+            let ev = check_handle("ghostty_key_event_new", ev)?;
+            let action = if !pressed {
+                0
+            } else if repeat {
+                2
+            } else {
+                1
+            };
+            check_result(
+                "ghostty_key_event_set_action",
+                ghostty_key_event_set_action(ev, action),
+            )?;
             let key_code = map_key(logical);
-            let _ = ghostty_key_event_set_key(ev, key_code);
+            check_result(
+                "ghostty_key_event_set_key",
+                ghostty_key_event_set_key(ev, key_code),
+            )?;
             let mut gmods: u16 = 0;
             if mods.contains(winit::keyboard::ModifiersState::SHIFT) {
                 gmods |= 1;
@@ -480,19 +512,30 @@ impl GhosttyTerminal {
             if mods.contains(winit::keyboard::ModifiersState::SUPER) {
                 gmods |= 1 << 3;
             }
-            let _ = ghostty_key_event_set_mods(ev, gmods);
+            check_result(
+                "ghostty_key_event_set_mods",
+                ghostty_key_event_set_mods(ev, gmods),
+            )?;
             if let Some(t) = text {
                 let s = GhosttyString {
                     ptr: t.as_ptr(),
                     len: t.len(),
                 };
-                let _ = ghostty_key_event_set_utf8(ev, s);
+                check_result(
+                    "ghostty_key_event_set_utf8",
+                    ghostty_key_event_set_utf8(ev, s),
+                )?;
                 if let Some(c) = t.chars().next() {
-                    let _ = ghostty_key_event_set_unshifted_codepoint(ev, c as u32);
+                    check_result(
+                        "ghostty_key_event_set_unshifted_codepoint",
+                        ghostty_key_event_set_unshifted_codepoint(ev, c as u32),
+                    )?;
                 }
             }
-            let _ = ghostty_key_encoder_set_from_terminal(self.key_encoder, self.term);
-            // size query
+            check_result(
+                "ghostty_key_encoder_set_from_terminal",
+                ghostty_key_encoder_set_from_terminal(self.key_encoder, self.term),
+            )?;
             let mut needed = 0usize;
             let r = ghostty_key_encoder_encode(
                 self.key_encoder,
@@ -501,14 +544,20 @@ impl GhosttyTerminal {
                 0,
                 &mut needed,
             );
-            if r != RESULT_SUCCESS && r != -3 {
-                // -3 is OUT_OF_SPACE expected
+            if r == RESULT_SUCCESS {
                 ghostty_key_event_free(ev);
-                return None;
+                return Ok(KeyEncodeOutcome::NoOutput);
+            }
+            if r != RESULT_OUT_OF_SPACE {
+                ghostty_key_event_free(ev);
+                return Err(GhosttyError::Result {
+                    op: "ghostty_key_encoder_encode",
+                    code: r,
+                });
             }
             if needed == 0 {
                 ghostty_key_event_free(ev);
-                return None;
+                return Ok(KeyEncodeOutcome::NoOutput);
             }
             let mut buf = vec![0u8; needed];
             let mut written = 0usize;
@@ -520,11 +569,74 @@ impl GhosttyTerminal {
                 &mut written,
             );
             ghostty_key_event_free(ev);
-            if r == RESULT_SUCCESS {
-                Some(buf[..written].to_vec())
-            } else {
-                None
+            if r != RESULT_SUCCESS {
+                return Err(GhosttyError::Result {
+                    op: "ghostty_key_encoder_encode",
+                    code: r,
+                });
             }
+            if written > buf.len() {
+                return Err(GhosttyError::Result {
+                    op: "ghostty_key_encoder_encode",
+                    code: -1,
+                });
+            }
+            if written == 0 {
+                return Ok(KeyEncodeOutcome::NoOutput);
+            }
+            Ok(KeyEncodeOutcome::Encoded(buf[..written].to_vec()))
+        }
+    }
+
+    /// Authoritative paste encoding/sanitization via libghostty-vt.
+    pub fn paste_encode(&self, text: &str, bracketed: bool) -> Result<Vec<u8>, GhosttyError> {
+        unsafe {
+            const RESULT_OUT_OF_SPACE: i32 = -3;
+            let mut data = text.as_bytes().to_vec();
+            // First size query.
+            let mut needed = 0usize;
+            let r = ghostty_paste_encode(
+                data.as_mut_ptr(),
+                data.len(),
+                bracketed,
+                std::ptr::null_mut(),
+                0,
+                &mut needed,
+            );
+            if r != RESULT_SUCCESS && r != RESULT_OUT_OF_SPACE {
+                return Err(GhosttyError::Result {
+                    op: "ghostty_paste_encode",
+                    code: r,
+                });
+            }
+            if needed == 0 {
+                return Ok(Vec::new());
+            }
+            // Re-encode with buffer; data may have been modified, but function
+            // is idempotent per docs.
+            let mut buf = vec![0u8; needed];
+            let mut written = 0usize;
+            let r = ghostty_paste_encode(
+                data.as_mut_ptr(),
+                data.len(),
+                bracketed,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut written,
+            );
+            if r != RESULT_SUCCESS {
+                return Err(GhosttyError::Result {
+                    op: "ghostty_paste_encode",
+                    code: r,
+                });
+            }
+            if written > buf.len() {
+                return Err(GhosttyError::Result {
+                    op: "ghostty_paste_encode",
+                    code: -1,
+                });
+            }
+            Ok(buf[..written].to_vec())
         }
     }
 
@@ -805,6 +917,21 @@ fn map_key(logical: &winit::keyboard::Key) -> i32 {
         Key::Named(NamedKey::Home) => 71,
         Key::Named(NamedKey::End) => 69,
         Key::Named(NamedKey::Delete) => 68,
+        Key::Named(NamedKey::Insert) => 72,
+        Key::Named(NamedKey::PageUp) => 74,
+        Key::Named(NamedKey::PageDown) => 73,
+        Key::Named(NamedKey::F1) => 121,
+        Key::Named(NamedKey::F2) => 122,
+        Key::Named(NamedKey::F3) => 123,
+        Key::Named(NamedKey::F4) => 124,
+        Key::Named(NamedKey::F5) => 125,
+        Key::Named(NamedKey::F6) => 126,
+        Key::Named(NamedKey::F7) => 127,
+        Key::Named(NamedKey::F8) => 128,
+        Key::Named(NamedKey::F9) => 129,
+        Key::Named(NamedKey::F10) => 130,
+        Key::Named(NamedKey::F11) => 131,
+        Key::Named(NamedKey::F12) => 132,
         _ => 0, // unidentified
     }
 }
