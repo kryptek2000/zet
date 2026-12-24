@@ -14,7 +14,8 @@
 //! | Rendered frame | `zet-term` grid | Ghostty render state |
 //! | Primary-screen wheel scrolling | `zet-term` scrollback | Ghostty `ghostty_terminal_scroll_viewport` |
 //! | Recorder / shell state | `zet-term` | `zet-term`, as a passive observer |
-//! | Selection, copy, search, search highlights | `zet-term` | temporarily unavailable (observer-backed state is never used or presented) |
+//! | Selection and clipboard copy | `zet-term` grid selection | Ghostty terminal-owned selection via pinned selection gesture/formatter APIs; observer selection/copy text is never used or presented |
+//! | Search, search highlights | `zet-term` | temporarily unavailable (observer-backed search is never used or presented) |
 //!
 //! In `ghostty` mode the `zet-term` grid still receives every chunk because
 //! the command recorder and shell-state machine read OSC 133 markers and row
@@ -22,8 +23,10 @@
 //! answer the program on the other end of the PTY. Selection is resolved once
 //! per tab and never changes at runtime, so a run can never be half one engine
 //! and half the other. Scrollback navigation uses Ghostty's authoritative
-//! viewport, and observer-backed selection/copy/search interactions are
-//! withheld until Ghostty-native replacements land; `zet-term` retains them.
+//! viewport, selection and clipboard copy use the terminal-owned Ghostty
+//! selection and formatter, and observer-backed search interactions are
+//! withheld until Ghostty-native replacements land; `zet-term` retains its
+//! grid behavior.
 //!
 //! An explicit `ghostty` request that cannot be honoured is an error. It is
 //! never silently demoted to `zet-term`.
@@ -344,6 +347,77 @@ impl TerminalEngine {
         match self {
             TerminalEngine::ZetTerm => Ok(()),
             TerminalEngine::Ghostty(ghostty) => ghostty.scroll_viewport(delta),
+        }
+    }
+
+    /// Begin a Ghostty-owned selection gesture from a viewport-local pointer.
+    /// `Ok(false)` means no gesture started and any stale selection was cleared.
+    #[cfg(feature = "ghostty-vt")]
+    pub(crate) fn begin_selection(
+        &mut self,
+        x: f64,
+        y: f64,
+        geometry: crate::ghostty::MouseGeometry,
+    ) -> Result<bool, crate::ghostty::GhosttyError> {
+        match self {
+            TerminalEngine::ZetTerm => Ok(false),
+            TerminalEngine::Ghostty(ghostty) => ghostty.begin_selection(x, y, geometry),
+        }
+    }
+
+    /// Extend the authoritative Ghostty selection gesture.
+    #[cfg(feature = "ghostty-vt")]
+    pub(crate) fn update_selection(
+        &mut self,
+        x: f64,
+        y: f64,
+        geometry: crate::ghostty::MouseGeometry,
+    ) -> Result<(), crate::ghostty::GhosttyError> {
+        match self {
+            TerminalEngine::ZetTerm => Ok(()),
+            TerminalEngine::Ghostty(ghostty) => ghostty.update_selection(x, y, geometry),
+        }
+    }
+
+    /// Finish the authoritative Ghostty selection gesture.
+    #[cfg(feature = "ghostty-vt")]
+    pub(crate) fn end_selection(
+        &mut self,
+        position: Option<(f64, f64)>,
+        geometry: Option<crate::ghostty::MouseGeometry>,
+    ) -> Result<(), crate::ghostty::GhosttyError> {
+        match self {
+            TerminalEngine::ZetTerm => Ok(()),
+            TerminalEngine::Ghostty(ghostty) => ghostty.end_selection(position, geometry),
+        }
+    }
+
+    /// Clear the authoritative Ghostty selection and reset gesture state.
+    #[cfg(feature = "ghostty-vt")]
+    pub(crate) fn clear_selection(&mut self) -> Result<(), crate::ghostty::GhosttyError> {
+        match self {
+            TerminalEngine::ZetTerm => Ok(()),
+            TerminalEngine::Ghostty(ghostty) => ghostty.clear_selection(),
+        }
+    }
+
+    /// Select all content on the authoritative Ghostty screen/scrollback.
+    #[cfg(feature = "ghostty-vt")]
+    pub(crate) fn select_all(&mut self) -> Result<(), crate::ghostty::GhosttyError> {
+        match self {
+            TerminalEngine::ZetTerm => Ok(()),
+            TerminalEngine::Ghostty(ghostty) => ghostty.select_all(),
+        }
+    }
+
+    /// Format the active Ghostty selection for clipboard copy.
+    #[cfg(feature = "ghostty-vt")]
+    pub(crate) fn copy_selection_text(
+        &mut self,
+    ) -> Result<Option<String>, crate::ghostty::GhosttyError> {
+        match self {
+            TerminalEngine::ZetTerm => Ok(None),
+            TerminalEngine::Ghostty(ghostty) => ghostty.copy_selection_text(),
         }
     }
 

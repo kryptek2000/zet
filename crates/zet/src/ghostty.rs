@@ -10,14 +10,21 @@
 //! Every ABI declaration below is mirrored from the pinned libghostty-vt
 //! headers, and every call that can fail is checked: constructors,
 //! allocations, render-state update/get, row iterator, row/cell accessors,
-//! cell decoding, resize, viewport scrolling, callback installation, and
-//! free. A frame is either a fully populated `cols * rows` grid with a cursor
-//! inside it, or an error — never a partially filled surface.
+//! selection and formatter results, cell decoding, resize, viewport scrolling,
+//! callback installation, and free. A frame is either a fully populated
+//! `cols * rows` grid with a cursor inside it, or an error — never a
+//! partially filled surface.
 //!
-//! Selection, copy and search remain `zet-term` observer features and are
-//! intentionally not exposed through this adapter yet; Ghostty mode withholds
-//! them rather than presenting observer data as Ghostty state. Viewport
-//! scrolling is authoritative here via `ghostty_terminal_scroll_viewport`.
+//! Selection and clipboard copy are Ghostty-authoritative: selection ranges
+//! are written to `GHOSTTY_TERMINAL_OPT_SELECTION`, read back as fresh
+//! snapshots from `GHOSTTY_TERMINAL_DATA_SELECTION`, and copied only through
+//! the pinned plain/unwrapped/trimmed formatter with a fixed 16 MiB
+//! preflight cap. Gesture events are serialized with terminal mutation by the
+//! adapter's `&mut self` API and never retain snapshot grid references across
+//! mutating calls. Search remains an observer-only feature until a later
+//! Ghostty-native slice; Ghostty mode withholds it rather than presenting
+//! observer data as Ghostty state. Viewport scrolling is authoritative here
+//! via `ghostty_terminal_scroll_viewport`.
 //!
 //! Query responses (device status reports, mode reports, and the rest) are
 //! delivered through the header's `GHOSTTY_TERMINAL_OPT_WRITE_PTY` callback
@@ -45,16 +52,37 @@ const RENDER_STATE_COLS: i32 = 1;
 const RENDER_STATE_ROWS: i32 = 2;
 const RENDER_STATE_ROW_ITERATOR: i32 = 4;
 const RENDER_STATE_CURSOR: i32 = 18;
-// `GhosttyRenderStateRowData::CELLS = 3`.
+// `GhosttyRenderStateRowData`: CELLS=3, SELECTION=4.
 const ROW_CELLS: i32 = 3;
+const ROW_SELECTION: i32 = 4;
 // `GhosttyRenderStateRowCellsData`: RAW=1, STYLE=2.
 const ROW_CELL_RAW: i32 = 1;
 const ROW_CELL_STYLE: i32 = 2;
 // `GhosttyCellData::CODEPOINT = 1`.
 const CELL_CODEPOINT: i32 = 1;
-// `GhosttyTerminalOption`: USERDATA=1, WRITE_PTY=2.
+// `GhosttyTerminalOption`: USERDATA=1, WRITE_PTY=2, SELECTION=22.
 const TERMINAL_OPT_USERDATA: i32 = 1;
 const TERMINAL_OPT_WRITE_PTY: i32 = 2;
+const TERMINAL_OPT_SELECTION: i32 = 22;
+// `GhosttyTerminalData`: SELECTION=31.
+const TERMINAL_DATA_SELECTION: i32 = 31;
+// `GhosttyPointTag`: VIEWPORT=1.
+const GHOSTTY_POINT_TAG_VIEWPORT: i32 = 1;
+// `GhosttySelectionGestureEventType`: PRESS=0, RELEASE=1, DRAG=2.
+const SELECTION_EVENT_PRESS: i32 = 0;
+const SELECTION_EVENT_RELEASE: i32 = 1;
+const SELECTION_EVENT_DRAG: i32 = 2;
+// `GhosttySelectionGestureEventOption`: REF=1, POSITION=2, GEOMETRY=9.
+const SELECTION_EVENT_OPT_REF: i32 = 1;
+const SELECTION_EVENT_OPT_POSITION: i32 = 2;
+const SELECTION_EVENT_OPT_GEOMETRY: i32 = 9;
+// `GhosttyFormatterOption`: EMIT=1, UNWRAP=2, TRIM=3, SELECTION=4.
+const FORMATTER_OPT_EMIT: i32 = 1;
+const FORMATTER_OPT_UNWRAP: i32 = 2;
+const FORMATTER_OPT_TRIM: i32 = 3;
+const FORMATTER_OPT_SELECTION: i32 = 4;
+// `GhosttyFormatterFormat`: PLAIN=0.
+const FORMATTER_FORMAT_PLAIN: i32 = 0;
 // `GhosttyTerminalScrollViewportTag` (`terminal.h`): DELTA = 2.
 // A negative delta moves up into scrollback; positive moves down toward live.
 const GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA: i32 = 2;
@@ -93,6 +121,12 @@ const RESULT_OUT_OF_SPACE: i32 = -3;
 /// documents 128 bytes as enough for typical events; this bound is generous
 /// while still refusing an ABI-broken size request instead of allocating it.
 const MAX_MOUSE_REPORT_BYTES: usize = 1024;
+
+/// Hard cap for one Ghostty formatted selection clipboard copy. The project
+/// has no shared selection/copy limit; 16 MiB is a fixed, explicit ceiling
+/// that bounds preflight allocation while still handling large scrollback
+/// selections without silently truncating them.
+const MAX_GHOSTTY_COPY_BYTES: usize = 16 * 1024 * 1024;
 
 // `GhosttyTerminalScreen` (`terminal.h`): PRIMARY=0, ALTERNATE=1.
 const GHOSTTY_TERMINAL_SCREEN_PRIMARY: i32 = 0;
@@ -440,8 +474,8 @@ impl MouseGeometry {
     }
 
     /// Translate a window-space pixel position into viewport-local pixels
-    /// only when it lies inside the terminal viewport. Non-finite or
-    /// out-of-viewport positions return `None`.
+    /// only when it lies inside the terminal viewport (`[0, width)` by
+    /// `[0, height)`). Non-finite or out-of-viewport positions return `None`.
     pub fn local_point(self, x: f64, y: f64) -> Option<(f64, f64)> {
         let width = self.width_px()?;
         let height = self.height_px()?;
@@ -449,7 +483,7 @@ impl MouseGeometry {
             return None;
         }
         let (local_x, local_y) = self.local_position(x, y)?;
-        if local_x < 0.0 || local_y < 0.0 || local_x > width as f64 || local_y > height as f64 {
+        if local_x < 0.0 || local_y < 0.0 || local_x >= width as f64 || local_y >= height as f64 {
             return None;
         }
         Some((local_x, local_y))
@@ -580,6 +614,92 @@ struct GhosttyTerminalScrollViewport {
     value: GhosttyTerminalScrollViewportValue,
 }
 
+/// `GhosttyGridRef` from `grid_ref.h`: untracked snapshot cell reference.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GhosttyGridRef {
+    node: *mut c_void,
+    x: u16,
+    y: u16,
+}
+
+impl GhosttyGridRef {
+    fn zeroed() -> Self {
+        Self {
+            node: std::ptr::null_mut(),
+            x: 0,
+            y: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GhosttyPointCoordinate {
+    x: u16,
+    y: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+union GhosttyPointValue {
+    coordinate: GhosttyPointCoordinate,
+    #[allow(dead_code)]
+    padding: [u64; 2],
+}
+
+/// `GhosttyPoint` from `point.h`: tagged union of grid coordinate systems.
+#[repr(C)]
+struct GhosttyPoint {
+    tag: i32,
+    value: GhosttyPointValue,
+}
+
+/// `GhosttySelection` from `selection.h`: snapshot range between two cells.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GhosttySelection {
+    start: GhosttyGridRef,
+    end: GhosttyGridRef,
+    rectangle: bool,
+}
+
+impl GhosttySelection {
+    fn zeroed() -> Self {
+        Self {
+            start: GhosttyGridRef::zeroed(),
+            end: GhosttyGridRef::zeroed(),
+            rectangle: false,
+        }
+    }
+}
+
+/// `GhosttySurfacePosition` from `types.h`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GhosttySurfacePosition {
+    x: f64,
+    y: f64,
+}
+
+/// `GhosttySelectionGestureGeometry` from `selection.h`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GhosttySelectionGestureGeometry {
+    columns: u32,
+    cell_width: u32,
+    padding_left: u32,
+    screen_height: u32,
+}
+
+/// `GhosttyRenderStateRowSelection` from `render.h`.
+#[repr(C)]
+struct GhosttyRenderStateRowSelection {
+    size: usize,
+    start_x: u16,
+    end_x: u16,
+}
+
 #[repr(C)]
 struct GhosttyStyle {
     fg_color: GhosttyStyleColor,
@@ -625,6 +745,22 @@ const _: () = {
     assert!(std::mem::align_of::<GhosttyTerminalScrollViewportValue>() == 8);
     assert!(std::mem::size_of::<GhosttyTerminalScrollViewport>() == 24);
     assert!(std::mem::align_of::<GhosttyTerminalScrollViewport>() == 8);
+    assert!(std::mem::size_of::<GhosttyGridRef>() == 16);
+    assert!(std::mem::align_of::<GhosttyGridRef>() == 8);
+    assert!(std::mem::size_of::<GhosttyPointCoordinate>() == 8);
+    assert!(std::mem::align_of::<GhosttyPointCoordinate>() == 4);
+    assert!(std::mem::size_of::<GhosttyPointValue>() == 16);
+    assert!(std::mem::align_of::<GhosttyPointValue>() == 8);
+    assert!(std::mem::size_of::<GhosttyPoint>() == 24);
+    assert!(std::mem::align_of::<GhosttyPoint>() == 8);
+    assert!(std::mem::size_of::<GhosttySelection>() == 40);
+    assert!(std::mem::align_of::<GhosttySelection>() == 8);
+    assert!(std::mem::size_of::<GhosttySurfacePosition>() == 16);
+    assert!(std::mem::align_of::<GhosttySurfacePosition>() == 8);
+    assert!(std::mem::size_of::<GhosttySelectionGestureGeometry>() == 16);
+    assert!(std::mem::align_of::<GhosttySelectionGestureGeometry>() == 4);
+    assert!(std::mem::size_of::<GhosttyRenderStateRowSelection>() == 16);
+    assert!(std::mem::align_of::<GhosttyRenderStateRowSelection>() == 8);
 };
 
 type GhosttyTerminalHandle = *mut c_void;
@@ -784,12 +920,70 @@ extern "C" {
         buf_len: usize,
         out_written: *mut usize,
     ) -> GhosttyResult;
+    fn ghostty_terminal_grid_ref(
+        terminal: GhosttyTerminalHandle,
+        point: GhosttyPoint,
+        out_ref: *mut GhosttyGridRef,
+    ) -> GhosttyResult;
+    fn ghostty_terminal_select_all(
+        terminal: GhosttyTerminalHandle,
+        out_selection: *mut GhosttySelection,
+    ) -> GhosttyResult;
+    fn ghostty_selection_gesture_new(
+        allocator: *const c_void,
+        out_gesture: *mut GhosttySelectionGestureHandle,
+    ) -> GhosttyResult;
+    fn ghostty_selection_gesture_free(
+        gesture: GhosttySelectionGestureHandle,
+        terminal: GhosttyTerminalHandle,
+    );
+    fn ghostty_selection_gesture_reset(
+        gesture: GhosttySelectionGestureHandle,
+        terminal: GhosttyTerminalHandle,
+    );
+    fn ghostty_selection_gesture_event_new(
+        allocator: *const c_void,
+        out_event: *mut GhosttySelectionGestureEventHandle,
+        event_type: i32,
+    ) -> GhosttyResult;
+    fn ghostty_selection_gesture_event_free(event: GhosttySelectionGestureEventHandle);
+    fn ghostty_selection_gesture_event_set(
+        event: GhosttySelectionGestureEventHandle,
+        option: i32,
+        value: *const c_void,
+    ) -> GhosttyResult;
+    fn ghostty_selection_gesture_event(
+        gesture: GhosttySelectionGestureHandle,
+        terminal: GhosttyTerminalHandle,
+        event: GhosttySelectionGestureEventHandle,
+        out_selection: *mut GhosttySelection,
+    ) -> GhosttyResult;
+    fn ghostty_formatter_terminal_new(
+        allocator: *const c_void,
+        formatter: *mut GhosttyFormatterHandle,
+        terminal: GhosttyTerminalHandle,
+    ) -> GhosttyResult;
+    fn ghostty_formatter_set(
+        formatter: GhosttyFormatterHandle,
+        option: i32,
+        value: *const c_void,
+    ) -> GhosttyResult;
+    fn ghostty_formatter_format_buf(
+        formatter: GhosttyFormatterHandle,
+        buf: *mut u8,
+        buf_len: usize,
+        out_written: *mut usize,
+    ) -> GhosttyResult;
+    fn ghostty_formatter_free(formatter: GhosttyFormatterHandle);
 }
 
 type GhosttyKeyEventHandle = *mut c_void;
 type GhosttyKeyEncoderHandle = *mut c_void;
 type GhosttyMouseEventHandle = *mut c_void;
 type GhosttyMouseEncoderHandle = *mut c_void;
+type GhosttySelectionGestureHandle = *mut c_void;
+type GhosttySelectionGestureEventHandle = *mut c_void;
+type GhosttyFormatterHandle = *mut c_void;
 
 /// RAII owner for one `GhosttyKeyEvent` handle.
 ///
@@ -881,6 +1075,51 @@ impl Drop for MouseEvent {
             self.handle = std::ptr::null_mut();
         }
     }
+}
+
+/// RAII owner for one `GhosttyFormatter` handle.
+struct Formatter {
+    handle: GhosttyFormatterHandle,
+}
+
+impl Formatter {
+    fn new(terminal: GhosttyTerminalHandle) -> Result<Self, GhosttyError> {
+        let mut handle: GhosttyFormatterHandle = std::ptr::null_mut();
+        unsafe {
+            check_result(
+                "ghostty_formatter_terminal_new",
+                ghostty_formatter_terminal_new(std::ptr::null(), &mut handle, terminal),
+            )?;
+        }
+        let handle = check_handle("ghostty_formatter_terminal_new", handle)?;
+        Ok(Self { handle })
+    }
+
+    fn handle(&self) -> GhosttyFormatterHandle {
+        self.handle
+    }
+}
+
+impl Drop for Formatter {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe { ghostty_formatter_free(self.handle) };
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+fn new_selection_gesture_event(
+    kind: i32,
+) -> Result<GhosttySelectionGestureEventHandle, GhosttyError> {
+    let mut event: GhosttySelectionGestureEventHandle = std::ptr::null_mut();
+    unsafe {
+        check_result(
+            "ghostty_selection_gesture_event_new",
+            ghostty_selection_gesture_event_new(std::ptr::null(), &mut event, kind),
+        )?;
+    }
+    check_handle("ghostty_selection_gesture_event_new", event)
 }
 
 /// Valid winit key text for `ghostty_key_event_set_utf8`.
@@ -1028,6 +1267,10 @@ pub struct GhosttyTerminal {
     replies: Box<PtyReplySink>,
     key_encoder: GhosttyKeyEncoderHandle,
     mouse_encoder: GhosttyMouseEncoderHandle,
+    selection_gesture: GhosttySelectionGestureHandle,
+    selection_press_event: GhosttySelectionGestureEventHandle,
+    selection_drag_event: GhosttySelectionGestureEventHandle,
+    selection_release_event: GhosttySelectionGestureEventHandle,
     /// Set whenever the terminal stream may have changed mouse modes or
     /// alternate screen state; next mouse encode syncs from the terminal.
     mouse_dirty: bool,
@@ -1052,6 +1295,12 @@ pub struct GhosttyTerminal {
     fail_active_screen_query: std::cell::Cell<bool>,
     #[cfg(test)]
     fail_scroll_viewport: std::cell::Cell<bool>,
+    #[cfg(test)]
+    fail_selection_get: std::cell::Cell<bool>,
+    #[cfg(test)]
+    fail_formatter_format: std::cell::Cell<bool>,
+    #[cfg(test)]
+    formatter_format_calls: std::cell::Cell<usize>,
 }
 
 impl GhosttyTerminal {
@@ -1085,6 +1334,10 @@ impl GhosttyTerminal {
                 replies: Box::new(PtyReplySink::default()),
                 key_encoder: std::ptr::null_mut(),
                 mouse_encoder: std::ptr::null_mut(),
+                selection_gesture: std::ptr::null_mut(),
+                selection_press_event: std::ptr::null_mut(),
+                selection_drag_event: std::ptr::null_mut(),
+                selection_release_event: std::ptr::null_mut(),
                 mouse_dirty: true,
                 mouse_size: None,
                 #[cfg(test)]
@@ -1105,6 +1358,12 @@ impl GhosttyTerminal {
                 fail_active_screen_query: std::cell::Cell::new(false),
                 #[cfg(test)]
                 fail_scroll_viewport: std::cell::Cell::new(false),
+                #[cfg(test)]
+                fail_selection_get: std::cell::Cell::new(false),
+                #[cfg(test)]
+                fail_formatter_format: std::cell::Cell::new(false),
+                #[cfg(test)]
+                formatter_format_calls: std::cell::Cell::new(0),
             };
             // Responses are only truthful if the callback is installed before
             // the first byte arrives; a failure here fails construction.
@@ -1135,6 +1394,17 @@ impl GhosttyTerminal {
                     &track_last_cell as *const bool as *const c_void,
                 ),
             )?;
+            // Selection gestures are serialized with all terminal mutations
+            // through this adapter's `&mut self`; their events are reusable.
+            let mut gesture: GhosttySelectionGestureHandle = std::ptr::null_mut();
+            check_result(
+                "ghostty_selection_gesture_new",
+                ghostty_selection_gesture_new(std::ptr::null(), &mut gesture),
+            )?;
+            this.selection_gesture = check_handle("ghostty_selection_gesture_new", gesture)?;
+            this.selection_press_event = new_selection_gesture_event(SELECTION_EVENT_PRESS)?;
+            this.selection_drag_event = new_selection_gesture_event(SELECTION_EVENT_DRAG)?;
+            this.selection_release_event = new_selection_gesture_event(SELECTION_EVENT_RELEASE)?;
             Ok(this)
         }
     }
@@ -1628,6 +1898,24 @@ impl GhosttyTerminal {
         self.fail_scroll_viewport.set(true);
     }
 
+    /// Test seam: fail the next active-selection query.
+    #[cfg(test)]
+    pub(crate) fn fail_next_selection_get(&self) {
+        self.fail_selection_get.set(true);
+    }
+
+    /// Test seam: fail the next formatter format-buffer call.
+    #[cfg(test)]
+    pub(crate) fn fail_next_formatter_format(&self) {
+        self.fail_formatter_format.set(true);
+    }
+
+    /// Test seam: how many formatter format-buffer FFI calls were made.
+    #[cfg(test)]
+    pub(crate) fn formatter_format_calls(&self) -> usize {
+        self.formatter_format_calls.get()
+    }
+
     /// Authoritative paste encoding/sanitization via libghostty-vt.
     pub fn paste_encode(&self, text: &str, bracketed: bool) -> Result<Vec<u8>, GhosttyError> {
         #[cfg(test)]
@@ -1684,6 +1972,415 @@ impl GhosttyTerminal {
                 });
             }
             Ok(buf[..written].to_vec())
+        }
+    }
+
+    /// Select the active screen's terminal-owned range using the pinned
+    /// selection gesture. Coordinates are viewport-local pixels derived from
+    /// the same renderer geometry as mouse routing. Returns `true` only when a
+    /// gesture actually started; an invalid/outside position clears any stale
+    /// terminal selection and returns `false`.
+    pub(crate) fn begin_selection(
+        &mut self,
+        x: f64,
+        y: f64,
+        geometry: MouseGeometry,
+    ) -> Result<bool, GhosttyError> {
+        let Some((local_x, local_y)) = geometry.local_point(x, y) else {
+            self.clear_selection()?;
+            return Ok(false);
+        };
+        let Some(grid_ref) = self.viewport_grid_ref(local_x, local_y, geometry)? else {
+            self.clear_selection()?;
+            return Ok(false);
+        };
+        let position = GhosttySurfacePosition {
+            x: local_x,
+            y: local_y,
+        };
+        self.set_selection_event_value(
+            self.selection_press_event,
+            SELECTION_EVENT_OPT_REF,
+            Some(&grid_ref),
+        )?;
+        self.set_selection_event_value(
+            self.selection_press_event,
+            SELECTION_EVENT_OPT_POSITION,
+            Some(&position),
+        )?;
+        let selection = self.apply_selection_gesture_event(
+            self.selection_press_event,
+            "ghostty_selection_gesture_event(press)",
+            true,
+        )?;
+        self.install_selection(selection.as_ref())?;
+        Ok(true)
+    }
+
+    /// Extend the active Ghostty-owned selection gesture to a new pointer
+    /// position. Out-of-viewport positions do not create stale grid refs.
+    pub(crate) fn update_selection(
+        &mut self,
+        x: f64,
+        y: f64,
+        geometry: MouseGeometry,
+    ) -> Result<(), GhosttyError> {
+        let Some((local_x, local_y)) = geometry.local_position(x, y) else {
+            return Ok(());
+        };
+        let Some(grid_ref) = self.viewport_grid_ref(local_x, local_y, geometry)? else {
+            return Ok(());
+        };
+        let gesture_geometry = selection_gesture_geometry(geometry)?;
+        let position = GhosttySurfacePosition {
+            x: local_x,
+            y: local_y,
+        };
+        self.set_selection_event_value(
+            self.selection_drag_event,
+            SELECTION_EVENT_OPT_REF,
+            Some(&grid_ref),
+        )?;
+        self.set_selection_event_value(
+            self.selection_drag_event,
+            SELECTION_EVENT_OPT_POSITION,
+            Some(&position),
+        )?;
+        self.set_selection_event_value(
+            self.selection_drag_event,
+            SELECTION_EVENT_OPT_GEOMETRY,
+            Some(&gesture_geometry),
+        )?;
+        let selection = self.apply_selection_gesture_event(
+            self.selection_drag_event,
+            "ghostty_selection_gesture_event(drag)",
+            true,
+        )?;
+        if let Some(selection) = selection.as_ref() {
+            self.install_selection(Some(selection))?;
+        }
+        Ok(())
+    }
+
+    /// Finish the active Ghostty selection gesture. The release endpoint is
+    /// optional, matching the pinned event option contract.
+    pub(crate) fn end_selection(
+        &mut self,
+        position: Option<(f64, f64)>,
+        geometry: Option<MouseGeometry>,
+    ) -> Result<(), GhosttyError> {
+        let release_ref = match (position, geometry) {
+            (Some((x, y)), Some(geometry)) => match geometry.local_point(x, y) {
+                Some((local_x, local_y)) => self.viewport_grid_ref(local_x, local_y, geometry)?,
+                None => None,
+            },
+            _ => None,
+        };
+        self.set_selection_event_value(
+            self.selection_release_event,
+            SELECTION_EVENT_OPT_REF,
+            release_ref.as_ref(),
+        )?;
+        let _ = self.apply_selection_gesture_event(
+            self.selection_release_event,
+            "ghostty_selection_gesture_event(release)",
+            false,
+        )?;
+        Ok(())
+    }
+
+    /// Select all selectable content on the active Ghostty screen, including
+    /// its scrollback according to the pinned terminal API.
+    pub(crate) fn select_all(&mut self) -> Result<(), GhosttyError> {
+        let mut selection = GhosttySelection::zeroed();
+        let result = unsafe { ghostty_terminal_select_all(self.term, &mut selection) };
+        match result {
+            RESULT_SUCCESS => {
+                if !self.selection_gesture.is_null() {
+                    unsafe {
+                        ghostty_selection_gesture_reset(self.selection_gesture, self.term);
+                    }
+                }
+                self.install_selection(Some(&selection))
+            }
+            RESULT_NO_VALUE => {
+                if !self.selection_gesture.is_null() {
+                    unsafe {
+                        ghostty_selection_gesture_reset(self.selection_gesture, self.term);
+                    }
+                }
+                self.install_selection(None)
+            }
+            code => Err(GhosttyError::Result {
+                op: "ghostty_terminal_select_all",
+                code,
+            }),
+        }
+    }
+
+    /// Clear the terminal-owned selection and abandon any active gesture.
+    pub(crate) fn clear_selection(&mut self) -> Result<(), GhosttyError> {
+        if !self.selection_gesture.is_null() {
+            unsafe {
+                ghostty_selection_gesture_reset(self.selection_gesture, self.term);
+            }
+        }
+        self.install_selection(None)
+    }
+
+    /// Format only the active terminal-owned selection as clipboard plain text.
+    pub(crate) fn copy_selection_text(&mut self) -> Result<Option<String>, GhosttyError> {
+        #[cfg(test)]
+        if self.fail_selection_get.replace(false) {
+            return Err(GhosttyError::Result {
+                op: "ghostty_terminal_get(selection)",
+                code: -2,
+            });
+        }
+        let mut selection = GhosttySelection::zeroed();
+        let result = unsafe {
+            ghostty_terminal_get(
+                self.term,
+                TERMINAL_DATA_SELECTION,
+                &mut selection as *mut GhosttySelection as *mut c_void,
+            )
+        };
+        match result {
+            RESULT_SUCCESS => {}
+            RESULT_NO_VALUE => return Ok(None),
+            code => {
+                return Err(GhosttyError::Result {
+                    op: "ghostty_terminal_get(selection)",
+                    code,
+                })
+            }
+        }
+        let formatter = Formatter::new(self.term)?;
+        let emit = FORMATTER_FORMAT_PLAIN;
+        let unwrap = true;
+        let trim = true;
+        unsafe {
+            check_result(
+                "ghostty_formatter_set(emit)",
+                ghostty_formatter_set(
+                    formatter.handle(),
+                    FORMATTER_OPT_EMIT,
+                    &emit as *const i32 as *const c_void,
+                ),
+            )?;
+            check_result(
+                "ghostty_formatter_set(unwrap)",
+                ghostty_formatter_set(
+                    formatter.handle(),
+                    FORMATTER_OPT_UNWRAP,
+                    &unwrap as *const bool as *const c_void,
+                ),
+            )?;
+            check_result(
+                "ghostty_formatter_set(trim)",
+                ghostty_formatter_set(
+                    formatter.handle(),
+                    FORMATTER_OPT_TRIM,
+                    &trim as *const bool as *const c_void,
+                ),
+            )?;
+            check_result(
+                "ghostty_formatter_set(selection)",
+                ghostty_formatter_set(
+                    formatter.handle(),
+                    FORMATTER_OPT_SELECTION,
+                    &selection as *const GhosttySelection as *const c_void,
+                ),
+            )?;
+        }
+        let bytes = self.format_selection_bounded(formatter.handle(), MAX_GHOSTTY_COPY_BYTES)?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        match String::from_utf8(bytes) {
+            Ok(text) => Ok(Some(text)),
+            Err(_) => Err(GhosttyError::Result {
+                op: "ghostty_formatter_format_buf(utf8)",
+                code: -2,
+            }),
+        }
+    }
+
+    fn format_selection_bounded(
+        &self,
+        formatter: GhosttyFormatterHandle,
+        limit: usize,
+    ) -> Result<Vec<u8>, GhosttyError> {
+        #[cfg(test)]
+        if self.fail_formatter_format.replace(false) {
+            return Err(GhosttyError::Result {
+                op: "ghostty_formatter_format_buf",
+                code: -2,
+            });
+        }
+        let mut needed = 0usize;
+        #[cfg(test)]
+        self.formatter_format_calls
+            .set(self.formatter_format_calls.get() + 1);
+        let result = unsafe {
+            ghostty_formatter_format_buf(formatter, std::ptr::null_mut(), 0, &mut needed)
+        };
+        match result {
+            RESULT_SUCCESS => return Ok(Vec::new()),
+            RESULT_OUT_OF_SPACE => {}
+            code => {
+                return Err(GhosttyError::Result {
+                    op: "ghostty_formatter_format_buf",
+                    code,
+                })
+            }
+        }
+        if needed == 0 {
+            return Ok(Vec::new());
+        }
+        if needed > limit {
+            return Err(GhosttyError::OutputLimitExceeded {
+                op: "ghostty_formatter_format_buf",
+                needed,
+            });
+        }
+        let mut buf = vec![0u8; needed];
+        let mut written = 0usize;
+        #[cfg(test)]
+        self.formatter_format_calls
+            .set(self.formatter_format_calls.get() + 1);
+        let result = unsafe {
+            ghostty_formatter_format_buf(formatter, buf.as_mut_ptr(), buf.len(), &mut written)
+        };
+        if result != RESULT_SUCCESS {
+            return Err(GhosttyError::Result {
+                op: "ghostty_formatter_format_buf",
+                code: result,
+            });
+        }
+        if written > buf.len() {
+            return Err(GhosttyError::Result {
+                op: "ghostty_formatter_format_buf",
+                code: -1,
+            });
+        }
+        buf.truncate(written);
+        Ok(buf)
+    }
+
+    fn install_selection(
+        &mut self,
+        selection: Option<&GhosttySelection>,
+    ) -> Result<(), GhosttyError> {
+        let value = selection
+            .map(|selection| selection as *const GhosttySelection as *const c_void)
+            .unwrap_or(std::ptr::null());
+        unsafe {
+            check_result(
+                "ghostty_terminal_set(selection)",
+                ghostty_terminal_set(self.term, TERMINAL_OPT_SELECTION, value),
+            )
+        }
+    }
+
+    fn set_selection_event_value<T>(
+        &self,
+        event: GhosttySelectionGestureEventHandle,
+        option: i32,
+        value: Option<&T>,
+    ) -> Result<(), GhosttyError> {
+        let value = value
+            .map(|value| value as *const T as *const c_void)
+            .unwrap_or(std::ptr::null());
+        unsafe {
+            check_result(
+                "ghostty_selection_gesture_event_set",
+                ghostty_selection_gesture_event_set(event, option, value),
+            )
+        }
+    }
+
+    fn apply_selection_gesture_event(
+        &mut self,
+        event: GhosttySelectionGestureEventHandle,
+        op: &'static str,
+        out_selection: bool,
+    ) -> Result<Option<GhosttySelection>, GhosttyError> {
+        let mut selection = GhosttySelection::zeroed();
+        let out = if out_selection {
+            &mut selection as *mut GhosttySelection
+        } else {
+            std::ptr::null_mut()
+        };
+        let result = unsafe {
+            ghostty_selection_gesture_event(self.selection_gesture, self.term, event, out)
+        };
+        match result {
+            RESULT_SUCCESS => Ok(out_selection.then_some(selection)),
+            RESULT_NO_VALUE => Ok(None),
+            code => Err(GhosttyError::Result { op, code }),
+        }
+    }
+
+    fn viewport_grid_ref(
+        &self,
+        local_x: f64,
+        local_y: f64,
+        geometry: MouseGeometry,
+    ) -> Result<Option<GhosttyGridRef>, GhosttyError> {
+        if !local_x.is_finite() || !local_y.is_finite() || local_x < 0.0 || local_y < 0.0 {
+            return Ok(None);
+        }
+        let width = geometry
+            .width_px()
+            .ok_or(GhosttyError::InvalidMouseGeometry {
+                cols: geometry.cols,
+                rows: geometry.rows,
+                cell_width: geometry.cell_width,
+                cell_height: geometry.cell_height,
+            })?;
+        let height = geometry
+            .height_px()
+            .ok_or(GhosttyError::InvalidMouseGeometry {
+                cols: geometry.cols,
+                rows: geometry.rows,
+                cell_width: geometry.cell_width,
+                cell_height: geometry.cell_height,
+            })?;
+        if width == 0
+            || height == 0
+            || geometry.cell_width == 0
+            || geometry.cell_height == 0
+            || geometry.cols == 0
+            || geometry.rows == 0
+            || local_x >= width as f64
+            || local_y >= height as f64
+        {
+            return Ok(None);
+        }
+        let col = (local_x / geometry.cell_width as f64).floor() as u32;
+        let row = (local_y / geometry.cell_height as f64).floor() as u32;
+        if col >= geometry.cols || row >= geometry.rows {
+            return Ok(None);
+        }
+        let Ok(x) = u16::try_from(col) else {
+            return Ok(None);
+        };
+        let point = GhosttyPoint {
+            tag: GHOSTTY_POINT_TAG_VIEWPORT,
+            value: GhosttyPointValue {
+                coordinate: GhosttyPointCoordinate { x, y: row },
+            },
+        };
+        let mut grid_ref = GhosttyGridRef::zeroed();
+        let result = unsafe { ghostty_terminal_grid_ref(self.term, point, &mut grid_ref) };
+        if result == RESULT_SUCCESS {
+            Ok(Some(grid_ref))
+        } else {
+            Err(GhosttyError::Result {
+                op: "ghostty_terminal_grid_ref",
+                code: result,
+            })
         }
     }
 
@@ -1822,9 +2519,14 @@ impl GhosttyTerminal {
                     ),
                 )?;
                 cells = check_handle("ghostty_render_state_row_get(cells)", cells)?;
+                let row_selection = read_row_selection(it)?;
                 let mut col_idx = 0usize;
                 while col_idx < cols as usize && ghostty_render_state_row_cells_next(cells) {
-                    frame_cells[row_idx * cols as usize + col_idx] = read_cell(cells)?;
+                    let selected = row_selection.is_some_and(|(start_x, end_x)| {
+                        let x = col_idx as u16;
+                        x >= start_x && x <= end_x
+                    });
+                    frame_cells[row_idx * cols as usize + col_idx] = read_cell(cells, selected)?;
                     col_idx += 1;
                 }
                 actual_cols = col_idx;
@@ -1862,8 +2564,36 @@ impl fmt::Debug for GhosttyTerminal {
     }
 }
 
+/// Read the current render-state row's selection range. The pinned header
+/// returns GHOSTTY_NO_VALUE when the row does not intersect the active
+/// selection; any other non-success result is an FFI error.
+unsafe fn read_row_selection(
+    iterator: GhosttyRenderStateRowIterator,
+) -> Result<Option<(u16, u16)>, GhosttyError> {
+    let mut selection = GhosttyRenderStateRowSelection {
+        size: std::mem::size_of::<GhosttyRenderStateRowSelection>(),
+        start_x: 0,
+        end_x: 0,
+    };
+    match ghostty_render_state_row_get(
+        iterator,
+        ROW_SELECTION,
+        &mut selection as *mut GhosttyRenderStateRowSelection as *mut c_void,
+    ) {
+        RESULT_SUCCESS => Ok(Some((selection.start_x, selection.end_x))),
+        RESULT_NO_VALUE => Ok(None),
+        code => Err(GhosttyError::Result {
+            op: "ghostty_render_state_row_get(selection)",
+            code,
+        }),
+    }
+}
+
 /// Decode one render-state cell into the renderer's cell shape.
-unsafe fn read_cell(cells: GhosttyRenderStateRowCells) -> Result<GhosttyCell, GhosttyError> {
+unsafe fn read_cell(
+    cells: GhosttyRenderStateRowCells,
+    selected: bool,
+) -> Result<GhosttyCell, GhosttyError> {
     let mut raw: u64 = 0;
     check_result(
         "ghostty_render_state_row_cells_get(raw)",
@@ -1913,26 +2643,52 @@ unsafe fn read_cell(cells: GhosttyRenderStateRowCells) -> Result<GhosttyCell, Gh
         )?;
     }
 
+    let fg = resolve_color(style.fg_color, Rgba::rgb(0.85, 0.85, 0.85));
+    let bg = if style.bg_color.tag != 0 {
+        Some(resolve_color(style.bg_color, Rgba::rgb(0.0, 0.0, 0.0)))
+    } else {
+        None
+    };
     Ok(GhosttyCell {
         // Codepoint 0 is an empty cell, not U+0000: draw a blank.
         ch: match char::from_u32(cp) {
             Some('\0') | None => ' ',
             Some(ch) => ch,
         },
-        fg: resolve_color(style.fg_color, Rgba::rgb(0.85, 0.85, 0.85)),
-        bg: if style.bg_color.tag != 0 {
-            Some(resolve_color(style.bg_color, Rgba::rgb(0.0, 0.0, 0.0)))
+        fg: if selected { Rgba::WHITE } else { fg },
+        bg: if selected {
+            Some(Rgba::from_hex(0x0E2333))
         } else {
-            None
+            bg
         },
         bold: style.flags & STYLE_FLAG_BOLD != 0,
-        inverse: style.flags & STYLE_FLAG_INVERSE != 0,
+        inverse: if selected {
+            false
+        } else {
+            style.flags & STYLE_FLAG_INVERSE != 0
+        },
     })
 }
 
 impl Drop for GhosttyTerminal {
     fn drop(&mut self) {
         unsafe {
+            if !self.selection_release_event.is_null() {
+                ghostty_selection_gesture_event_free(self.selection_release_event);
+                self.selection_release_event = std::ptr::null_mut();
+            }
+            if !self.selection_drag_event.is_null() {
+                ghostty_selection_gesture_event_free(self.selection_drag_event);
+                self.selection_drag_event = std::ptr::null_mut();
+            }
+            if !self.selection_press_event.is_null() {
+                ghostty_selection_gesture_event_free(self.selection_press_event);
+                self.selection_press_event = std::ptr::null_mut();
+            }
+            if !self.selection_gesture.is_null() {
+                ghostty_selection_gesture_free(self.selection_gesture, self.term);
+                self.selection_gesture = std::ptr::null_mut();
+            }
             if !self.mouse_encoder.is_null() {
                 ghostty_mouse_encoder_free(self.mouse_encoder);
                 self.mouse_encoder = std::ptr::null_mut();
@@ -1951,6 +2707,32 @@ impl Drop for GhosttyTerminal {
             }
         }
     }
+}
+
+fn selection_gesture_geometry(
+    geometry: MouseGeometry,
+) -> Result<GhosttySelectionGestureGeometry, GhosttyError> {
+    let invalid = GhosttyError::InvalidMouseGeometry {
+        cols: geometry.cols,
+        rows: geometry.rows,
+        cell_width: geometry.cell_width,
+        cell_height: geometry.cell_height,
+    };
+    let height = geometry.height_px().ok_or_else(|| invalid.clone())?;
+    if geometry.cols == 0
+        || geometry.rows == 0
+        || geometry.cell_width == 0
+        || geometry.cell_height == 0
+        || height == 0
+    {
+        return Err(invalid);
+    }
+    Ok(GhosttySelectionGestureGeometry {
+        columns: geometry.cols,
+        cell_width: geometry.cell_width,
+        padding_left: 0,
+        screen_height: height,
+    })
 }
 
 fn map_mouse_mods(mods: &winit::keyboard::ModifiersState) -> u16 {
@@ -3887,6 +4669,71 @@ mod tests {
         assert_eq!(
             scroll_visible_rows(&mut term),
             vec!["RL3", "RL4", "RL5", "RL6"]
+        );
+    }
+
+    #[test]
+    fn selection_copy_is_bounded_at_exact_cap_and_refuses_over_cap_before_allocating() {
+        let mut term = terminal();
+        term.feed(b"hello world");
+        term.select_all().unwrap();
+        let expected = term
+            .copy_selection_text()
+            .unwrap()
+            .expect("select-all copy text");
+        assert_eq!(expected, "hello world");
+        assert_eq!(MAX_GHOSTTY_COPY_BYTES, 16 * 1024 * 1024);
+
+        let mut selection = GhosttySelection::zeroed();
+        let result = unsafe {
+            ghostty_terminal_get(
+                term.term,
+                TERMINAL_DATA_SELECTION,
+                &mut selection as *mut GhosttySelection as *mut c_void,
+            )
+        };
+        assert_eq!(result, RESULT_SUCCESS);
+        let formatter = Formatter::new(term.term).unwrap();
+        unsafe {
+            check_result(
+                "ghostty_formatter_set(selection)",
+                ghostty_formatter_set(
+                    formatter.handle(),
+                    FORMATTER_OPT_SELECTION,
+                    &selection as *const GhosttySelection as *const c_void,
+                ),
+            )
+            .unwrap();
+        }
+
+        let base = term.formatter_format_calls();
+        let exact = term
+            .format_selection_bounded(formatter.handle(), expected.len())
+            .unwrap();
+        assert_eq!(exact, expected.as_bytes());
+        assert_eq!(
+            term.formatter_format_calls(),
+            base + 2,
+            "exact-cap copy runs preflight plus one bounded fill"
+        );
+
+        let over = term
+            .format_selection_bounded(formatter.handle(), expected.len() - 1)
+            .unwrap_err();
+        assert!(
+            matches!(
+                over,
+                GhosttyError::OutputLimitExceeded {
+                    op: "ghostty_formatter_format_buf",
+                    needed
+                } if needed == expected.len()
+            ),
+            "{over:?}"
+        );
+        assert_eq!(
+            term.formatter_format_calls(),
+            base + 3,
+            "over-cap copy stops after preflight without allocation or truncation"
         );
     }
 }

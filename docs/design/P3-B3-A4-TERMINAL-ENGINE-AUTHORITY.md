@@ -47,7 +47,8 @@ markers and row text from it. That observer may not talk back.
 | Observer responses | n/a | fed, then discarded by the engine |
 | Rendered frame | `zet-term` grid | Ghostty render state |
 | Recorder, shell state | `zet-term` | `zet-term` observer (same bytes) |
-| Text selection, copy, search, search highlights | `zet-term` | **temporarily unavailable** in Ghostty mode: observer-backed selection, copy, search and highlights are never created by Ghostty interactions, presented or used; `zet-term` keeps them until native Ghostty replacements land |
+| Text selection and clipboard copy | `zet-term` grid selection | Ghostty terminal-owned selection via pinned gesture APIs and bounded plain/unwrapped/trimmed formatter copy; observer selection or text is never used or presented |
+| Search, search highlights | `zet-term` | **temporarily unavailable** in Ghostty mode: observer-backed search and highlights are never created by Ghostty interactions, presented or used; `zet-term` keeps them until a native Ghostty replacement lands |
 | Viewport wheel scrolling (non-tracking) | `zet-term` scrollback | authoritative `ghostty_terminal_scroll_viewport` on the confirmed primary screen; `zet-term` observer viewport is never scrolled |
 | Mode-sensitive paste/mouse input | `zet-term` | paste via `ghostty_paste_encode`; multiline requires authoritative mode 2004; mouse events via pinned Ghostty mouse event/encoder from authoritative tracking/format and renderer viewport geometry; app-captured drag motion and release outside the viewport follow pinned semantics (outside motion only in motion-capable modes while a button is held; when the authoritative tracking query succeeds and tracking remains active, a captured release is forwarded to the encoder while emitted bytes depend on the negotiated mode/format; on query error or disabled tracking the captured button is cleared without protocol output); query/API errors fail closed; wheel reporting uses the pinned encoder while tracking is active; non-tracking wheel scrolling requires a confirmed primary screen, and alternate-screen, query or scroll-FFI errors never scroll either Ghostty history or the observer |
 | Welcome identity | planned from the grid | disabled (it would decorate the wrong surface) |
@@ -63,15 +64,21 @@ Ghostty were live.
 Every call that reports a result is checked, and every handle is validated
 before use and before free:
 
-`ghostty_terminal_new`, `ghostty_terminal_set` (userdata + write-PTY),
+`ghostty_terminal_new`, `ghostty_terminal_set` (userdata + write-PTY +
+selection), `ghostty_terminal_get` (active selection, scrollback options),
+`ghostty_terminal_grid_ref`, `ghostty_terminal_select_all`,
+`ghostty_selection_gesture_new`/`free`/`reset`,
+`ghostty_selection_gesture_event_new`/`free`/`set`/`event`,
+`ghostty_formatter_terminal_new`/`free`/`set`/`format_buf`,
 `ghostty_render_state_new`, `ghostty_terminal_scroll_viewport`,
 `ghostty_terminal_resize`,
 `ghostty_render_state_update`, `ghostty_render_state_get` (cols, rows, row
 iterator, cursor), `ghostty_render_state_row_iterator_new`,
-`ghostty_render_state_get(ROW_ITERATOR)`, `ghostty_render_state_row_get(CELLS)`,
-`ghostty_render_state_row_cells_new`, `ghostty_render_state_row_cells_get`
-(raw, style), `ghostty_cell_get` (codepoint). `GHOSTTY_NO_VALUE` is accepted
-only for the optional style slot; every other non-zero code is an error.
+`ghostty_render_state_get(ROW_ITERATOR)`, `ghostty_render_state_row_get(CELLS,
+SELECTION)`, `ghostty_render_state_row_cells_new`,
+`ghostty_render_state_row_cells_get` (raw, style), `ghostty_cell_get`
+(codepoint). `GHOSTTY_NO_VALUE` is accepted only for optional style/selection
+slots and verified selection queries; every other non-zero code is an error.
 
 `ghostty_terminal_vt_write` has no result by contract (untrusted-input
 absorption); that is documented at the call site rather than ignored.
@@ -79,11 +86,17 @@ absorption); that is documented at the call site rather than ignored.
 The `#[repr(C)]` mirrors carry compile-time size/alignment assertions
 (`GhosttyStyleColor` 4/1, `GhosttyStyle` 16/2, `GhosttyRenderStateCursor`
 24/8, `GhosttyTerminalScrollViewportValue` 16/8,
-`GhosttyTerminalScrollViewport` 24/8) and tests repeat them. Any key constant
+`GhosttyTerminalScrollViewport` 24/8, `GhosttyGridRef` 16/8,
+`GhosttyPoint` 24/8, `GhosttySelection` 40/8,
+`GhosttySurfacePosition` 16/8, `GhosttySelectionGestureGeometry` 16/4,
+`GhosttyRenderStateRowSelection` 16/8) and tests repeat them. Any key constant
 is defined next to the header enum name and value it mirrors. The scroll
 viewport tagged union is passed by value with the pinned `DELTA` tag and a
 signed row delta (negative moves up, positive moves down); a non-success
-result is an error and the viewport does not move.
+result is an error and the viewport does not move. The point mirror is passed
+by value with the pinned `VIEWPORT` tag; selection/formatter FFI results are
+checked and selection snapshots are only used before the next terminal
+mutating call.
 
 Frame validity: `cols * rows` is computed with `checked_mul`; a zero dimension is an error; the cell buffer is exactly `cols * rows`; every expected row and column must be yielded by the iterators; a cursor outside the frame is an error; a cursor without valid viewport coordinates is hidden; `zet-gpu`'s `GhosttyFrame::cell`/`cursor_in_bounds` make the renderer bounds-checked even if a caller hands it a short frame.
 
@@ -154,11 +167,14 @@ Input ownership is explicit:
   begin outside the terminal viewport, even while the terminal application has
   enabled mouse tracking. The mission overlay suppresses all pointer paths.
 - A left press inside the terminal focuses the terminal. Local clicks outside
-  or while tracking is disabled keep focus/chrome ownership, but terminal
-  selection and copy are observer-backed and therefore **temporarily
-  unavailable** in Ghostty mode; `zet-term` keeps the historical selection and
-  copy behavior. Ghostty mode never starts, extends, renders or copies an
-  observer-backed selection.
+  or while tracking is disabled keep focus/chrome ownership. When the app did
+  not own the pointer event, a terminal press starts a Ghostty-owned selection
+  gesture, drag updates that selection, and release ends it and copies a
+  non-empty selection to the clipboard; `zet-term` keeps the historical
+  observer-backed selection and copy behavior. Ghostty mode never starts,
+  extends, renders or copies an observer-backed selection. When the app owns
+  the press/drag/release, those events go only through the pinned mouse
+  encoder and never start a local selection.
 - Once a button press has been delivered to the application, out-of-viewport
   drag motion and release are preserved through the pinned encoder using
   signed viewport-local coordinates. Forwarding applies only when the
@@ -192,24 +208,59 @@ the passive observer when the screen is unconfirmed. On a confirmed alternate
 screen the Ghostty path does not synthesize observer scrollback or legacy
 arrow fallback.
 
-## Scrollback, selection and search isolation (S2C first slice)
+## Scrollback and search isolation (S2C1)
 
-The first S2C vertical slice makes Ghostty authoritative for primary-screen
-wheel scrolling while temporarily withdrawing observer-backed text
-interactions in Ghostty mode:
+The first S2C vertical slice made Ghostty authoritative for primary-screen
+wheel scrolling and established observer isolation in Ghostty mode:
 
 - Non-tracking primary-screen wheel events scroll the Ghostty viewport with
   checked FFI, safe delta conversion/clamping and explicit frame refresh.
-- Selection, copy, search mode, search matches and search highlights remain
-  observer-backed in `zet-term` only. In Ghostty mode these interactions are
-  **temporarily unavailable**: mouse selection/drag/autoscroll, select-all,
-  copy (including right-click and Ctrl+Shift+C), search entry/query/reveal and
-  search-highlight rendering never read, mutate, render or use `zet-term`
-  observer rows. Stale observer state may remain internally, but it is
-  suppressed while Ghostty is active and is never presented or used.
+- Search mode, search matches and search highlights remain observer-backed in
+  `zet-term` only. In Ghostty mode search entry/query/reveal and
+  search-highlight rendering are **temporarily unavailable** and never read,
+  mutate, render or use `zet-term` observer rows.
+- Stale observer selection state may remain internally only until dropped, but
+  it is never presented or used while Ghostty is active. S2C2 below restores
+  Ghostty-native selection and copy without reintroducing observer authority.
 - Tracked wheel reporting, app/chrome/mission-overlay ownership, legacy
   `zet-term` wheel/selection/search behavior, and all S2A/S2B regressions are
   preserved.
+
+## Selection and clipboard copy (S2C2)
+
+In Ghostty mode selection and clipboard copy are terminal-owned:
+
+- A local left press inside the terminal (the app does not own the pointer
+  event) starts a Ghostty selection gesture through the pinned grid-ref,
+  point, geometry and gesture-event APIs. Drag extends it and release ends it.
+  App-owned presses/drags/releases go only through the pinned mouse encoder
+  and never start a local selection.
+- Selection ranges are installed with `GHOSTTY_TERMINAL_OPT_SELECTION` (from
+  gesture/select-all results) and read back as fresh snapshots from
+  `GHOSTTY_TERMINAL_DATA_SELECTION`; untracked snapshot references are used
+  only before the next terminal mutation. Gesture operations are serialized
+  with terminal mutations by the adapter's `&mut self` API. Native selection
+  ranges are drawn by reading each row's
+  `GHOSTTY_RENDER_STATE_ROW_DATA_SELECTION`.
+- Forward and reverse local drags select the same expected text. A click
+  without drag does not copy. Ctrl+Shift+A uses
+  `ghostty_terminal_select_all` so scrollback plus the active screen follow the
+  pinned terminal API. Ctrl+Shift+C and right-click copy only the active
+  Ghostty selection. Completed local drags and typed/wheel/alternate-screen
+  changes preserve the existing clear/select-to-copy behavior.
+- Clipboard text comes only from `ghostty_formatter_format_buf` using the
+  pinned formatter with plain output, unwrap, trim and selection-only options.
+  Observer text is never read or copied; stale observer selection cannot
+  render into the Ghostty frame or reach the clipboard.
+- Copy output is bounded before allocation: `format_buf(NULL, 0, &needed)`
+  preflights the required size, an explicit 16 MiB fixed cap refuses larger
+  output with `OutputLimitExceeded` without a second fill or silent
+  truncation, and an exact-cap copy is allowed. (No project-wide
+  selection/copy cap exists; the fixed cap is explicit and tested.)
+- Formatter/selection FFI errors and clipboard failures fail closed with the
+  existing content-free notice convention and leave the clipboard untouched.
+  Search, drag auto-scroll and Unicode/wrapped-line-specific behavior remain
+  for later bounded slices.
 
 ## Building the experimental engine
 
@@ -236,11 +287,12 @@ Pinned reference used for this slice:
 
 ## Known limitations (unchanged by F1)
 
-- Selection, copy and search/scrollback highlights are temporarily
-  unavailable in Ghostty mode (observer-backed state is never presented or
-  used). Non-tracking primary-screen scrollback navigation uses the
-  authoritative Ghostty viewport; `zet-term` keeps selection, copy, search and
-  scrollback behavior.
+- Selection and clipboard copy are Ghostty-native (terminal-owned selection +
+  bounded plain/unwrapped/trimmed formatter). Search, search highlights and
+  drag auto-scroll remain unavailable in Ghostty mode (observer-backed state is
+  never presented or used). Non-tracking primary-screen scrollback navigation
+  uses the authoritative Ghostty viewport; `zet-term` keeps its grid selection,
+  copy, search and scrollback behavior.
 - Palette is the adapter's approximation, not Ghostty's configured theme.
 - Wide-character tails/graphemes are drawn one cell at a time.
 - Cell geometry passed to the library for pixel math is the fixed 8×16
@@ -252,9 +304,13 @@ Pinned reference used for this slice:
   boundary filtering, busy-path emergency Ctrl+C/no-output/error/ownership
   behavior, exact mouse protocol bytes including out-of-viewport captured drag
   and release, alternate-screen query failure, Ghostty-primary wheel
-  scrolling/clamping/observer isolation/error seams, observer selection/copy/
-  search isolation, a self-contained headless PTY
-  TUI fixture, and real-PTY exact-stream-to-EOF checks.
+  scrolling/clamping/observer isolation/error seams, S2C2 forward/reverse
+  native drag selection, click-without-drag no-copy, select-all over scrollback
+  plus active screen, exact native formatter bytes without observer text,
+  stale observer selection rendering/copy isolation, formatter/selection FFI
+  and clipboard failure fail-closed notices, exact-cap/over-cap bounded copy,
+  a self-contained headless PTY TUI fixture, and real-PTY exact-stream-to-EOF
+  checks.
 
 None of these is production-migration evidence. The engine stays opt-in and
 experimental until a separate, audited slice says otherwise.

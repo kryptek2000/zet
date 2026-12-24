@@ -125,6 +125,54 @@ struct SearchState {
 /// Search hit list + current index handed to the renderer overlay.
 type SearchHighlights = (Vec<(usize, usize, usize)>, usize);
 
+#[cfg(test)]
+thread_local! {
+    static TEST_CLIPBOARD: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+    static TEST_CLIPBOARD_FAILURE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, feature = "ghostty-vt"))]
+fn reset_test_clipboard(value: Option<&str>) {
+    TEST_CLIPBOARD.with(|clip| *clip.borrow_mut() = value.map(str::to_string));
+    TEST_CLIPBOARD_FAILURE.with(|failure| *failure.borrow_mut() = None);
+}
+
+#[cfg(all(test, feature = "ghostty-vt"))]
+fn test_clipboard() -> Option<String> {
+    TEST_CLIPBOARD.with(|clip| clip.borrow().clone())
+}
+
+#[cfg(all(test, feature = "ghostty-vt"))]
+fn fail_next_clipboard_write(message: &str) {
+    TEST_CLIPBOARD_FAILURE.with(|failure| *failure.borrow_mut() = Some(message.to_string()));
+}
+
+/// Write copied terminal text to the OS clipboard. Failure text is surfaced
+/// through the existing content-free ghost notice and never includes copied
+/// content.
+#[cfg(test)]
+fn clipboard_set_text(text: &str) -> Result<(), String> {
+    TEST_CLIPBOARD_FAILURE.with(|failure| {
+        if let Some(message) = failure.borrow_mut().take() {
+            return Err(message);
+        }
+        TEST_CLIPBOARD.with(|clip| *clip.borrow_mut() = Some(text.to_string()));
+        Ok(())
+    })
+}
+
+/// Write copied terminal text to the OS clipboard. Failure text is surfaced
+/// through the existing content-free ghost notice and never includes copied
+/// content.
+#[cfg(not(test))]
+fn clipboard_set_text(text: &str) -> Result<(), String> {
+    arboard::Clipboard::new()
+        .and_then(|mut clip| clip.set_text(text.to_string()))
+        .map_err(|e| e.to_string())
+}
+
 impl Tab {
     /// Spawn a shell + reader thread + recorder: the per-tab pieces
     /// of what main() built inline. `wake` nudges the event loop when
@@ -930,6 +978,13 @@ impl App {
                 if alt != self.tabs[i].was_alt {
                     self.tabs[i].selection = None;
                     self.tabs[i].selecting = false;
+                    #[cfg(feature = "ghostty-vt")]
+                    if self.tabs[i].engine.is_ghostty() {
+                        let result = self.tabs[i].engine.clear_selection();
+                        if let Err(e) = result {
+                            eprintln!("zet: ghostty selection clear failed: {e}");
+                        }
+                    }
                     self.tabs[i].was_alt = alt;
                 }
             }
@@ -1296,11 +1351,52 @@ impl App {
         zet_gpu::renderer::viewport_hit_test(x, y, gpu_vp, cw, ch, 0)
     }
 
+    #[cfg(feature = "ghostty-vt")]
+    fn copy_ghostty_selection(&mut self) {
+        let input = self.current_text().unwrap_or_default();
+        let text = {
+            let tab = &mut self.tabs[self.active];
+            match tab.engine.copy_selection_text() {
+                Ok(Some(text)) if !text.is_empty() => text,
+                Ok(_) => return,
+                Err(e) => {
+                    self.tabs[self.active]
+                        .ghost
+                        .notify(input, format!("(copy failed: {e})"));
+                    return;
+                }
+            }
+        };
+        let lines = text.lines().count().max(1);
+        let word = if lines == 1 { "line" } else { "lines" };
+        match clipboard_set_text(&text) {
+            Ok(()) => {
+                self.tabs[self.active].ghost.notify(
+                    input,
+                    format!("(copied {lines} line{})", if lines == 1 { "" } else { "s" }),
+                );
+                std::thread::spawn(move || {
+                    let _ = notify_rust::Notification::new()
+                        .summary("Copied to clipboard")
+                        .body(&format!("{lines} {word} from ZET"))
+                        .show();
+                });
+            }
+            Err(e) => {
+                self.tabs[self.active]
+                    .ghost
+                    .notify(input, format!("(copy failed: {e})"));
+            }
+        }
+    }
+
     /// Copy the mouse selection to the clipboard (no-op when empty).
     fn copy_selection(&mut self) {
-        // Ghostty has no authoritative selection yet: never read or report
-        // observer-backed selection text, and drop any stale observer state.
+        // In Ghostty mode only the native terminal-owned selection is readable.
+        // Drop stale observer state and never fall back to observer text.
         if self.tabs[self.active].engine.is_ghostty() {
+            #[cfg(feature = "ghostty-vt")]
+            self.copy_ghostty_selection();
             self.tabs[self.active].selection = None;
             self.tabs[self.active].selecting = false;
             return;
@@ -1313,7 +1409,7 @@ impl App {
             return;
         }
         let input = self.current_text().unwrap_or_default();
-        match arboard::Clipboard::new().and_then(|mut clip| clip.set_text(text)) {
+        match clipboard_set_text(&text) {
             Ok(()) => {
                 let (s, e) = sel.normalized();
                 let lines = e.row - s.row + 1;
@@ -1396,11 +1492,19 @@ impl App {
     /// Highlight the whole buffer (scrollback + grid) for copying.
     /// Follow with Ctrl+Shift+C or right-click to copy it.
     fn select_all(&mut self) {
-        // Selection is observer-backed until Ghostty-native selection lands;
-        // it is unavailable in Ghostty mode and must not use observer rows.
+        #[cfg(feature = "ghostty-vt")]
         if self.tabs[self.active].engine.is_ghostty() {
             self.tabs[self.active].selection = None;
             self.tabs[self.active].selecting = false;
+            let result = {
+                let tab = &mut self.tabs[self.active];
+                tab.engine.select_all()
+            };
+            match result {
+                Ok(()) => self.refresh_active_ghostty_frame(),
+                Err(e) => eprintln!("zet: ghostty select-all failed: {e}"),
+            }
+            self.needs_draw = true;
             return;
         }
         // Alt screen owns its grid: no scrollback above it. An unknown
@@ -2784,6 +2888,43 @@ impl App {
             cols: vp.cols,
             rows: vp.rows,
         };
+        #[cfg(feature = "ghostty-vt")]
+        if self.tabs[self.active].engine.is_ghostty() {
+            let Some(geometry) = self.terminal_mouse_geometry() else {
+                return;
+            };
+            if geometry.local_point(x, y).is_none() {
+                self.tabs[self.active].selecting = false;
+                self.tabs[self.active].selection = None;
+                let result = self.tabs[self.active].engine.clear_selection();
+                match result {
+                    Ok(()) => self.refresh_active_ghostty_frame(),
+                    Err(e) => eprintln!("zet: ghostty selection clear failed: {e}"),
+                }
+                return;
+            }
+            self.focus = Focus::Terminal;
+            self.tabs[self.active].selection = None;
+            let result = {
+                let tab = &mut self.tabs[self.active];
+                tab.engine.begin_selection(x, y, geometry)
+            };
+            match result {
+                Ok(true) => {
+                    self.tabs[self.active].selecting = true;
+                    self.refresh_active_ghostty_frame();
+                }
+                Ok(false) => {
+                    self.tabs[self.active].selecting = false;
+                    self.refresh_active_ghostty_frame();
+                }
+                Err(e) => {
+                    self.tabs[self.active].selecting = false;
+                    eprintln!("zet: ghostty selection failed: {e}");
+                }
+            }
+            return;
+        }
         if let Some(cell) = zet_gpu::renderer::viewport_hit_test(
             x,
             y,
@@ -2793,16 +2934,9 @@ impl App {
             self.tabs[self.active].term.visible_base(),
         ) {
             self.focus = Focus::Terminal;
-            if self.tabs[self.active].engine.is_ghostty() {
-                // Ghostty has no native selection yet; do not start an
-                // observer-backed selection from a terminal click/drag.
-                self.tabs[self.active].selection = None;
-                self.tabs[self.active].selecting = false;
-            } else {
-                self.tabs[self.active].selecting = true;
-                self.tabs[self.active].selection =
-                    Some(Selection::new((cell.col, cell.row), (cell.col, cell.row)));
-            }
+            self.tabs[self.active].selecting = true;
+            self.tabs[self.active].selection =
+                Some(Selection::new((cell.col, cell.row), (cell.col, cell.row)));
         }
     }
 
@@ -6613,6 +6747,13 @@ impl App {
             // Typing clears the mouse selection.
             if pressed {
                 self.tabs[self.active].selection = None;
+                #[cfg(feature = "ghostty-vt")]
+                if ghostty_mode {
+                    let result = self.tabs[self.active].engine.clear_selection();
+                    if let Err(e) = result {
+                        eprintln!("zet: ghostty selection clear failed: {e}");
+                    }
+                }
             }
             // zet-term keeps its line-discipline erase substitution; Ghostty
             // bytes are the sole encoding authority and are sent unchanged.
@@ -6690,23 +6831,42 @@ impl App {
             // Left-drag selects; click without drag clears.
             (MouseButton::Left, ElementState::Pressed) => {
                 if ghostty {
+                    // Observer selection is never used in Ghostty mode.
                     self.tabs[self.active].selection = None;
                     self.tabs[self.active].selecting = false;
                 }
                 if let Some((x, y)) = self.mouse_px {
-                    if let Some(r) = &self.renderer {
-                        let (cw, ch) = r.cell_px();
-                        self.handle_mouse_click(x, y, cw, ch);
-                    } else {
-                        self.handle_mouse_click(x, y, 1, 1);
-                    }
+                    let cell_px = self.renderer.as_ref().map(|r| r.cell_px());
+                    #[cfg(all(test, feature = "ghostty-vt"))]
+                    let cell_px = cell_px.or(self.test_cell_px);
+                    let (cw, ch) = cell_px.unwrap_or((1, 1));
+                    self.handle_mouse_click(x, y, cw, ch);
                 }
             }
             (MouseButton::Left, ElementState::Released) => {
                 if ghostty {
-                    // No observer selection copy/report path in Ghostty mode.
+                    let was_selecting = self.tabs[self.active].selecting;
                     self.tabs[self.active].selecting = false;
                     self.tabs[self.active].selection = None;
+                    #[cfg(feature = "ghostty-vt")]
+                    if was_selecting {
+                        let position = self.mouse_px;
+                        let geometry = self.terminal_mouse_geometry();
+                        let result = {
+                            let tab = &mut self.tabs[self.active];
+                            tab.engine.end_selection(position, geometry)
+                        };
+                        if let Err(e) = result {
+                            eprintln!("zet: ghostty selection release failed: {e}");
+                        } else {
+                            // Select-to-copy: only an active native selection
+                            // reaches the clipboard; click-without-drag has no
+                            // selection after the press cleared it.
+                            self.copy_selection();
+                        }
+                    }
+                    #[cfg(not(feature = "ghostty-vt"))]
+                    let _ = was_selecting;
                     return;
                 }
                 self.tabs[self.active].selecting = false;
@@ -6725,7 +6885,7 @@ impl App {
             (MouseButton::Right, ElementState::Pressed) => {
                 if ghostty {
                     self.tabs[self.active].selection = None;
-                    self.tabs[self.active].selecting = false;
+                    self.copy_selection();
                     return;
                 }
                 self.copy_selection();
@@ -6857,10 +7017,23 @@ impl App {
             }
         };
         if !tracking {
-            // Observer-backed selection is unavailable in Ghostty mode; never
-            // extend or retain it on cursor movement.
+            // Observer selection is never extended in Ghostty mode. A local
+            // drag (press routed to ZET because the app did not own it)
+            // updates only the terminal-owned Ghostty selection.
             self.tabs[self.active].selection = None;
-            self.tabs[self.active].selecting = false;
+            if self.tabs[self.active].selecting {
+                let result = {
+                    let tab = &mut self.tabs[self.active];
+                    tab.engine.update_selection(x, y, geometry)
+                };
+                match result {
+                    Ok(()) => self.refresh_active_ghostty_frame(),
+                    Err(e) => {
+                        self.tabs[self.active].selecting = false;
+                        eprintln!("zet: ghostty selection update failed: {e}");
+                    }
+                }
+            }
             return;
         }
         // Pass out-of-viewport coordinates to the pinned encoder so captured
@@ -6954,13 +7127,21 @@ impl App {
                     }
                 }
             };
+            // Non-tracking wheel clears selection on both screens before any
+            // return or scroll.
+            self.tabs[self.active].selection = None;
+            self.tabs[self.active].selecting = false;
+            let result = self.tabs[self.active].engine.clear_selection();
+            if let Err(e) = result {
+                eprintln!("zet: ghostty selection clear failed: {e}");
+                return;
+            }
             if alt {
                 // The alternate screen has no scrollback: fail closed rather
                 // than scrolling Ghostty history or the passive observer.
+                self.refresh_active_ghostty_frame();
                 return;
             }
-            self.tabs[self.active].selection = None;
-            self.tabs[self.active].selecting = false;
             let delta = ghostty_scroll_delta(lines);
             match self.tabs[self.active].engine.scroll_viewport(delta) {
                 Ok(()) => self.refresh_active_ghostty_frame(),
@@ -10499,7 +10680,7 @@ mod layout_fit_tests {
         let logical_a = || Key::Character("a".into());
 
         // Ctrl+Shift+C is a local shortcut, never shell input; observer-backed
-        // copy is unavailable in Ghostty mode and drops the stale selection.
+        // copy is never used in Ghostty mode and drops the stale selection.
         app.tabs[0].selection = Some(zet_gpu::selection::Selection::new((0, 0), (0, 0)));
         app.handle_key_event(
             key_c,
@@ -10799,14 +10980,17 @@ mod layout_fit_tests {
         let x = cw as f64 + 1.0;
         let y = ch as f64 + 1.0;
         app.handle_cursor_moved_event(PhysicalPosition::new(x, y));
-        // Tracking disabled: button events stay local and write no PTY bytes,
-        // but Ghostty has no authoritative selection yet.
+        // Tracking disabled: button events stay local and write no PTY bytes;
+        // a local press starts a native Ghostty gesture, never observer text.
         app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
         assert!(
             app.tabs[0].selection.is_none(),
             "Ghostty mode must not start observer-backed selection"
         );
-        assert!(!app.tabs[0].selecting);
+        assert!(
+            app.tabs[0].selecting,
+            "Ghostty local press owns a native selection gesture"
+        );
         app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
         assert!(
             app.tabs[0].selection.is_none(),
@@ -11359,7 +11543,7 @@ mod layout_fit_tests {
 
     #[cfg(feature = "ghostty-vt")]
     #[test]
-    fn s2c_ghostty_mouse_selection_is_unavailable_and_never_uses_observer() {
+    fn s2c2_ghostty_mouse_selection_is_native_and_never_uses_observer() {
         use winit::dpi::PhysicalPosition;
         let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
         let mut app = s2b_ghostty_mouse_app(
@@ -11379,13 +11563,20 @@ mod layout_fit_tests {
         app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
         assert!(
             app.tabs[0].selection.is_none(),
-            "Ghostty mode has no native selection; observer selection must not start"
+            "Ghostty native selection must not populate observer selection"
         );
-        assert!(!app.tabs[0].selecting);
+        assert!(
+            app.tabs[0].selecting,
+            "local Ghostty press owns the native selection gesture"
+        );
         app.handle_cursor_moved_event(PhysicalPosition::new(x + cw as f64, y));
-        assert!(app.tabs[0].selection.is_none());
+        assert!(
+            app.tabs[0].selection.is_none(),
+            "Ghostty local drag must not populate observer selection"
+        );
         app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
         assert!(app.tabs[0].selection.is_none());
+        assert!(!app.tabs[0].selecting);
         assert_eq!(s2b_frame_rows(&app), frame_before);
         assert_eq!(s2c_observer_snapshot(&app), observer_before);
     }
@@ -11528,6 +11719,540 @@ mod layout_fit_tests {
         assert!(
             legacy.search_highlights().is_some(),
             "zet-term search highlights remain available"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c2_ghostty_local_drag_forward_and_reverse_copy_same_selection() {
+        use winit::dpi::PhysicalPosition;
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let mut app = s2b_ghostty_mouse_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            None,
+            b"hello world\r\nsecond line",
+        );
+        let vp = app.frame_layout().term;
+        let x = |col: usize, frac: f64| -> f64 { (vp.x as f64 + col as f64 + frac) * cw as f64 };
+        let y = (vp.y as f64 + 0.5) * ch as f64;
+        let ctrl_shift =
+            winit::keyboard::ModifiersState::CONTROL | winit::keyboard::ModifiersState::SHIFT;
+        let copy = |app: &mut App| {
+            super::reset_test_clipboard(None);
+            app.handle_key_parts(
+                winit::keyboard::Key::Character("c".into()),
+                Some("c"),
+                true,
+                ctrl_shift,
+                None,
+            );
+            super::test_clipboard()
+        };
+
+        // Forward drag: cell 0 (click left of midpoint) to cell 4 (right).
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(0, 0.2), y));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(4, 0.8), y));
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        assert_eq!(
+            copy(&mut app),
+            Some("hello".to_string()),
+            "forward Ghostty drag must select and copy exact formatter text"
+        );
+
+        // Reverse drag: cell 4 (click right of midpoint) to cell 0 (left).
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(4, 0.8), y));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(0, 0.2), y));
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        assert_eq!(
+            copy(&mut app),
+            Some("hello".to_string()),
+            "reverse Ghostty drag must select the same text as forward"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c2_ghostty_click_without_drag_yields_no_copy() {
+        use winit::dpi::PhysicalPosition;
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let mut app = s2b_ghostty_mouse_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            None,
+            b"hello world\r\nsecond line",
+        );
+        let vp = app.frame_layout().term;
+        let x = |col: usize, frac: f64| -> f64 { (vp.x as f64 + col as f64 + frac) * cw as f64 };
+        let y = (vp.y as f64 + 0.5) * ch as f64;
+        super::reset_test_clipboard(Some("SENTINEL"));
+
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(0, 0.2), y));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        assert_eq!(
+            super::test_clipboard(),
+            Some("SENTINEL".to_string()),
+            "click without drag must not copy or alter clipboard"
+        );
+
+        // A completed drag still uses the existing select-to-copy gesture.
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(0, 0.2), y));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(4, 0.8), y));
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        assert_eq!(
+            super::test_clipboard(),
+            Some("hello".to_string()),
+            "completed Ghostty drag must copy the native selection on release"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c2_ghostty_boundary_click_clears_native_selection_without_copy() {
+        use winit::dpi::PhysicalPosition;
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let mut app = s2b_ghostty_mouse_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            None,
+            b"hello world\r\nsecond line",
+        );
+        let vp = app.frame_layout().term;
+        let x = |col: usize, frac: f64| -> f64 { (vp.x as f64 + col as f64 + frac) * cw as f64 };
+        let y = (vp.y as f64 + 0.5) * ch as f64;
+        let ctrl_shift =
+            winit::keyboard::ModifiersState::CONTROL | winit::keyboard::ModifiersState::SHIFT;
+        let copy = |app: &mut App| {
+            super::reset_test_clipboard(None);
+            app.handle_key_parts(
+                winit::keyboard::Key::Character("c".into()),
+                Some("c"),
+                true,
+                ctrl_shift,
+                None,
+            );
+            super::test_clipboard()
+        };
+        let select_hello = |app: &mut App| {
+            app.handle_cursor_moved_event(PhysicalPosition::new(x(0, 0.2), y));
+            app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+            app.handle_cursor_moved_event(PhysicalPosition::new(x(4, 0.8), y));
+            app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        };
+        let right_edge_x = (vp.x as f64 + vp.cols as f64) * cw as f64;
+        let bottom_edge_y = (vp.y as f64 + vp.rows as f64) * ch as f64;
+        for (label, edge_x, edge_y) in [
+            ("right", right_edge_x, y),
+            ("bottom", x(10, 0.5), bottom_edge_y),
+        ] {
+            select_hello(&mut app);
+            assert_eq!(
+                copy(&mut app),
+                Some("hello".to_string()),
+                "normal inside-viewport selection must copy before {label}-edge click"
+            );
+
+            super::reset_test_clipboard(Some("SENTINEL"));
+            app.handle_cursor_moved_event(PhysicalPosition::new(edge_x, edge_y));
+            app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+            assert!(
+                !app.tabs[0].selecting,
+                "{label}-edge press must not start a real selection gesture"
+            );
+            app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+            assert_eq!(
+                super::test_clipboard(),
+                Some("SENTINEL".to_string()),
+                "{label}-edge click must not copy the previous native selection"
+            );
+            assert_eq!(
+                copy(&mut app),
+                None,
+                "{label}-edge click must clear the previous native selection"
+            );
+        }
+
+        // An ordinary inside-viewport drag still selects and copies afterward.
+        select_hello(&mut app);
+        assert_eq!(
+            copy(&mut app),
+            Some("hello".to_string()),
+            "normal inside-viewport selection must still work after boundary clicks"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c2_ghostty_alt_screen_untracked_wheel_clears_selection_without_scroll() {
+        use winit::dpi::PhysicalPosition;
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let mut app = s2b_ghostty_mouse_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            None,
+            &s2c_lines(60),
+        );
+        app.pump_tab(0);
+        {
+            let tab = &mut app.tabs[0];
+            tab.engine
+                .feed(
+                    b"\x1b[?1049h\x1b[Hhello world\r\nsecond line",
+                    &mut tab.term,
+                )
+                .unwrap();
+        }
+        app.pump_tab(0);
+        assert!(
+            app.tabs[0].was_alt,
+            "fixture must be on the alternate screen"
+        );
+
+        let vp = app.frame_layout().term;
+        let x = |col: usize, frac: f64| -> f64 { (vp.x as f64 + col as f64 + frac) * cw as f64 };
+        let y = (vp.y as f64 + 0.5) * ch as f64;
+        let ctrl_shift =
+            winit::keyboard::ModifiersState::CONTROL | winit::keyboard::ModifiersState::SHIFT;
+        let copy = |app: &mut App| {
+            super::reset_test_clipboard(None);
+            app.handle_key_parts(
+                winit::keyboard::Key::Character("c".into()),
+                Some("c"),
+                true,
+                ctrl_shift,
+                None,
+            );
+            super::test_clipboard()
+        };
+
+        // Establish a native Ghostty selection on the alternate screen.
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(0, 0.2), y));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(4, 0.8), y));
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        assert_eq!(
+            copy(&mut app),
+            Some("hello".to_string()),
+            "alternate-screen drag must establish a copyable native selection"
+        );
+        assert!(
+            app.tabs[0]
+                .ghostty_frame
+                .as_ref()
+                .unwrap()
+                .cell(0, 0)
+                .unwrap()
+                .bg
+                .is_some(),
+            "fixture selection must be rendered before the wheel"
+        );
+
+        // Seed stale observer selection state too; wheel must clear both.
+        app.tabs[0].selection = Some(zet_gpu::selection::Selection::new((0, 0), (2, 0)));
+        app.tabs[0].selecting = true;
+        app.mouse_px = Some((x(10, 0.5), y));
+        let frame_before = s2b_frame_rows(&app);
+        let observer_before = s2c_observer_snapshot(&app);
+        super::reset_test_clipboard(Some("SENTINEL"));
+
+        // Tracking is off by default; this is a non-tracking alternate-screen wheel.
+        app.handle_mouse_wheel_event(MouseScrollDelta::LineDelta(0.0, 1.0));
+
+        assert_eq!(
+            s2b_frame_rows(&app),
+            frame_before,
+            "alternate-screen wheel must not scroll the Ghostty viewport"
+        );
+        assert_eq!(
+            s2c_observer_snapshot(&app),
+            observer_before,
+            "alternate-screen wheel must not scroll the observer/history"
+        );
+        assert_eq!(
+            super::test_clipboard(),
+            Some("SENTINEL".to_string()),
+            "alternate-screen wheel must not copy the previous selection"
+        );
+        assert_eq!(
+            copy(&mut app),
+            None,
+            "alternate-screen wheel must clear the native selection"
+        );
+        assert!(
+            app.tabs[0]
+                .ghostty_frame
+                .as_ref()
+                .unwrap()
+                .cell(0, 0)
+                .unwrap()
+                .bg
+                .is_none(),
+            "cleared selection highlight must not remain in the Ghostty frame"
+        );
+        assert!(!app.tabs[0].selecting, "wheel must clear selecting state");
+        assert!(
+            app.tabs[0].selection.is_none(),
+            "wheel must clear stale observer selection"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c2_ghostty_select_all_copies_scrollback_plus_active_screen() {
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let mut app = s2b_ghostty_mouse_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            None,
+            &s2c_lines(60),
+        );
+        app.pump_tab(0);
+        let expected = (0..60)
+            .map(|i| format!("L{i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        super::reset_test_clipboard(Some("SENTINEL"));
+        let ctrl_shift =
+            winit::keyboard::ModifiersState::CONTROL | winit::keyboard::ModifiersState::SHIFT;
+        app.handle_key_parts(
+            winit::keyboard::Key::Character("a".into()),
+            Some("a"),
+            true,
+            ctrl_shift,
+            None,
+        );
+        app.handle_key_parts(
+            winit::keyboard::Key::Character("c".into()),
+            Some("c"),
+            true,
+            ctrl_shift,
+            None,
+        );
+        assert_eq!(
+            super::test_clipboard(),
+            Some(expected),
+            "Ghostty select-all must select scrollback plus active screen via terminal APIs"
+        );
+        assert!(
+            app.tabs[0].selection.is_none(),
+            "observer selection must stay unused in Ghostty mode"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c2_ghostty_copy_matches_unwrapped_formatter_output_not_observer() {
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let line = format!("{}!", "0123456789".repeat(8));
+        assert_eq!(line.chars().count(), 81);
+        let mut app = s2b_ghostty_mouse_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            None,
+            line.as_bytes(),
+        );
+        // Deliberately diverge the passive observer with unrelated text.
+        app.tabs[0].term.feed(b"OBSERVER_ONLY");
+        app.pump_tab(0);
+
+        super::reset_test_clipboard(Some("SENTINEL"));
+        let ctrl_shift =
+            winit::keyboard::ModifiersState::CONTROL | winit::keyboard::ModifiersState::SHIFT;
+        app.handle_key_parts(
+            winit::keyboard::Key::Character("a".into()),
+            Some("a"),
+            true,
+            ctrl_shift,
+            None,
+        );
+        app.handle_key_parts(
+            winit::keyboard::Key::Character("c".into()),
+            Some("c"),
+            true,
+            ctrl_shift,
+            None,
+        );
+        let copied = super::test_clipboard().expect("Ghostty copy must write clipboard");
+        assert_eq!(
+            copied, line,
+            "copied bytes must equal the Ghostty plain formatter output with unwrap+trim"
+        );
+        assert!(
+            !copied.contains("OBSERVER"),
+            "copied output must never come from the zet-term observer"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c2_ghostty_stale_observer_selection_cannot_render_or_copy() {
+        use winit::dpi::PhysicalPosition;
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let mut app = s2b_ghostty_mouse_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            None,
+            b"hello world\r\nsecond line",
+        );
+        app.tabs[0].term.feed(b"OBSERVER_TEXT\r\nOBSERVER_ROW");
+        app.pump_tab(0);
+        let vp = app.frame_layout().term;
+        let x = |col: usize, frac: f64| -> f64 { (vp.x as f64 + col as f64 + frac) * cw as f64 };
+        let y = (vp.y as f64 + 0.5) * ch as f64;
+
+        app.tabs[0].selection = Some(zet_gpu::selection::Selection::new((0, 0), (8, 0)));
+        app.pump_tab(0);
+        let frame = app.tabs[0].ghostty_frame.as_ref().expect("frame");
+        assert!(
+            frame.cell(0, 0).unwrap().bg.is_none(),
+            "stale observer selection must not render into the Ghostty frame"
+        );
+
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(0, 0.2), y));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(4, 0.8), y));
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        let frame = app.tabs[0].ghostty_frame.as_ref().expect("frame");
+        assert!(
+            frame.cell(0, 0).unwrap().bg.is_some() && frame.cell(4, 0).unwrap().bg.is_some(),
+            "native Ghostty selection must render selected cells"
+        );
+        assert!(
+            frame.cell(5, 0).unwrap().bg.is_none(),
+            "native selection must not extend into unselected cells"
+        );
+
+        // Stale observer state arriving later still cannot be copied.
+        app.tabs[0].selection = Some(zet_gpu::selection::Selection::new((0, 0), (8, 0)));
+        super::reset_test_clipboard(Some("SENTINEL"));
+        let ctrl_shift =
+            winit::keyboard::ModifiersState::CONTROL | winit::keyboard::ModifiersState::SHIFT;
+        app.handle_key_parts(
+            winit::keyboard::Key::Character("c".into()),
+            Some("c"),
+            true,
+            ctrl_shift,
+            None,
+        );
+        assert_eq!(
+            super::test_clipboard(),
+            Some("hello".to_string()),
+            "copy must use the native Ghostty selection, never observer state"
+        );
+        assert!(
+            app.tabs[0].selection.is_none(),
+            "stale observer selection must be dropped in Ghostty mode"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c2_ghostty_copy_ffi_or_formatter_failure_leaves_clipboard_untouched() {
+        use winit::dpi::PhysicalPosition;
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let mut app = s2b_ghostty_mouse_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            None,
+            b"hello world\r\nsecond line",
+        );
+        let vp = app.frame_layout().term;
+        let x = |col: usize, frac: f64| -> f64 { (vp.x as f64 + col as f64 + frac) * cw as f64 };
+        let y = (vp.y as f64 + 0.5) * ch as f64;
+
+        // Establish a known native selection with drag + auto-copy.
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(0, 0.2), y));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(4, 0.8), y));
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        super::reset_test_clipboard(Some("SENTINEL"));
+
+        // Formatter preflight failure must fail closed before clipboard write.
+        if let super::TerminalEngine::Ghostty(ghostty) = &app.tabs[0].engine {
+            ghostty.fail_next_formatter_format();
+        }
+        app.tabs[0].ghost.reset();
+        app.handle_key_parts(
+            winit::keyboard::Key::Character("c".into()),
+            Some("c"),
+            true,
+            winit::keyboard::ModifiersState::CONTROL | winit::keyboard::ModifiersState::SHIFT,
+            None,
+        );
+        assert_eq!(
+            super::test_clipboard(),
+            Some("SENTINEL".to_string()),
+            "formatter failure must not alter clipboard"
+        );
+        let notice = app.tabs[0].ghost.visible().unwrap_or("").to_string();
+        assert!(
+            notice.contains("copy failed") && !notice.contains("hello"),
+            "copy failure notice must be content-free: {notice:?}"
+        );
+
+        // Selection query FFI failure must fail closed likewise.
+        if let super::TerminalEngine::Ghostty(ghostty) = &app.tabs[0].engine {
+            ghostty.fail_next_selection_get();
+        }
+        app.tabs[0].ghost.reset();
+        app.handle_key_parts(
+            winit::keyboard::Key::Character("c".into()),
+            Some("c"),
+            true,
+            winit::keyboard::ModifiersState::CONTROL | winit::keyboard::ModifiersState::SHIFT,
+            None,
+        );
+        assert_eq!(
+            super::test_clipboard(),
+            Some("SENTINEL".to_string()),
+            "selection query failure must not alter clipboard"
+        );
+        let notice = app.tabs[0].ghost.visible().unwrap_or("").to_string();
+        assert!(
+            notice.contains("copy failed") && !notice.contains("hello"),
+            "FFI failure notice must be content-free: {notice:?}"
+        );
+
+        // Clipboard write failure keeps existing notice behavior.
+        super::fail_next_clipboard_write("denied");
+        app.tabs[0].ghost.reset();
+        app.handle_key_parts(
+            winit::keyboard::Key::Character("c".into()),
+            Some("c"),
+            true,
+            winit::keyboard::ModifiersState::CONTROL | winit::keyboard::ModifiersState::SHIFT,
+            None,
+        );
+        assert_eq!(
+            super::test_clipboard(),
+            Some("SENTINEL".to_string()),
+            "clipboard write failure must leave prior clipboard value"
+        );
+        let notice = app.tabs[0].ghost.visible().unwrap_or("").to_string();
+        assert!(
+            notice.contains("copy failed: denied") && !notice.contains("hello"),
+            "clipboard failure notice must be content-free: {notice:?}"
         );
     }
 
