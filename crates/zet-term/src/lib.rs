@@ -697,16 +697,16 @@ impl Terminal {
                 let from = self.grid[row - n].clone();
                 self.grid[row] = from;
             }
-            for row in y..(y + n) {
-                self.grid[row].fill(Cell::blank());
+            for row in self.grid.iter_mut().skip(y).take(n) {
+                row.fill(Cell::blank());
             }
         } else {
             for row in y..=(bottom - n) {
                 let from = self.grid[row + n].clone();
                 self.grid[row] = from;
             }
-            for row in (bottom + 1 - n)..=bottom {
-                self.grid[row].fill(Cell::blank());
+            for row in self.grid.iter_mut().take(bottom + 1).skip(bottom + 1 - n) {
+                row.fill(Cell::blank());
             }
         }
     }
