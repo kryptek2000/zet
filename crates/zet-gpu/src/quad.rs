@@ -68,32 +68,6 @@ impl Rgba {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::Rgba;
-
-    #[test]
-    fn hex_tokens_decode_srgb_for_the_native_pipeline() {
-        let gray = Rgba::from_hex(0x808080);
-        assert!((gray.r - 0.2158605).abs() < 0.000001);
-        assert!((gray.g - gray.r).abs() < f32::EPSILON);
-        assert!((gray.b - gray.r).abs() < f32::EPSILON);
-
-        let red = Rgba::from_hex(0xFF0000);
-        assert_eq!(red.r, 1.0);
-        assert_eq!(red.g, 0.0);
-        assert_eq!(red.b, 0.0);
-    }
-
-    #[test]
-    fn raw_hex_tokens_remain_available_for_non_srgb_data() {
-        let raw = Rgba::from_hex_raw(0x808080);
-        assert!((raw.r - 128.0 / 255.0).abs() < f32::EPSILON);
-        assert!((raw.g - raw.r).abs() < f32::EPSILON);
-        assert!((raw.b - raw.r).abs() < f32::EPSILON);
-    }
-}
-
 /// Precomputed 256-entry lookup table mapping 8-bit sRGB component (0..=255)
 /// to linear-light float [0.0, 1.0].
 #[allow(clippy::excessive_precision)]
@@ -296,4 +270,30 @@ pub fn textured_rect_px(
         color: c,
     };
     [tl, bl, br, tl, br, tr]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Rgba;
+
+    #[test]
+    fn hex_tokens_decode_srgb_for_the_native_pipeline() {
+        let gray = Rgba::from_hex(0x808080);
+        assert!((gray.r - 0.2158605).abs() < 0.000001);
+        assert!((gray.g - gray.r).abs() < f32::EPSILON);
+        assert!((gray.b - gray.r).abs() < f32::EPSILON);
+
+        let red = Rgba::from_hex(0xFF0000);
+        assert_eq!(red.r, 1.0);
+        assert_eq!(red.g, 0.0);
+        assert_eq!(red.b, 0.0);
+    }
+
+    #[test]
+    fn raw_hex_tokens_remain_available_for_non_srgb_data() {
+        let raw = Rgba::from_hex_raw(0x808080);
+        assert!((raw.r - 128.0 / 255.0).abs() < f32::EPSILON);
+        assert!((raw.g - raw.r).abs() < f32::EPSILON);
+        assert!((raw.b - raw.r).abs() < f32::EPSILON);
+    }
 }
