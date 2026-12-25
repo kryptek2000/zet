@@ -40,6 +40,16 @@ struct UiClusterKey {
     family: crate::presentation::UiFontFamily,
 }
 
+fn ui_cluster_key(cluster: &str, style: UiTextStyle) -> UiClusterKey {
+    UiClusterKey {
+        cluster: cluster.into(),
+        size_bits: style.size_px.to_bits(),
+        line_height_bits: style.line_height_px.to_bits(),
+        weight: style.weight,
+        family: style.family,
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct UiGlyph {
     slot: Option<Slot>,
@@ -718,6 +728,13 @@ fn ghostty_rich_cell_plan(
     }
 }
 
+fn ghostty_rich_text_style(cell: &GhosttyRichCell) -> UiTextStyle {
+    UiTextStyle {
+        weight: if cell.bold { 700 } else { 400 },
+        ..crate::presentation::UI_BODY
+    }
+}
+
 /// Bottom-visible-row status strip geometry: anchored to the terminal
 /// viewport, clipped to both the viewport and the window cell grid.
 pub fn search_status_viewport(
@@ -904,17 +921,7 @@ impl Renderer {
                         ));
                     }
                 }
-                if let Some(width_cells) = cell_plan.glyph_width {
-                    let text = cell.grapheme.to_string();
-                    self.draw_text_row_cluster_width(
-                        draw_vp,
-                        y as u32,
-                        x as u32,
-                        &text,
-                        cell_plan.ink,
-                        width_cells,
-                    );
-                }
+                self.draw_ghostty_rich_cell_glyph(draw_vp, y as u32, x as u32, cell, cell_plan);
             }
         }
     }
@@ -1477,13 +1484,7 @@ impl Renderer {
     }
 
     fn ui_cluster_glyph(&mut self, cluster: &str, style: UiTextStyle) -> UiGlyph {
-        let key = UiClusterKey {
-            cluster: cluster.into(),
-            size_bits: style.size_px.to_bits(),
-            line_height_bits: style.line_height_px.to_bits(),
-            weight: style.weight,
-            family: style.family,
-        };
+        let key = ui_cluster_key(cluster, style);
         if let Some(glyph) = lookup_cached(
             &self.ui_atlas.clusters,
             &key,
@@ -2011,21 +2012,24 @@ impl Renderer {
         self.draw_ui_text_px(x, baseline, text, style, ink, Some(max_width));
     }
 
-    fn draw_text_row_cluster_width(
+    fn draw_ghostty_rich_cell_glyph(
         &mut self,
         vp: Viewport,
         row: u32,
         col: u32,
-        cluster: &str,
-        ink: Rgba,
-        max_cells: u32,
+        cell: &GhosttyRichCell,
+        plan: GhosttyRichCellPlan,
     ) {
-        let Some((x, baseline, max_width)) = self.text_row_draw_geometry(vp, row, col, max_cells)
+        let Some(width_cells) = plan.glyph_width else {
+            return;
+        };
+        let Some((x, baseline, max_width)) = self.text_row_draw_geometry(vp, row, col, width_cells)
         else {
             return;
         };
-        let style = crate::presentation::UI_BODY;
-        self.draw_ui_cluster_px(x, baseline, cluster, style, ink, Some(max_width));
+        let text = cell.grapheme.to_string();
+        let style = ghostty_rich_text_style(cell);
+        self.draw_ui_cluster_px(x, baseline, &text, style, plan.ink, Some(max_width));
     }
 
     /// A one-cell-wide vertical rule spanning rows `[y0, y1)` at column
@@ -4073,11 +4077,15 @@ mod ghostty_frame_tests {
 #[cfg(test)]
 mod ghostty_rich_frame_tests {
     use super::{
-        ghostty_rich_cell_plan, ghostty_rich_glyph_width, GhosttyCellWide, GhosttyGrapheme,
-        GhosttyRichCell, GhosttyRichFrame, SearchMark, GHOSTTY_CURSOR_RGBA, GHOSTTY_SELECTION_BG,
-        SEARCH_CUR_RGBA, SEARCH_RGBA,
+        ghostty_rich_cell_plan, ghostty_rich_glyph_width, ghostty_rich_text_style,
+        persist_ui_cluster_glyph, ui_cluster_key, GhosttyCellWide, GhosttyGrapheme,
+        GhosttyRichCell, GhosttyRichFrame, SearchMark, UiClusterKey, UiGlyph, GHOSTTY_CURSOR_RGBA,
+        GHOSTTY_SELECTION_BG, SEARCH_CUR_RGBA, SEARCH_RGBA,
     };
+    use crate::atlas::Slot;
+    use crate::presentation::{UiTextStyle, UI_BODY};
     use crate::quad::Rgba;
+    use std::collections::HashMap;
 
     fn rich_cell(
         ch: char,
@@ -4208,6 +4216,110 @@ mod ghostty_rich_frame_tests {
             Some(1),
             "a space-based grapheme with a combining mark must be shaped"
         );
+    }
+
+    #[test]
+    fn ghostty_rich_text_style_maps_bold_and_reset_to_only_weight() {
+        let reset = rich_cell(
+            'b',
+            &[b'b' as u32],
+            GhosttyCellWide::Narrow,
+            Rgba::WHITE,
+            None,
+            false,
+            false,
+        );
+        let mut bold = reset.clone();
+        bold.bold = true;
+
+        let reset_style = ghostty_rich_text_style(&reset);
+        let bold_style = ghostty_rich_text_style(&bold);
+        assert_eq!(bold_style.weight, 700, "bold rich cells request weight 700");
+        assert_eq!(
+            reset_style.weight, 400,
+            "reset rich cells request weight 400"
+        );
+        assert_eq!(
+            bold_style,
+            UiTextStyle {
+                weight: 700,
+                ..UI_BODY
+            },
+            "bold rich-cell style must preserve every UI_BODY field except weight"
+        );
+        assert_eq!(
+            reset_style,
+            UiTextStyle {
+                weight: 400,
+                ..UI_BODY
+            },
+            "reset rich-cell style must preserve every UI_BODY field except weight"
+        );
+        assert_eq!(
+            UiTextStyle {
+                weight: reset_style.weight,
+                ..bold_style
+            },
+            reset_style,
+            "bold and reset rich-cell styles must differ only in weight"
+        );
+    }
+
+    #[test]
+    fn ghostty_rich_bold_and_reset_styles_use_distinct_ui_cluster_cache_keys() {
+        let reset = rich_cell(
+            'g',
+            &[b'g' as u32],
+            GhosttyCellWide::Narrow,
+            Rgba::WHITE,
+            None,
+            false,
+            false,
+        );
+        let mut bold = reset.clone();
+        bold.bold = true;
+
+        let reset_key = ui_cluster_key("g", ghostty_rich_text_style(&reset));
+        let bold_key = ui_cluster_key("g", ghostty_rich_text_style(&bold));
+        assert_eq!(reset_key.cluster, bold_key.cluster);
+        assert_eq!(reset_key.size_bits, bold_key.size_bits);
+        assert_eq!(reset_key.line_height_bits, bold_key.line_height_bits);
+        assert_eq!(reset_key.family, bold_key.family);
+        assert_eq!(reset_key.weight, 400);
+        assert_eq!(bold_key.weight, 700);
+        assert_ne!(
+            reset_key, bold_key,
+            "bold and reset rich cells must not share a UI cluster cache key"
+        );
+
+        let mut cache: HashMap<UiClusterKey, UiGlyph> = HashMap::new();
+        let reset_glyph = UiGlyph {
+            slot: Some(Slot {
+                x: 1,
+                y: 2,
+                w: 3,
+                h: 4,
+            }),
+            offset_x: 0,
+            offset_y: 0,
+            advance: 5.0,
+        };
+        let bold_glyph = UiGlyph {
+            slot: Some(Slot {
+                x: 5,
+                y: 6,
+                w: 7,
+                h: 8,
+            }),
+            offset_x: 0,
+            offset_y: 0,
+            advance: 9.0,
+        };
+        persist_ui_cluster_glyph(&mut cache, reset_key.clone(), reset_glyph);
+        persist_ui_cluster_glyph(&mut cache, bold_key.clone(), bold_glyph);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get(&reset_key).unwrap().slot, reset_glyph.slot);
+        assert_eq!(cache.get(&bold_key).unwrap().slot, bold_glyph.slot);
     }
 
     #[test]
