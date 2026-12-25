@@ -394,10 +394,53 @@ The legacy `frame()` API remains independent of this new background getter; the
 window's background-aware path fails closed and clears frame/background if its
 getter fails, with no observer fallback.
 
-This establishes the default/OSC 11 background baseline only. It does not
-establish global reverse-color parity, resolved per-cell/palette colors,
-Unicode/grapheme width, font attributes, cursor shape/blink, or render
-performance; those remain separate renderer/theme slices and evidence gates.
+At S2C6 this established the default/OSC 11 background baseline only; S2C7
+below adds resolved per-cell/palette colors and global reverse. It did not
+establish Unicode/grapheme width, font attributes, cursor shape/blink, or
+render performance; those remain separate renderer/theme slices and evidence
+gates.
+
+## Renderer/theme resolved colors and global reverse (S2C7)
+
+The background-aware `frame_with_background` path now resolves terminal colors
+through the pinned library instead of the adapter's local palette table, while
+the legacy `frame()` and `TerminalEngine::frame()` paths remain unchanged and
+skip every new getter.
+
+- Once per resolved frame, immediately after `ghostty_render_state_update` and
+  before row decoding, the adapter snapshots
+  `GHOSTTY_TERMINAL_DATA_COLOR_FOREGROUND` (18),
+  `GHOSTTY_TERMINAL_DATA_COLOR_BACKGROUND` (19) and DEC private mode 5
+  (`GHOSTTY_MODE_REVERSE_COLORS`) with no intervening terminal mutation.
+  `GHOSTTY_NO_VALUE` is accepted only for the foreground getter, where the
+  local visual fallback (`Rgba::rgb(0.85, 0.85, 0.85)`) is used; the terminal
+  default foreground stays unset so OSC 10/110 protocol behavior is preserved.
+  Every other non-success result is an error.
+- Under global reverse the drawing defaults swap: the effective terminal
+  foreground becomes the drawing background and the effective terminal
+  background becomes the drawing foreground. Explicit cell colors are not
+  swapped by global reverse.
+- Background-aware row decoding uses
+  `GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR` (6) and `BG_COLOR` (5), which
+  return resolved explicit colors (including content-tag palette/RGB
+  backgrounds) and `GHOSTTY_NO_VALUE` when absent. Only `NO_VALUE` means
+  absence; any other non-success result propagates as an error. Colors use the
+  shared `Rgba::from_srgb8` sRGB-to-linear conversion, so OSC 4 palette changes
+  and resets are reflected. Missing foreground uses the drawing default; an
+  absent background remains `None` and draws the frame's drawing background.
+- SGR inverse is recorded once from the style flag and applied once by the
+  renderer; explicit-color inverse ink uses the cell's explicit background when
+  present, otherwise the drawing background. Native selection overrides cell
+  styling without becoming SGR inverse, and cursor > native selection > search
+  > cell layers keep their precedence.
+- Any resolved-color FFI failure clears the window's Ghostty frame and
+  background and raises the explicit engine failure surface; no stale frame is
+  left visible.
+- **Cost risk recorded, not optimized:** each resolved cell makes two
+  additional row-cell `ghostty_render_state_row_cells_get` calls, and each
+  resolved frame adds terminal foreground/background and reverse-mode queries.
+  No performance or visual parity claim is made for this slice; measure the
+  per-cell FFI cost before any optimization or release decision.
 
 ## Building the experimental engine
 
@@ -431,7 +474,12 @@ Pinned reference used for this slice:
   Drag auto-scroll remains unavailable in Ghostty mode. Non-tracking
   primary-screen scrollback navigation uses the authoritative Ghostty viewport;
   `zet-term` keeps its grid selection, copy, search and scrollback behavior.
-- Palette is the adapter's approximation, not Ghostty's configured theme.
+- Palette is the adapter's approximation in the legacy `frame()` decode; the
+  background-aware path resolves Ghostty's current palette (including OSC 4
+  changes and resets) through the pinned row-cell getters.
+- Resolved-color rendering makes two row-cell FFI getters per cell plus
+  terminal foreground/background and reverse-mode getters per frame; this cost
+  is recorded for later measurement and is not optimized here.
 - Wide-character tails/graphemes are drawn one cell at a time.
 - Cell geometry passed to the library for pixel math is the fixed 8×16
   constant; the GPU draws with its own cell size.
@@ -458,8 +506,13 @@ Pinned reference used for this slice:
   tab switch/close/reactivation, navigation frame/overlay refresh and exact
   S2C2 copy-selection preservation, renderer viewport/window clipping,
   selected-match and native-selection precedence, cursor/glyph preservation,
-  dense/overflow overlay safety, a self-contained headless PTY TUI fixture, and
-  real-PTY exact-stream-to-EOF checks.
+  dense/overflow overlay safety, a self-contained headless PTY TUI fixture,
+  real-PTY exact-stream-to-EOF checks, S2C7 resolved indexed/truecolor colors,
+  OSC 4 changes/resets including content-tag backgrounds, unset-foreground
+  OSC 10/110 compatibility with frame reads leaving replies unchanged, DECSET/
+  DECRST 5 default swaps with overrides and explicit SGR colors, explicit-color
+  SGR inverse decode and renderer ink/precedence, non-NO_VALUE failure seams,
+  fail-closed window state and legacy `frame()` independence.
 
 None of these is production-migration evidence. The engine stays opt-in and
 experimental until a separate, audited slice says otherwise.

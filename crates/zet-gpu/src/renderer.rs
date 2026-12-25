@@ -451,7 +451,11 @@ fn ghostty_cell_layers(
         };
     }
     let fill = if cell.inverse { Some(cell.fg) } else { cell.bg };
-    let ink = if cell.inverse { default_bg } else { cell.fg };
+    let ink = if cell.inverse {
+        cell.bg.unwrap_or(default_bg)
+    } else {
+        cell.fg
+    };
     GhosttyCellLayers {
         fill,
         ink,
@@ -3453,6 +3457,66 @@ mod search_overlay_tests {
             assert_eq!(cursored_selection.fill, Some(GHOSTTY_CURSOR_RGBA));
             assert_eq!(cursored_selection.ink, background);
         }
+    }
+
+    #[test]
+    fn inverse_cell_uses_explicit_background_as_ink_without_changing_precedence() {
+        let default_bg = Rgba::from_hex(0x080C14);
+        let fg = Rgba::from_hex(0x123456);
+        let explicit_bg = Rgba::from_hex(0x654321);
+
+        let inverse_with_bg = GhosttyCell {
+            ch: 'i',
+            fg,
+            bg: Some(explicit_bg),
+            bold: false,
+            inverse: true,
+            selected: false,
+        };
+        let layers = ghostty_cell_layers(&inverse_with_bg, false, None, default_bg);
+        assert_eq!(layers.fill, Some(fg));
+        assert_eq!(
+            layers.ink, explicit_bg,
+            "SGR inverse ink must use the explicit cell background"
+        );
+
+        let inverse_without_bg = GhosttyCell {
+            bg: None,
+            ..inverse_with_bg
+        };
+        let layers = ghostty_cell_layers(&inverse_without_bg, false, None, default_bg);
+        assert_eq!(layers.fill, Some(fg));
+        assert_eq!(
+            layers.ink, default_bg,
+            "absent cell background falls back to the frame background"
+        );
+
+        // Cursor > native selection > search remain above inverse; selection
+        // is not composed as SGR inverse.
+        let cursor =
+            ghostty_cell_layers(&inverse_with_bg, true, Some(SearchMark::Match), default_bg);
+        assert_eq!(cursor.fill, Some(GHOSTTY_CURSOR_RGBA));
+        assert_eq!(cursor.ink, default_bg);
+        assert!(cursor.draw_glyph);
+
+        let selected = GhosttyCell {
+            selected: true,
+            ..inverse_with_bg
+        };
+        let selection =
+            ghostty_cell_layers(&selected, false, Some(SearchMark::Selected), default_bg);
+        assert_eq!(selection.fill, Some(explicit_bg));
+        assert_eq!(selection.ink, fg);
+        assert_ne!(
+            selection.fill,
+            Some(fg),
+            "selection is not composed as SGR inverse"
+        );
+
+        let search =
+            ghostty_cell_layers(&inverse_with_bg, false, Some(SearchMark::Match), default_bg);
+        assert_eq!(search.fill, Some(SEARCH_RGBA));
+        assert_eq!(search.ink, Rgba::WHITE);
     }
 
     #[test]

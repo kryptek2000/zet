@@ -13175,6 +13175,55 @@ mod layout_fit_tests {
 
     #[cfg(feature = "ghostty-vt")]
     #[test]
+    fn ghostty_frame_resolved_color_errors_clear_window_state() {
+        for (seam, expected_op) in [
+            ("foreground", "ghostty_terminal_get(color_foreground)"),
+            ("reverse mode", "ghostty_terminal_get(mode)"),
+            (
+                "row cell fg",
+                "ghostty_render_state_row_cells_get(fg_color)",
+            ),
+            (
+                "row cell bg",
+                "ghostty_render_state_row_cells_get(bg_color)",
+            ),
+        ] {
+            let (mut app, _tx) = s2c5_ghostty_search_app(80, 24, b"alpha");
+            app.pump_tab(0);
+            assert!(app.tabs[0].ghostty_frame.is_some(), "{seam}: initial frame");
+            assert!(
+                app.tabs[0].ghostty_background.is_some(),
+                "{seam}: initial background"
+            );
+            assert!(app.engine_error.is_none(), "{seam}: initial error state");
+
+            s2c5_with_ghostty(&mut app, |ghostty| match seam {
+                "foreground" => ghostty.fail_next_terminal_foreground(),
+                "reverse mode" => ghostty.fail_next_mode_query(),
+                "row cell fg" => ghostty.fail_next_row_cell_fg_color(),
+                "row cell bg" => ghostty.fail_next_row_cell_bg_color(),
+                _ => unreachable!(),
+            });
+            app.pump_tab(0);
+
+            let err = app
+                .engine_error
+                .as_ref()
+                .unwrap_or_else(|| panic!("{seam}: resolved color failure must fail closed"));
+            assert!(err.contains(expected_op), "{seam}: {err}");
+            assert!(
+                app.tabs[0].ghostty_frame.is_none(),
+                "{seam}: stale frame must be cleared"
+            );
+            assert!(
+                app.tabs[0].ghostty_background.is_none(),
+                "{seam}: stale background must be cleared"
+            );
+        }
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
     fn s2c5_ghostty_query_limit_is_utf8_bytes_and_rejects_before_ffi() {
         let (mut app, _tx) = s2c5_ghostty_search_app(80, 24, b"alpha");
         let ctrl_shift =

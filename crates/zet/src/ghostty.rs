@@ -58,9 +58,12 @@ const RENDER_STATE_CURSOR: i32 = 18;
 // `GhosttyRenderStateRowData`: CELLS=3, SELECTION=4.
 const ROW_CELLS: i32 = 3;
 const ROW_SELECTION: i32 = 4;
-// `GhosttyRenderStateRowCellsData`: RAW=1, STYLE=2.
+// `GhosttyRenderStateRowCellsData`: RAW=1, STYLE=2, GRAPHEMES_LEN=3,
+// GRAPHEMES_BUF=4, BG_COLOR=5, FG_COLOR=6.
 const ROW_CELL_RAW: i32 = 1;
 const ROW_CELL_STYLE: i32 = 2;
+const ROW_CELL_BG_COLOR: i32 = 5;
+const ROW_CELL_FG_COLOR: i32 = 6;
 // `GhosttyCellData::CODEPOINT = 1`.
 const CELL_CODEPOINT: i32 = 1;
 // `GhosttyTerminalOption`: USERDATA=1, COLOR_BACKGROUND=13, WRITE_PTY=2,
@@ -69,7 +72,8 @@ const TERMINAL_OPT_USERDATA: i32 = 1;
 const TERMINAL_OPT_WRITE_PTY: i32 = 2;
 const TERMINAL_OPT_COLOR_BACKGROUND: i32 = 13;
 const TERMINAL_OPT_SELECTION: i32 = 22;
-// `GhosttyTerminalData`: COLOR_BACKGROUND=19, SELECTION=31.
+// `GhosttyTerminalData`: COLOR_FOREGROUND=18, COLOR_BACKGROUND=19, SELECTION=31.
+const TERMINAL_DATA_COLOR_FOREGROUND: i32 = 18;
 const TERMINAL_DATA_COLOR_BACKGROUND: i32 = 19;
 const TERMINAL_DATA_SELECTION: i32 = 31;
 // `GhosttyPointTag`: VIEWPORT=1.
@@ -184,6 +188,8 @@ const STYLE_FLAG_INVERSE: u16 = 1 << 4;
 
 // `GhosttyTerminalOption`: DATA_MODE = 37 (terminal.h).
 const TERMINAL_DATA_MODE: i32 = 37;
+// `GHOSTTY_MODE_REVERSE_COLORS = ghostty_mode_new(5, false)` (modes.h).
+const GHOSTTY_MODE_REVERSE_COLORS: u16 = 5;
 // `GHOSTTY_MODE_BRACKETED_PASTE = ghostty_mode_new(2004, false)` (modes.h).
 const GHOSTTY_MODE_BRACKETED_PASTE: u16 = 2004;
 
@@ -637,6 +643,26 @@ struct GhosttyColorRgb {
 fn theme_background_rgb() -> GhosttyColorRgb {
     let [r, g, b] = zet_gpu::theme::TERMINAL_BACKGROUND_SRGB;
     GhosttyColorRgb { r, g, b }
+}
+
+/// Shared sRGB-byte to linear-light conversion for Ghostty-resolved colors.
+fn linear_ghostty_color(color: GhosttyColorRgb) -> Rgba {
+    Rgba::from_srgb8(color.r, color.g, color.b)
+}
+
+/// Local visual fallback for an unset terminal foreground. This is never
+/// registered with Ghostty: the pinned OSC 10/110 no-value semantics stay
+/// unchanged.
+fn unset_foreground_fallback() -> Rgba {
+    Rgba::rgb(0.85, 0.85, 0.85)
+}
+
+/// Drawing defaults snapped once from the terminal for a resolved-color
+/// frame. They are already swapped when DEC private mode 5 is enabled.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ResolvedDefaults {
+    foreground: Rgba,
+    background: Rgba,
 }
 
 #[repr(C)]
@@ -1565,6 +1591,12 @@ pub struct GhosttyTerminal {
     formatter_format_calls: std::cell::Cell<usize>,
     #[cfg(test)]
     fail_terminal_background: std::cell::Cell<bool>,
+    #[cfg(test)]
+    fail_terminal_foreground: std::cell::Cell<bool>,
+    #[cfg(test)]
+    fail_row_cell_fg_color: std::cell::Cell<bool>,
+    #[cfg(test)]
+    fail_row_cell_bg_color: std::cell::Cell<bool>,
 }
 
 impl GhosttyTerminal {
@@ -1630,6 +1662,12 @@ impl GhosttyTerminal {
                 formatter_format_calls: std::cell::Cell::new(0),
                 #[cfg(test)]
                 fail_terminal_background: std::cell::Cell::new(false),
+                #[cfg(test)]
+                fail_terminal_foreground: std::cell::Cell::new(false),
+                #[cfg(test)]
+                fail_row_cell_fg_color: std::cell::Cell::new(false),
+                #[cfg(test)]
+                fail_row_cell_bg_color: std::cell::Cell::new(false),
             };
             // Responses are only truthful if the callback is installed before
             // the first byte arrives; a failure here fails construction.
@@ -2873,6 +2911,24 @@ impl GhosttyTerminal {
         self.fail_terminal_background.set(true);
     }
 
+    /// Test seam: fail the next terminal-foreground color read.
+    #[cfg(test)]
+    pub(crate) fn fail_next_terminal_foreground(&self) {
+        self.fail_terminal_foreground.set(true);
+    }
+
+    /// Test seam: fail the next resolved row-cell foreground getter.
+    #[cfg(test)]
+    pub(crate) fn fail_next_row_cell_fg_color(&self) {
+        self.fail_row_cell_fg_color.set(true);
+    }
+
+    /// Test seam: fail the next resolved row-cell background getter.
+    #[cfg(test)]
+    pub(crate) fn fail_next_row_cell_bg_color(&self) {
+        self.fail_row_cell_bg_color.set(true);
+    }
+
     /// Test seam: how many formatter format-buffer FFI calls were made.
     #[cfg(test)]
     pub(crate) fn formatter_format_calls(&self) -> usize {
@@ -3368,9 +3424,10 @@ impl GhosttyTerminal {
     }
 
     /// Update the render state and return the frame together with its current
-    /// terminal background, decoded from Ghostty's sRGB bytes to linear
-    /// light. OSC 11 overrides and OSC 111 resets are reflected by the next
-    /// snapshot; the configured default is ZET's `#080C14`.
+    /// drawing background, decoded from Ghostty's sRGB bytes to linear light.
+    /// The background-aware path resolves terminal defaults, global reverse
+    /// and per-cell colors; OSC 11 overrides and OSC 111 resets are reflected
+    /// by the next snapshot; the configured default is ZET's `#080C14`.
     pub fn frame_with_background(&mut self) -> Result<(GhosttyFrame, Rgba), GhosttyError> {
         let theme_background = theme_background_rgb();
         let mut background =
@@ -3379,8 +3436,9 @@ impl GhosttyTerminal {
         Ok((frame, background))
     }
 
-    /// Build a frame, optionally copying the terminal's current background.
-    /// The legacy `frame()` path deliberately skips that additional getter.
+    /// Build a frame, optionally taking the resolved-color background-aware
+    /// path. The legacy `frame()` path deliberately skips the default and
+    /// per-cell resolved-color getters.
     fn frame_internal(
         &mut self,
         background_out: Option<&mut Rgba>,
@@ -3390,10 +3448,13 @@ impl GhosttyTerminal {
                 "ghostty_render_state_update",
                 ghostty_render_state_update(self.render_state, self.term),
             )?;
-            if let Some(background_out) = background_out {
-                let background = self.terminal_background()?;
-                *background_out = Rgba::from_srgb8(background.r, background.g, background.b);
-            }
+            let resolved_defaults = if let Some(background_out) = background_out {
+                let defaults = self.resolved_defaults()?;
+                *background_out = defaults.background;
+                Some(defaults)
+            } else {
+                None
+            };
 
             let mut cols: u16 = 0;
             check_result(
@@ -3446,7 +3507,7 @@ impl GhosttyTerminal {
                 ghostty_render_state_row_cells_new(std::ptr::null(), &mut cells),
             )?;
             let cells = check_handle("ghostty_render_state_row_cells_new", cells)?;
-            let filled = self.fill_rows(&mut frame_cells, cols, rows, cells);
+            let filled = self.fill_rows(&mut frame_cells, cols, rows, cells, resolved_defaults);
             ghostty_render_state_row_cells_free(cells);
             filled?;
 
@@ -3470,6 +3531,61 @@ impl GhosttyTerminal {
                 cursor_y,
                 cursor_visible,
             })
+        }
+    }
+
+    /// Snapshot the drawing defaults once for a background-aware frame.
+    ///
+    /// Effective terminal foreground/background are read from Ghostty before
+    /// any row decode. An unset foreground is only a local visual fallback;
+    /// the terminal default remains unset so OSC 10/110 compatibility holds.
+    fn resolved_defaults(&self) -> Result<ResolvedDefaults, GhosttyError> {
+        let foreground = match self.terminal_foreground()? {
+            Some(color) => linear_ghostty_color(color),
+            None => unset_foreground_fallback(),
+        };
+        let background = linear_ghostty_color(self.terminal_background()?);
+        let reverse = self.mode_enabled(GHOSTTY_MODE_REVERSE_COLORS, false)?;
+        Ok(if reverse {
+            ResolvedDefaults {
+                foreground: background,
+                background: foreground,
+            }
+        } else {
+            ResolvedDefaults {
+                foreground,
+                background,
+            }
+        })
+    }
+
+    /// Read the current effective terminal foreground (`COLOR_FOREGROUND`).
+    ///
+    /// `GHOSTTY_NO_VALUE` means no foreground default/override is set; any
+    /// other non-success result is an error.
+    fn terminal_foreground(&self) -> Result<Option<GhosttyColorRgb>, GhosttyError> {
+        #[cfg(test)]
+        if self.fail_terminal_foreground.replace(false) {
+            return Err(GhosttyError::Result {
+                op: "ghostty_terminal_get(color_foreground)",
+                code: -2,
+            });
+        }
+        let mut foreground = GhosttyColorRgb { r: 0, g: 0, b: 0 };
+        let result = unsafe {
+            ghostty_terminal_get(
+                self.term,
+                TERMINAL_DATA_COLOR_FOREGROUND,
+                &mut foreground as *mut GhosttyColorRgb as *mut c_void,
+            )
+        };
+        match result {
+            RESULT_SUCCESS => Ok(Some(foreground)),
+            RESULT_NO_VALUE => Ok(None),
+            code => Err(GhosttyError::Result {
+                op: "ghostty_terminal_get(color_foreground)",
+                code,
+            }),
         }
     }
 
@@ -3506,6 +3622,7 @@ impl GhosttyTerminal {
         cols: u16,
         rows: u16,
         mut cells: GhosttyRenderStateRowCells,
+        resolved_defaults: Option<ResolvedDefaults>,
     ) -> Result<(), GhosttyError> {
         let mut it: GhosttyRenderStateRowIterator = std::ptr::null_mut();
         check_result(
@@ -3541,7 +3658,10 @@ impl GhosttyTerminal {
                         let x = col_idx as u16;
                         x >= start_x && x <= end_x
                     });
-                    frame_cells[row_idx * cols as usize + col_idx] = read_cell(cells, selected)?;
+                    frame_cells[row_idx * cols as usize + col_idx] = match resolved_defaults {
+                        Some(defaults) => self.read_cell_resolved(cells, selected, defaults)?,
+                        None => Self::read_cell_legacy(cells, selected)?,
+                    };
                     col_idx += 1;
                 }
                 actual_cols = col_idx;
@@ -3604,86 +3724,179 @@ unsafe fn read_row_selection(
     }
 }
 
-/// Decode one render-state cell into the renderer's cell shape.
-unsafe fn read_cell(
-    cells: GhosttyRenderStateRowCells,
-    selected: bool,
-) -> Result<GhosttyCell, GhosttyError> {
-    let mut raw: u64 = 0;
-    check_result(
-        "ghostty_render_state_row_cells_get(raw)",
-        ghostty_render_state_row_cells_get(
-            cells,
-            ROW_CELL_RAW,
-            &mut raw as *mut u64 as *mut c_void,
-        ),
-    )?;
+impl GhosttyTerminal {
+    /// Read the render-state cell's raw value and decoded style.
+    unsafe fn read_cell_style(
+        cells: GhosttyRenderStateRowCells,
+    ) -> Result<(u64, GhosttyStyle), GhosttyError> {
+        let mut raw: u64 = 0;
+        check_result(
+            "ghostty_render_state_row_cells_get(raw)",
+            ghostty_render_state_row_cells_get(
+                cells,
+                ROW_CELL_RAW,
+                &mut raw as *mut u64 as *mut c_void,
+            ),
+        )?;
 
-    let mut style = GhosttyStyle {
-        fg_color: GhosttyStyleColor {
-            tag: 0,
-            value: GhosttyStyleColorValue { palette: 0 },
-        },
-        bg_color: GhosttyStyleColor {
-            tag: 0,
-            value: GhosttyStyleColorValue { palette: 0 },
-        },
-        underline_color: GhosttyStyleColor {
-            tag: 0,
-            value: GhosttyStyleColorValue { palette: 0 },
-        },
-        flags: 0,
-        reserved: 0,
-    };
-    match ghostty_render_state_row_cells_get(
-        cells,
-        ROW_CELL_STYLE,
-        &mut style as *mut GhosttyStyle as *mut c_void,
-    ) {
-        RESULT_SUCCESS | RESULT_NO_VALUE => {}
-        code => {
-            return Err(GhosttyError::Result {
-                op: "ghostty_render_state_row_cells_get(style)",
-                code,
-            })
+        let mut style = GhosttyStyle {
+            fg_color: GhosttyStyleColor {
+                tag: 0,
+                value: GhosttyStyleColorValue { palette: 0 },
+            },
+            bg_color: GhosttyStyleColor {
+                tag: 0,
+                value: GhosttyStyleColorValue { palette: 0 },
+            },
+            underline_color: GhosttyStyleColor {
+                tag: 0,
+                value: GhosttyStyleColorValue { palette: 0 },
+            },
+            flags: 0,
+            reserved: 0,
+        };
+        match ghostty_render_state_row_cells_get(
+            cells,
+            ROW_CELL_STYLE,
+            &mut style as *mut GhosttyStyle as *mut c_void,
+        ) {
+            RESULT_SUCCESS | RESULT_NO_VALUE => {}
+            code => {
+                return Err(GhosttyError::Result {
+                    op: "ghostty_render_state_row_cells_get(style)",
+                    code,
+                })
+            }
+        }
+        Ok((raw, style))
+    }
+
+    /// Decode one cell's text. A zero raw value is an empty cell: the library
+    /// has no text to decode, and codepoint 0 draws as a blank.
+    unsafe fn read_cell_char(raw: u64) -> Result<char, GhosttyError> {
+        let mut cp: u32 = 0;
+        if raw != 0 {
+            check_result(
+                "ghostty_cell_get(codepoint)",
+                ghostty_cell_get(raw, CELL_CODEPOINT, &mut cp as *mut u32 as *mut c_void),
+            )?;
+        }
+        Ok(match char::from_u32(cp) {
+            Some('\0') | None => ' ',
+            Some(ch) => ch,
+        })
+    }
+
+    /// Legacy style-based cell decode. `frame()` keeps this path so its
+    /// getter/error semantics do not gain resolved-color FFI calls.
+    unsafe fn read_cell_legacy(
+        cells: GhosttyRenderStateRowCells,
+        selected: bool,
+    ) -> Result<GhosttyCell, GhosttyError> {
+        let (raw, style) = Self::read_cell_style(cells)?;
+        let ch = Self::read_cell_char(raw)?;
+        let fg = resolve_color(style.fg_color, unset_foreground_fallback());
+        let bg = if style.bg_color.tag != 0 {
+            Some(resolve_color(style.bg_color, Rgba::rgb(0.0, 0.0, 0.0)))
+        } else {
+            None
+        };
+        Ok(GhosttyCell {
+            ch,
+            fg: if selected { Rgba::WHITE } else { fg },
+            bg: if selected {
+                Some(Rgba::from_hex(0x0E2333))
+            } else {
+                bg
+            },
+            bold: style.flags & STYLE_FLAG_BOLD != 0,
+            inverse: if selected {
+                false
+            } else {
+                style.flags & STYLE_FLAG_INVERSE != 0
+            },
+            selected,
+        })
+    }
+
+    /// Read one resolved cell color from Ghostty's row-cell getters.
+    ///
+    /// Only `GHOSTTY_NO_VALUE` means the cell has no explicit color of its
+    /// own; every other non-success result is propagated as an FFI error.
+    unsafe fn read_cell_color(
+        &self,
+        cells: GhosttyRenderStateRowCells,
+        key: i32,
+        op: &'static str,
+    ) -> Result<Option<GhosttyColorRgb>, GhosttyError> {
+        #[cfg(test)]
+        {
+            let fail = match key {
+                ROW_CELL_FG_COLOR => self.fail_row_cell_fg_color.replace(false),
+                ROW_CELL_BG_COLOR => self.fail_row_cell_bg_color.replace(false),
+                _ => false,
+            };
+            if fail {
+                return Err(GhosttyError::Result { op, code: -2 });
+            }
+        }
+        let mut color = GhosttyColorRgb { r: 0, g: 0, b: 0 };
+        let result = ghostty_render_state_row_cells_get(
+            cells,
+            key,
+            &mut color as *mut GhosttyColorRgb as *mut c_void,
+        );
+        match result {
+            RESULT_SUCCESS => Ok(Some(color)),
+            RESULT_NO_VALUE => Ok(None),
+            code => Err(GhosttyError::Result { op, code }),
         }
     }
 
-    // A zero raw value is an empty cell: the library has no text to decode.
-    let mut cp: u32 = 0;
-    if raw != 0 {
-        check_result(
-            "ghostty_cell_get(codepoint)",
-            ghostty_cell_get(raw, CELL_CODEPOINT, &mut cp as *mut u32 as *mut c_void),
+    /// Background-aware cell decode using Ghostty's resolved explicit colors.
+    ///
+    /// Explicit colors are not affected by global reverse or bold policy.
+    /// Missing foreground uses the drawing default; an absent background stays
+    /// `None` so the renderer draws the frame's drawing background, preserving
+    /// selection/search layering. SGR inverse is preserved as the cell's flag
+    /// (applied once by the renderer), and native selection overrides cell
+    /// styling without becoming SGR inverse.
+    unsafe fn read_cell_resolved(
+        &self,
+        cells: GhosttyRenderStateRowCells,
+        selected: bool,
+        defaults: ResolvedDefaults,
+    ) -> Result<GhosttyCell, GhosttyError> {
+        let (raw, style) = Self::read_cell_style(cells)?;
+        let ch = Self::read_cell_char(raw)?;
+        let fg_color = self.read_cell_color(
+            cells,
+            ROW_CELL_FG_COLOR,
+            "ghostty_render_state_row_cells_get(fg_color)",
         )?;
+        let bg_color = self.read_cell_color(
+            cells,
+            ROW_CELL_BG_COLOR,
+            "ghostty_render_state_row_cells_get(bg_color)",
+        )?;
+        let fg = fg_color
+            .map(linear_ghostty_color)
+            .unwrap_or(defaults.foreground);
+        let bg = bg_color.map(linear_ghostty_color);
+        let (fg, bg, inverse) = if selected {
+            (Rgba::WHITE, Some(Rgba::from_hex(0x0E2333)), false)
+        } else {
+            (fg, bg, style.flags & STYLE_FLAG_INVERSE != 0)
+        };
+        Ok(GhosttyCell {
+            ch,
+            fg,
+            bg,
+            bold: style.flags & STYLE_FLAG_BOLD != 0,
+            inverse,
+            selected,
+        })
     }
-
-    let fg = resolve_color(style.fg_color, Rgba::rgb(0.85, 0.85, 0.85));
-    let bg = if style.bg_color.tag != 0 {
-        Some(resolve_color(style.bg_color, Rgba::rgb(0.0, 0.0, 0.0)))
-    } else {
-        None
-    };
-    Ok(GhosttyCell {
-        // Codepoint 0 is an empty cell, not U+0000: draw a blank.
-        ch: match char::from_u32(cp) {
-            Some('\0') | None => ' ',
-            Some(ch) => ch,
-        },
-        fg: if selected { Rgba::WHITE } else { fg },
-        bg: if selected {
-            Some(Rgba::from_hex(0x0E2333))
-        } else {
-            bg
-        },
-        bold: style.flags & STYLE_FLAG_BOLD != 0,
-        inverse: if selected {
-            false
-        } else {
-            style.flags & STYLE_FLAG_INVERSE != 0
-        },
-        selected,
-    })
 }
 
 impl Drop for GhosttyTerminal {
@@ -4262,6 +4475,347 @@ mod tests {
         assert_eq!((frame.cols, frame.rows), (80, 24));
         assert_eq!(background, Rgba::from_hex(0x080C14));
         drop(term);
+    }
+
+    #[test]
+    fn resolved_frame_reads_indexed_and_truecolor_cell_colors() {
+        let mut term = terminal();
+        term.feed(b"\x1b[38;5;196mA\x1b[0;48;5;46mB\x1b[0;38;2;18;52;86;48;2;170;187;204mC");
+        let (frame, background) = term.frame_with_background().unwrap();
+        assert_eq!(background, Rgba::from_hex(0x080C14));
+
+        let a = frame.cell(0, 0).unwrap();
+        assert_eq!(a.ch, 'A');
+        assert_eq!(a.fg, Rgba::from_srgb8(255, 0, 0));
+        assert_eq!(a.bg, None);
+        assert!(!a.inverse);
+
+        let b = frame.cell(1, 0).unwrap();
+        assert_eq!(b.ch, 'B');
+        assert_eq!(b.fg, Rgba::rgb(0.85, 0.85, 0.85));
+        assert_eq!(b.bg, Some(Rgba::from_srgb8(0, 255, 0)));
+        assert!(!b.inverse);
+
+        let c = frame.cell(2, 0).unwrap();
+        assert_eq!(c.ch, 'C');
+        assert_eq!(c.fg, Rgba::from_srgb8(0x12, 0x34, 0x56));
+        assert_eq!(c.bg, Some(Rgba::from_srgb8(0xAA, 0xBB, 0xCC)));
+        assert!(!c.inverse);
+    }
+
+    #[test]
+    fn resolved_frame_tracks_osc4_palette_change_and_reset_for_content_backgrounds() {
+        let mut term = terminal();
+        term.feed(b"\x1b[31mA\x1b[48;5;1m\x1b[K");
+        let default_red = Rgba::from_srgb8(0xCC, 0x66, 0x66);
+
+        let frame = term.frame_with_background().unwrap().0;
+        assert_eq!(frame.cell(0, 0).unwrap().fg, default_red);
+        let blank = frame.cell(1, 0).unwrap();
+        assert_eq!(blank.ch, ' ');
+        assert_eq!(blank.bg, Some(default_red));
+        assert_eq!(blank.fg, Rgba::rgb(0.85, 0.85, 0.85));
+        assert!(!blank.inverse);
+
+        term.feed(b"\x1b]4;1;rgb:12/34/56\x1b\\");
+        let changed = Rgba::from_srgb8(0x12, 0x34, 0x56);
+        let frame = term.frame_with_background().unwrap().0;
+        assert_eq!(frame.cell(0, 0).unwrap().fg, changed);
+        assert_eq!(frame.cell(1, 0).unwrap().bg, Some(changed));
+
+        term.feed(b"\x1b]104;1\x1b\\");
+        let frame = term.frame_with_background().unwrap().0;
+        assert_eq!(frame.cell(0, 0).unwrap().fg, default_red);
+        assert_eq!(frame.cell(1, 0).unwrap().bg, Some(default_red));
+
+        term.feed(b"\x1b]4;1;rgb:aa/bb/cc\x1b\\");
+        let frame = term.frame_with_background().unwrap().0;
+        assert_eq!(
+            frame.cell(0, 0).unwrap().fg,
+            Rgba::from_srgb8(0xAA, 0xBB, 0xCC)
+        );
+        term.feed(b"\x1b]104\x1b\\");
+        let frame = term.frame_with_background().unwrap().0;
+        assert_eq!(frame.cell(0, 0).unwrap().fg, default_red);
+        assert_eq!(frame.cell(1, 0).unwrap().bg, Some(default_red));
+    }
+
+    #[test]
+    fn resolved_frame_global_reverse_swaps_defaults_with_unset_foreground_fallback() {
+        let mut term = terminal();
+        let fallback = Rgba::rgb(0.85, 0.85, 0.85);
+        let theme_bg = Rgba::from_srgb8(0x08, 0x0C, 0x14);
+
+        let (frame, background) = term.frame_with_background().unwrap();
+        assert_eq!(background, theme_bg);
+        assert_eq!(frame.cell(0, 0).unwrap().fg, fallback);
+
+        term.feed(b"\x1b[?5h");
+        let (frame, background) = term.frame_with_background().unwrap();
+        assert_eq!(
+            background, fallback,
+            "global reverse draws the unset-foreground fallback as the default background"
+        );
+        assert_eq!(
+            frame.cell(0, 0).unwrap().fg,
+            theme_bg,
+            "global reverse draws the configured default background as foreground"
+        );
+        assert_eq!(frame.cell(0, 0).unwrap().bg, None);
+
+        term.feed(b"\x1b[?5l");
+        let (frame, background) = term.frame_with_background().unwrap();
+        assert_eq!(background, theme_bg);
+        assert_eq!(frame.cell(0, 0).unwrap().fg, fallback);
+    }
+
+    #[test]
+    fn resolved_frame_global_reverse_swaps_overrides_and_preserves_explicit_sgr_colors() {
+        let mut term = terminal();
+        term.feed(b"\x1b]10;rgb:aa/bb/cc\x1b\\\x1b]11;rgb:11/22/33\x1b\\");
+        let default_fg = Rgba::from_srgb8(0xAA, 0xBB, 0xCC);
+        let default_bg = Rgba::from_srgb8(0x11, 0x22, 0x33);
+        let explicit_fg = Rgba::from_srgb8(0x12, 0x34, 0x56);
+        let explicit_bg = Rgba::from_srgb8(0x65, 0x43, 0x21);
+
+        term.feed(
+            b"D\x1b[38;2;18;52;86mF\x1b[0;48;2;101;67;33mB\x1b[0;38;2;18;52;86;48;2;101;67;33mX\x1b[0;7mI\x1b[0;7;38;2;18;52;86;48;2;101;67;33mJ",
+        );
+
+        let assert_cells = |frame: &GhosttyFrame, drawing_fg: Rgba| {
+            let cases = [
+                (0usize, 'D', drawing_fg, None, false),
+                (1, 'F', explicit_fg, None, false),
+                (2, 'B', drawing_fg, Some(explicit_bg), false),
+                (3, 'X', explicit_fg, Some(explicit_bg), false),
+                (4, 'I', drawing_fg, None, true),
+                (5, 'J', explicit_fg, Some(explicit_bg), true),
+            ];
+            for (x, ch, fg, bg, inverse) in cases {
+                let cell = frame.cell(x, 0).unwrap();
+                assert_eq!(cell.ch, ch);
+                assert_eq!(cell.fg, fg, "cell {x} fg");
+                assert_eq!(cell.bg, bg, "cell {x} bg");
+                assert_eq!(cell.inverse, inverse, "cell {x} inverse");
+            }
+        };
+
+        let (frame, background) = term.frame_with_background().unwrap();
+        assert_eq!(background, default_bg);
+        assert_cells(&frame, default_fg);
+
+        term.feed(b"\x1b[?5h");
+        let (frame, background) = term.frame_with_background().unwrap();
+        assert_eq!(
+            background, default_fg,
+            "global reverse swaps default background with effective foreground"
+        );
+        assert_cells(&frame, default_bg);
+
+        term.feed(b"\x1b[?5l");
+        let (frame, background) = term.frame_with_background().unwrap();
+        assert_eq!(background, default_bg);
+        assert_cells(&frame, default_fg);
+    }
+
+    #[test]
+    fn resolved_frame_fallback_keeps_osc10_and_osc110_unset_semantics() {
+        let mut term = terminal();
+        let fallback = Rgba::rgb(0.85, 0.85, 0.85);
+        let (frame, background) = term.frame_with_background().unwrap();
+        assert_eq!(background, Rgba::from_hex(0x080C14));
+        assert_eq!(frame.cell(0, 0).unwrap().fg, fallback);
+        assert_eq!(frame.cell(0, 0).unwrap().bg, None);
+        assert!(term.take_replies().is_empty());
+
+        term.feed(b"\x1b]10;?\x1b\\");
+        assert!(term.take_replies().is_empty());
+        let frame = term.frame_with_background().unwrap().0;
+        assert_eq!(frame.cell(0, 0).unwrap().fg, fallback);
+        assert!(
+            term.take_replies().is_empty(),
+            "frame reads must not answer an unset OSC 10 query"
+        );
+
+        term.feed(b"\x1b]10;rgb:aa/bb/cc\x1b\\");
+        let frame = term.frame_with_background().unwrap().0;
+        assert_eq!(
+            frame.cell(0, 0).unwrap().fg,
+            Rgba::from_srgb8(0xAA, 0xBB, 0xCC)
+        );
+        assert!(term.take_replies().is_empty());
+
+        term.feed(b"\x1b]110\x1b\\");
+        assert!(term.take_replies().is_empty());
+        let frame = term.frame_with_background().unwrap().0;
+        assert_eq!(frame.cell(0, 0).unwrap().fg, fallback);
+        assert!(
+            term.take_replies().is_empty(),
+            "reset and frame reads must not synthesize a reply"
+        );
+        term.feed(b"\x1b]10;?\x1b\\");
+        assert!(
+            term.take_replies().is_empty(),
+            "foreground remains unset after OSC 110"
+        );
+    }
+
+    #[test]
+    fn resolved_frame_preserves_explicit_sgr_inverse_matrix_without_swapping_colors() {
+        let mut term = terminal();
+        term.feed(b"\x1b]10;rgb:aa/bb/cc\x1b\\\x1b]11;rgb:11/22/33\x1b\\");
+        let default_fg = Rgba::from_srgb8(0xAA, 0xBB, 0xCC);
+        let default_bg = Rgba::from_srgb8(0x11, 0x22, 0x33);
+        let fg = Rgba::from_srgb8(0x12, 0x34, 0x56);
+        let bg = Rgba::from_srgb8(0x65, 0x43, 0x21);
+
+        term.feed(
+            b"D\x1b[7mI\x1b[38;2;18;52;86mF\x1b[0;7;48;2;101;67;33mB\x1b[0;7;38;2;18;52;86;48;2;101;67;33mX\x1b[0;38;2;18;52;86;48;2;101;67;33mN",
+        );
+        let (frame, background) = term.frame_with_background().unwrap();
+        assert_eq!(background, default_bg);
+
+        let cases = [
+            (0usize, 'D', default_fg, None, false),
+            (1, 'I', default_fg, None, true),
+            (2, 'F', fg, None, true),
+            (3, 'B', default_fg, Some(bg), true),
+            (4, 'X', fg, Some(bg), true),
+            (5, 'N', fg, Some(bg), false),
+        ];
+        for (x, ch, expected_fg, expected_bg, inverse) in cases {
+            let cell = frame.cell(x, 0).unwrap();
+            assert_eq!(cell.ch, ch);
+            assert_eq!(cell.fg, expected_fg, "cell {x} fg");
+            assert_eq!(cell.bg, expected_bg, "cell {x} bg");
+            assert_eq!(cell.inverse, inverse, "cell {x} inverse");
+        }
+    }
+
+    #[test]
+    fn resolved_frame_native_selection_is_not_sgr_inverse() {
+        let mut term = terminal();
+        term.feed(b"\x1b[7;38;2;18;52;86;48;2;101;67;33mQ");
+        term.select_all().unwrap();
+        let (frame, _) = term.frame_with_background().unwrap();
+        let cell = frame.cell(0, 0).unwrap();
+        assert_eq!(cell.ch, 'Q');
+        assert!(cell.selected);
+        assert_eq!(cell.fg, Rgba::WHITE);
+        assert_eq!(cell.bg, Some(Rgba::from_hex(0x0E2333)));
+        assert!(
+            !cell.inverse,
+            "native selection must not be composed as SGR inverse"
+        );
+    }
+
+    #[test]
+    fn resolved_frame_propagates_non_no_value_ffi_failures_and_recovers() {
+        let mut term = terminal();
+        let good_background = Rgba::from_srgb8(0x08, 0x0C, 0x14);
+
+        let failures = [
+            (
+                "foreground",
+                "ghostty_terminal_get(color_foreground)",
+                GhosttyTerminal::fail_next_terminal_foreground as fn(&GhosttyTerminal),
+            ),
+            (
+                "background",
+                "ghostty_terminal_get(color_background)",
+                GhosttyTerminal::fail_next_terminal_background,
+            ),
+            (
+                "reverse mode",
+                "ghostty_terminal_get(mode)",
+                GhosttyTerminal::fail_next_mode_query,
+            ),
+            (
+                "row cell fg",
+                "ghostty_render_state_row_cells_get(fg_color)",
+                GhosttyTerminal::fail_next_row_cell_fg_color,
+            ),
+            (
+                "row cell bg",
+                "ghostty_render_state_row_cells_get(bg_color)",
+                GhosttyTerminal::fail_next_row_cell_bg_color,
+            ),
+        ];
+        for (label, expected_op, fail) in failures {
+            fail(&term);
+            assert_eq!(
+                term.frame_with_background().unwrap_err(),
+                GhosttyError::Result {
+                    op: expected_op,
+                    code: -2,
+                },
+                "{label} must propagate the non-NO_VALUE FFI failure"
+            );
+            let (frame, background) = term.frame_with_background().unwrap();
+            assert_eq!((frame.cols, frame.rows), (80, 24), "{label} recovery");
+            assert_eq!(background, good_background, "{label} recovery");
+        }
+    }
+
+    #[test]
+    fn legacy_frame_skips_resolved_defaults_and_row_cell_getters() {
+        let mut term = terminal();
+        term.feed(b"\x1b[31mA");
+        let legacy_local_red = Rgba::rgb(0.8, 0.0, 0.0);
+        let resolved_red = Rgba::from_srgb8(0xCC, 0x66, 0x66);
+        let expected_errors = [
+            (
+                "foreground",
+                "ghostty_terminal_get(color_foreground)",
+                GhosttyTerminal::fail_next_terminal_foreground as fn(&GhosttyTerminal),
+            ),
+            (
+                "background",
+                "ghostty_terminal_get(color_background)",
+                GhosttyTerminal::fail_next_terminal_background,
+            ),
+            (
+                "reverse mode",
+                "ghostty_terminal_get(mode)",
+                GhosttyTerminal::fail_next_mode_query,
+            ),
+            (
+                "row cell fg",
+                "ghostty_render_state_row_cells_get(fg_color)",
+                GhosttyTerminal::fail_next_row_cell_fg_color,
+            ),
+            (
+                "row cell bg",
+                "ghostty_render_state_row_cells_get(bg_color)",
+                GhosttyTerminal::fail_next_row_cell_bg_color,
+            ),
+        ];
+        for (label, expected_op, fail) in expected_errors {
+            fail(&term);
+
+            let legacy = term.frame().unwrap();
+            let legacy_cell = legacy.cell(0, 0).unwrap();
+            assert_eq!(legacy_cell.ch, 'A', "{label} legacy frame");
+            assert_eq!(
+                legacy_cell.fg, legacy_local_red,
+                "{label} legacy decode must keep the local palette path"
+            );
+
+            assert_eq!(
+                term.frame_with_background().unwrap_err(),
+                GhosttyError::Result {
+                    op: expected_op,
+                    code: -2,
+                },
+                "{label} resolved path must still use the new getter"
+            );
+            let resolved = term.frame_with_background().unwrap().0;
+            assert_eq!(
+                resolved.cell(0, 0).unwrap().fg,
+                resolved_red,
+                "{label} resolved decode recovers with Ghostty's actual palette"
+            );
+        }
     }
 
     /// No reply is invented for ordinary output.
