@@ -25,6 +25,8 @@ use zet_pty::shell::ShellState;
 use zet_pty::Session;
 use zet_term::Terminal;
 
+use crate::terminal_engine::{EngineKind, TerminalEngine};
+
 mod finalize;
 pub mod layout;
 mod mouse_report;
@@ -104,6 +106,13 @@ struct Tab {
     undo_rx: Option<Receiver<Result<(), String>>>,
     was_alt: bool,
     search: SearchState,
+    /// The one live terminal engine for this tab. Resolved once at spawn and
+    /// never swapped, so a run is never half one engine and half the other.
+    engine: TerminalEngine,
+    #[cfg(feature = "ghostty-vt")]
+    ghostty_frame: Option<zet_gpu::renderer::GhosttyRichFrame>,
+    #[cfg(feature = "ghostty-vt")]
+    ghostty_background: Option<zet_gpu::quad::Rgba>,
 }
 
 /// Scrollback find state (per tab): the query, absolute-row matches,
@@ -113,13 +122,94 @@ struct SearchState {
     query: String,
     matches: Vec<(usize, usize, usize)>,
     current: usize,
+    /// Ghostty-native find state. Contains only UI/scalar progress and owned
+    /// viewport-relative spans — never observer matches or raw FFI handles.
+    #[cfg(feature = "ghostty-vt")]
+    ghostty: GhosttySearchState,
+}
+
+#[cfg(feature = "ghostty-vt")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GhosttySearchNotice {
+    Failed,
+    QueryTooLong,
+}
+
+#[cfg(feature = "ghostty-vt")]
+#[derive(Default)]
+struct GhosttySearchState {
+    overlay: Option<zet_gpu::renderer::ViewportSearchOverlay>,
+    progress: Option<crate::ghostty::SearchProgress>,
+    notice: Option<GhosttySearchNotice>,
+    first_select_pending: bool,
+    next_turn: Option<std::time::Instant>,
+    overlay_dims: Option<(u16, u16)>,
+}
+
+/// Search hit list + current index handed to the renderer overlay.
+type SearchHighlights = (Vec<(usize, usize, usize)>, usize);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CLIPBOARD: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+    static TEST_CLIPBOARD_FAILURE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, feature = "ghostty-vt"))]
+fn reset_test_clipboard(value: Option<&str>) {
+    TEST_CLIPBOARD.with(|clip| *clip.borrow_mut() = value.map(str::to_string));
+    TEST_CLIPBOARD_FAILURE.with(|failure| *failure.borrow_mut() = None);
+}
+
+#[cfg(all(test, feature = "ghostty-vt"))]
+fn test_clipboard() -> Option<String> {
+    TEST_CLIPBOARD.with(|clip| clip.borrow().clone())
+}
+
+#[cfg(all(test, feature = "ghostty-vt"))]
+fn fail_next_clipboard_write(message: &str) {
+    TEST_CLIPBOARD_FAILURE.with(|failure| *failure.borrow_mut() = Some(message.to_string()));
+}
+
+/// Write copied terminal text to the OS clipboard. Failure text is surfaced
+/// through the existing content-free ghost notice and never includes copied
+/// content.
+#[cfg(test)]
+fn clipboard_set_text(text: &str) -> Result<(), String> {
+    TEST_CLIPBOARD_FAILURE.with(|failure| {
+        if let Some(message) = failure.borrow_mut().take() {
+            return Err(message);
+        }
+        TEST_CLIPBOARD.with(|clip| *clip.borrow_mut() = Some(text.to_string()));
+        Ok(())
+    })
+}
+
+/// Write copied terminal text to the OS clipboard. Failure text is surfaced
+/// through the existing content-free ghost notice and never includes copied
+/// content.
+#[cfg(not(test))]
+fn clipboard_set_text(text: &str) -> Result<(), String> {
+    arboard::Clipboard::new()
+        .and_then(|mut clip| clip.set_text(text.to_string()))
+        .map_err(|e| e.to_string())
 }
 
 impl Tab {
     /// Spawn a shell + reader thread + recorder: the per-tab pieces
     /// of what main() built inline. `wake` nudges the event loop when
     /// PTY bytes land so output renders instantly.
-    fn spawn(prog: &str, hook: Option<String>, wake: EventLoopProxy<()>) -> Self {
+    fn spawn(
+        prog: &str,
+        hook: Option<String>,
+        wake: EventLoopProxy<()>,
+        kind: EngineKind,
+    ) -> Result<Self, crate::terminal_engine::EngineError> {
+        // Resolve the engine before spawning a shell: an explicit request
+        // that cannot be honoured must fail before a session exists.
+        let engine = TerminalEngine::init(kind)?;
         let mut session =
             Session::spawn("env", &["TERM=xterm-256color", prog, "-i"], 80, 24).unwrap();
         zet_gpu::perf_mark("shell_spawn");
@@ -169,7 +259,7 @@ impl Tab {
                 .expect("in-memory store"),
         );
         let erase = session.erase_char();
-        Tab {
+        Ok(Tab {
             session: Some(session),
             term: Terminal::new(80, 24),
             shell_state: ShellState::new(),
@@ -206,8 +296,15 @@ impl Tab {
                 query: String::new(),
                 matches: Vec::new(),
                 current: 0,
+                #[cfg(feature = "ghostty-vt")]
+                ghostty: GhosttySearchState::default(),
             },
-        }
+            engine,
+            #[cfg(feature = "ghostty-vt")]
+            ghostty_frame: None,
+            #[cfg(feature = "ghostty-vt")]
+            ghostty_background: None,
+        })
     }
 }
 
@@ -476,6 +573,7 @@ struct App {
     hook: Option<String>,
     wake: Option<EventLoopProxy<()>>,
     mods: ModifiersState,
+    key_repeat: bool,
     cols: usize,
     rows: usize,
     layout: crate::window::layout::Layout,
@@ -520,6 +618,13 @@ struct App {
     /// to the model instead — no modes, no chords.
     known: zet_pty::KnownCommands,
     mouse_px: Option<(f64, f64)>,
+    /// Mouse buttons currently held, in press order. Used for Ghostty motion
+    /// button identity and `any_button_pressed`; ZET chrome clicks that are
+    /// not delivered to the app never enter this set.
+    #[cfg(feature = "ghostty-vt")]
+    mouse_pressed: Vec<MouseButton>,
+    #[cfg(all(test, feature = "ghostty-vt"))]
+    test_cell_px: Option<(u32, u32)>,
     last_frame: std::time::Instant,
     needs_draw: bool,
     perf_t0: Option<std::time::Instant>,
@@ -536,6 +641,10 @@ struct App {
     welcome: welcome::WelcomeIdentity,
     /// Native mission rail / creation / evidence state (single-owner store).
     mission: MissionState,
+    /// Set when the live terminal engine failed. The terminal area then shows
+    /// this failure instead of another engine's pixels: ZET never presents a
+    /// different engine under the selected engine's name.
+    engine_error: Option<String>,
 }
 
 /// One approved agent step, serviced by the main loop: typed visibly into
@@ -597,6 +706,58 @@ impl zet_agent::Approver for AgentMode {
 /// output and input wake the loop immediately (proxy + needs_draw);
 /// idleness costs one cheap render per beat, not sixty per second.
 const FRAME: std::time::Duration = std::time::Duration::from_millis(250);
+/// Ghostty find continuation pacing. Not a performance claim: one bounded
+/// turn (at most two feed/tick operations) per scheduled wake.
+#[cfg(feature = "ghostty-vt")]
+const GHOSTTY_SEARCH_TURN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
+#[cfg(feature = "ghostty-vt")]
+const GHOSTTY_SEARCH_TURN_BUDGET: usize = 2;
+#[cfg(feature = "ghostty-vt")]
+const GHOSTTY_SEARCH_STATUS_QUERY_CHARS: usize = 48;
+
+#[cfg(feature = "ghostty-vt")]
+fn add_ghostty_search_interval(now: std::time::Instant) -> std::time::Instant {
+    now.checked_add(GHOSTTY_SEARCH_TURN_INTERVAL).unwrap_or(now)
+}
+
+#[cfg(feature = "ghostty-vt")]
+fn ghostty_search_query_preview(query: &str) -> String {
+    let mut out = String::new();
+    let mut chars = 0usize;
+    let mut truncated = false;
+    for ch in query.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if chars >= GHOSTTY_SEARCH_STATUS_QUERY_CHARS {
+            truncated = true;
+            break;
+        }
+        out.push(ch);
+        chars += 1;
+    }
+    if truncated {
+        out.push_str("...");
+    }
+    out
+}
+
+#[cfg(feature = "ghostty-vt")]
+fn ghostty_flatten_match_spans(
+    matches: Vec<crate::ghostty::SearchMatchSpans>,
+) -> Vec<zet_gpu::renderer::ViewportSearchSpan> {
+    let mut out = Vec::new();
+    for match_spans in matches {
+        for span in match_spans.spans {
+            out.push(zet_gpu::renderer::ViewportSearchSpan {
+                row: span.row,
+                start_col: span.start_col,
+                end_col: span.end_col,
+            });
+        }
+    }
+    out
+}
 
 /// Shell's current directory via /proc (unix). Best effort: "" when unknown.
 fn shell_cwd(session: &Option<Session>) -> String {
@@ -609,6 +770,104 @@ fn shell_cwd(session: &Option<Session>) -> String {
         }
     }
     String::new()
+}
+
+/// Emergency Ctrl+C classification for the agent-busy PTY input lock.
+///
+/// Only a pressed Ctrl+C without Shift/Alt/Super may reach the active encoder.
+/// Ghostty requires both physical `KeyC` and logical `c`; an unidentified or
+/// mismatched physical key never authorizes (it is not inferred from the
+/// logical key). Keyboard layouts where the C key does not produce logical `c`
+/// are therefore not recognized as emergency Ctrl+C in Ghostty mode.
+fn is_busy_emergency_ctrl_c(
+    ghostty_mode: bool,
+    physical: &winit::keyboard::PhysicalKey,
+    logical: &Key,
+    pressed: bool,
+    mods: &ModifiersState,
+) -> bool {
+    if !pressed || !mods.contains(ModifiersState::CONTROL) {
+        return false;
+    }
+    if mods.intersects(ModifiersState::SHIFT | ModifiersState::ALT | ModifiersState::SUPER) {
+        return false;
+    }
+    if !matches!(logical, Key::Character(s) if s.eq_ignore_ascii_case("c")) {
+        return false;
+    }
+    if ghostty_mode {
+        matches!(
+            physical,
+            winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyC)
+        )
+    } else {
+        true
+    }
+}
+
+/// Encode one winit key event through the tab's engine.
+///
+/// In Ghostty mode the pinned key encoder is the sole authority: an encoder
+/// failure yields no bytes and is never replaced by the legacy translator.
+/// `zet-term` keeps the historical shared translator unchanged.
+fn encode_pty_key(
+    engine: &mut TerminalEngine,
+    physical: &winit::keyboard::PhysicalKey,
+    logical: &winit::keyboard::Key,
+    text: Option<&str>,
+    pressed: bool,
+    repeat: bool,
+    mods: &winit::keyboard::ModifiersState,
+) -> Option<Vec<u8>> {
+    #[cfg(feature = "ghostty-vt")]
+    {
+        if engine.is_ghostty() {
+            return match engine.encode_key(logical, physical, text, pressed, repeat, mods) {
+                Ok(crate::ghostty::KeyEncodeOutcome::Encoded(bytes)) => Some(bytes),
+                Ok(crate::ghostty::KeyEncodeOutcome::NoOutput) => None,
+                Err(e) => {
+                    eprintln!("zet: ghostty key encode error: {e}");
+                    None
+                }
+            };
+        }
+    }
+    #[cfg(not(feature = "ghostty-vt"))]
+    let _ = (engine, physical, repeat);
+    translate(logical, text, pressed, mods)
+}
+
+/// Legacy `zet-term` path rewrites DEL to the PTY line discipline's erase
+/// character. Ghostty mode sends Ghostty-encoded bytes unchanged, as required
+/// by the single keyboard-encoding authority contract.
+fn apply_erase_character(ghostty_mode: bool, mut bytes: Vec<u8>, erase: u8) -> Vec<u8> {
+    if !ghostty_mode && bytes == [0x7f] {
+        bytes = vec![erase];
+    }
+    bytes
+}
+
+/// Map winit mouse buttons to the pinned Ghostty enum. Unsupported host
+/// buttons map to `Unknown`, which the Ghostty encoder fails closed on.
+#[cfg(feature = "ghostty-vt")]
+fn ghostty_mouse_button(button: MouseButton) -> crate::ghostty::MouseButton {
+    use crate::ghostty::MouseButton as G;
+    match button {
+        MouseButton::Left => G::Left,
+        MouseButton::Right => G::Right,
+        MouseButton::Middle => G::Middle,
+        MouseButton::Back | MouseButton::Forward | MouseButton::Other(_) => G::Unknown,
+    }
+}
+
+/// Convert winit's wheel line count to the pinned Ghostty scroll delta.
+///
+/// Positive winit y means wheel-up into history while Ghostty's delta is
+/// negative for up and positive for down. `saturating_neg` keeps extreme
+/// floating-point deltas panic-free; the library clamps at both ends.
+#[cfg(feature = "ghostty-vt")]
+fn ghostty_scroll_delta(lines: isize) -> isize {
+    lines.saturating_neg()
 }
 
 impl App {
@@ -665,16 +924,32 @@ impl App {
             Some(rx) => std::iter::from_fn(|| rx.try_recv().ok()).collect(),
             None => Vec::new(),
         };
-        for chunk in chunks {
-            self.tabs[i].term.feed(&chunk);
-        }
-        let responses = self.tabs[i].term.drain_responses();
-        if !responses.is_empty() {
-            if let Some(s) = &mut self.tabs[i].session {
-                for response in responses {
-                    let _ = s.write_all(&response);
+        #[cfg(feature = "ghostty-vt")]
+        let had_chunks = !chunks.is_empty();
+        // One engine consumes each chunk and owns the responses written back
+        // to the PTY. In Ghostty mode `zet-term` is a passive observer for the
+        // recorder and shell state; the engine discards its responses.
+        let mut feed_error = None;
+        {
+            let tab = &mut self.tabs[i];
+            for chunk in chunks {
+                match tab.engine.feed(&chunk, &mut tab.term) {
+                    Ok(responses) => {
+                        if let Some(s) = &mut tab.session {
+                            for response in responses {
+                                let _ = s.write_all(&response);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        feed_error = Some(e.to_string());
+                        break;
+                    }
                 }
             }
+        }
+        if let Some(err) = feed_error {
+            self.engine_error.get_or_insert(err);
         }
         if let Some(s) = &mut self.tabs[i].session {
             if let Ok(Some(_)) = s.try_exit() {
@@ -710,6 +985,29 @@ impl App {
             }
             None => (Vec::new(), None, Vec::new(), 0),
         };
+        // Frames come from the authoritative engine only. A failed update
+        // clears the frame so stale pixels are never presented; there is no
+        // legacy fallback.
+        if self.engine_error.is_none() {
+            let (frame, background, frame_error) = {
+                let tab = &mut self.tabs[i];
+                match tab.engine.frame_rich_with_background() {
+                    Ok(Some((frame, background))) => (Some(frame), Some(background), None),
+                    Ok(None) => (None, None, None),
+                    Err(e) => (None, None, Some(e.to_string())),
+                }
+            };
+            #[cfg(feature = "ghostty-vt")]
+            {
+                self.tabs[i].ghostty_frame = frame;
+                self.tabs[i].ghostty_background = background;
+            }
+            #[cfg(not(feature = "ghostty-vt"))]
+            let _ = (frame, background);
+            if let Some(err) = frame_error {
+                self.engine_error.get_or_insert(err);
+            }
+        }
         self.agent_observations
             .record_persistence_failures(failed_persists);
         if let Some(session) = session_id {
@@ -753,12 +1051,38 @@ impl App {
             }
         }
         // Alt switch swaps the visible grid: any selection addresses
-        // stale rows, so drop it (both directions).
-        let alt = self.tabs[i].term.alt_active();
-        if alt != self.tabs[i].was_alt {
-            self.tabs[i].selection = None;
-            self.tabs[i].selecting = false;
-            self.tabs[i].was_alt = alt;
+        // stale rows, so drop it (both directions). An unknown query result
+        // leaves the previous authoritative state untouched.
+        let alt = {
+            let tab = &self.tabs[i];
+            tab.engine.alt_active(&tab.term)
+        };
+        #[cfg(feature = "ghostty-vt")]
+        let mut alt_changed = false;
+        match alt {
+            Ok(alt) => {
+                if alt != self.tabs[i].was_alt {
+                    self.tabs[i].selection = None;
+                    self.tabs[i].selecting = false;
+                    #[cfg(feature = "ghostty-vt")]
+                    if self.tabs[i].engine.is_ghostty() {
+                        let result = self.tabs[i].engine.clear_selection();
+                        if let Err(e) = result {
+                            eprintln!("zet: ghostty selection clear failed: {e}");
+                        }
+                    }
+                    self.tabs[i].was_alt = alt;
+                    #[cfg(feature = "ghostty-vt")]
+                    {
+                        alt_changed = true;
+                    }
+                }
+            }
+            Err(e) => eprintln!("zet: ghostty alternate-screen query failed: {e}"),
+        }
+        #[cfg(feature = "ghostty-vt")]
+        if had_chunks || alt_changed || self.engine_error.is_some() {
+            self.ghostty_search_terminal_mutated(i);
         }
         died
     }
@@ -974,6 +1298,11 @@ impl App {
     /// and show the count on the prompt line.
     fn research(&mut self) {
         let active = self.active;
+        // Ghostty find uses its own per-tab scheduler and renderer overlay;
+        // never search or reveal the passive observer grid.
+        if self.tabs[active].engine.is_ghostty() {
+            return;
+        }
         let query = self.tabs[active].search.query.clone();
         let matches = self.tabs[active].term.search_matches(&query);
         let input = self.text_at(active).unwrap_or_default();
@@ -1001,6 +1330,12 @@ impl App {
     /// Step the current hit (dir = +1 next, -1 previous), wrapping.
     fn search_step(&mut self, dir: isize) {
         let active = self.active;
+        #[cfg(feature = "ghostty-vt")]
+        if self.tabs[active].engine.is_ghostty() {
+            self.ghostty_search_navigate(dir, std::time::Instant::now());
+            self.needs_draw = true;
+            return;
+        }
         let n = self.tabs[active].search.matches.len();
         if n == 0 {
             return;
@@ -1022,9 +1357,26 @@ impl App {
 
     /// Leave search mode (view stays where it landed).
     fn search_exit(&mut self) {
+        #[cfg(feature = "ghostty-vt")]
+        if self.tabs[self.active].engine.is_ghostty() {
+            self.ghostty_search_exit();
+            self.needs_draw = true;
+            return;
+        }
         self.tabs[self.active].search.on = false;
         self.tabs[self.active].ghost.reset();
         self.needs_draw = true;
+    }
+
+    /// Search-hit highlights for the active terminal surface, if any.
+    /// `zet-term` keeps its historical observer-backed overlay; Ghostty
+    /// highlights are owned viewport-relative spans rendered separately.
+    fn search_highlights(&self) -> Option<SearchHighlights> {
+        let tab = self.tabs.get(self.active)?;
+        if tab.engine.is_ghostty() || !tab.search.on {
+            return None;
+        }
+        Some((tab.search.matches.clone(), tab.search.current))
     }
 
     /// Offer a pending did-you-mean fix once the prompt is fresh.
@@ -1036,6 +1388,536 @@ impl App {
             if let Some(fix) = self.tabs[self.active].pending_fix.take() {
                 self.tabs[self.active].ghost.preview(fix);
             }
+        }
+    }
+
+    /// Enter Ghostty-native find with an empty query. Does not touch the
+    /// observer grid or the ghost suggestion notice.
+    #[cfg(feature = "ghostty-vt")]
+    fn ghostty_search_enter(&mut self) {
+        let active = self.active;
+        self.tabs[active].search.on = true;
+        self.tabs[active].search.matches.clear();
+        self.tabs[active].search.current = 0;
+        self.ghostty_search_apply_query(String::new(), std::time::Instant::now());
+    }
+
+    /// Accept or reject one proposed query edit. Oversized UTF-8 is rejected
+    /// before mutating the accepted query or calling into Ghostty; a changed
+    /// query invalidates prior progress/overlays before the fallible setter.
+    #[cfg(feature = "ghostty-vt")]
+    fn ghostty_search_apply_query(&mut self, proposed: String, now: std::time::Instant) -> bool {
+        let active = self.active;
+        if !self.tabs[active].engine.is_ghostty() {
+            return false;
+        }
+        if proposed.len() > crate::ghostty::MAX_SEARCH_NEEDLE_BYTES {
+            let ui = &mut self.tabs[active].search.ghostty;
+            ui.overlay = None;
+            ui.overlay_dims = None;
+            ui.progress = None;
+            ui.next_turn = None;
+            ui.first_select_pending = false;
+            ui.notice = Some(GhosttySearchNotice::QueryTooLong);
+            self.needs_draw = true;
+            return false;
+        }
+        {
+            let tab = &mut self.tabs[active];
+            tab.search.query = proposed.clone();
+            tab.search.matches.clear();
+            tab.search.current = 0;
+            tab.search.ghostty = GhosttySearchState {
+                first_select_pending: !proposed.is_empty(),
+                ..GhosttySearchState::default()
+            };
+        }
+        let result = {
+            let tab = &mut self.tabs[active];
+            tab.engine.search_set_needle(&proposed)
+        };
+        let ok = result.is_ok();
+        match result {
+            Ok(()) if !proposed.is_empty() => {
+                self.tabs[active].search.ghostty.next_turn = Some(add_ghostty_search_interval(now));
+            }
+            Ok(()) => {}
+            Err(e) => self.ghostty_search_fail_active(&e),
+        }
+        self.needs_draw = true;
+        ok
+    }
+
+    /// Leave Ghostty find; cached overlays and scheduled work are cancelled.
+    #[cfg(feature = "ghostty-vt")]
+    fn ghostty_search_exit(&mut self) {
+        let active = self.active;
+        let tab = &mut self.tabs[active];
+        tab.search.on = false;
+        tab.search.matches.clear();
+        tab.search.current = 0;
+        tab.search.ghostty = GhosttySearchState::default();
+        self.needs_draw = true;
+    }
+
+    /// Fail closed: discard spans/progress, cancel the schedule, and show only
+    /// a content-free notice that cannot leak query or terminal text.
+    #[cfg(feature = "ghostty-vt")]
+    fn ghostty_search_fail_active(&mut self, error: &dyn std::fmt::Display) {
+        eprintln!("zet: ghostty search failed: {error}");
+        let active = self.active;
+        let ui = &mut self.tabs[active].search.ghostty;
+        ui.overlay = None;
+        ui.overlay_dims = None;
+        ui.progress = None;
+        ui.next_turn = None;
+        ui.first_select_pending = false;
+        ui.notice = Some(GhosttySearchNotice::Failed);
+        self.needs_draw = true;
+    }
+
+    /// Render-independent status text for the active Ghostty find session.
+    /// Fresh complete zero is the only state that says "no match"; errors
+    /// are content-free and never include the query or terminal content.
+    #[cfg(feature = "ghostty-vt")]
+    fn ghostty_search_status_text(&self) -> Option<String> {
+        let tab = self.tabs.get(self.active)?;
+        if !tab.engine.is_ghostty() || !tab.search.on {
+            return None;
+        }
+        let query = &tab.search.query;
+        let ui = &tab.search.ghostty;
+        if let Some(notice) = ui.notice {
+            return Some(match notice {
+                GhosttySearchNotice::Failed => "search: failed".to_string(),
+                GhosttySearchNotice::QueryTooLong => "search: query too long".to_string(),
+            });
+        }
+        if query.is_empty() {
+            return Some("search: (type to find)".to_string());
+        }
+        let preview = ghostty_search_query_preview(query);
+        match ui.progress {
+            Some(progress)
+                if !progress.stale && progress.status == crate::ghostty::SearchStatus::Complete =>
+            {
+                if progress.total_matches == 0 {
+                    Some(format!("search: {preview} (no match)"))
+                } else if let Some(index) = progress.selected_index {
+                    Some(format!(
+                        "search: {preview} ({}/{})",
+                        index + 1,
+                        progress.total_matches
+                    ))
+                } else {
+                    Some(format!(
+                        "search: {preview} ({} matches)",
+                        progress.total_matches
+                    ))
+                }
+            }
+            _ => Some(format!("search: {preview} (searching)")),
+        }
+    }
+
+    /// Deadline for the active Ghostty find continuation; `None` when no
+    /// eligible active search needs scheduled work.
+    #[cfg(feature = "ghostty-vt")]
+    fn ghostty_search_deadline(&self) -> Option<std::time::Instant> {
+        let tab = self.tabs.get(self.active)?;
+        if !tab.engine.is_ghostty()
+            || !tab.search.on
+            || tab.search.query.is_empty()
+            || tab.search.ghostty.notice.is_some()
+            || self.engine_error.is_some()
+        {
+            return None;
+        }
+        tab.search.ghostty.next_turn
+    }
+
+    /// Return the owned overlay only when it is fresh, complete, error-free,
+    /// and matches both the passed viewport and the authoritative frame.
+    /// Any mismatch discards cached spans rather than presenting stale data.
+    #[cfg(feature = "ghostty-vt")]
+    fn ghostty_search_render_overlay(
+        &mut self,
+        vp: zet_gpu::renderer::Viewport,
+    ) -> Option<zet_gpu::renderer::ViewportSearchOverlay> {
+        let active = self.active;
+        if self.engine_error.is_some() {
+            self.clear_ghostty_search_overlay(active);
+            self.tabs[active].search.ghostty.next_turn = None;
+            return None;
+        }
+        if !self.tabs[active].engine.is_ghostty()
+            || !self.tabs[active].search.on
+            || self.tabs[active].search.query.is_empty()
+            || self.tabs[active].search.ghostty.notice.is_some()
+        {
+            return None;
+        }
+        let Ok(cols) = u16::try_from(vp.cols) else {
+            self.clear_ghostty_search_overlay(active);
+            return None;
+        };
+        let Ok(rows) = u16::try_from(vp.rows) else {
+            self.clear_ghostty_search_overlay(active);
+            return None;
+        };
+        let (dims_ok, progress_ok) = {
+            let tab = &self.tabs[active];
+            let dims_ok = tab.search.ghostty.overlay_dims == Some((cols, rows))
+                && tab.ghostty_frame.as_ref().is_some_and(|frame| {
+                    frame.cols == vp.cols as usize && frame.rows == vp.rows as usize
+                });
+            let progress_ok = tab.search.ghostty.progress.is_some_and(|progress| {
+                !progress.stale && progress.status == crate::ghostty::SearchStatus::Complete
+            });
+            (dims_ok, progress_ok)
+        };
+        if !dims_ok || !progress_ok {
+            self.clear_ghostty_search_overlay(active);
+            if progress_ok {
+                // A fresh stale-overlay mismatch gets a paced refresh rather
+                // than leaving a completed query permanently unhighlighted.
+                let ui = &mut self.tabs[active].search.ghostty;
+                ui.progress = None;
+                ui.next_turn = Some(add_ghostty_search_interval(std::time::Instant::now()));
+                self.needs_draw = true;
+            }
+            return None;
+        }
+        self.tabs[active].search.ghostty.overlay.clone()
+    }
+
+    /// Fetch owned clipped viewport spans for the active Ghostty search.
+    /// Stale snapshots or a frame/layout dimension mismatch discard overlays.
+    #[cfg(feature = "ghostty-vt")]
+    fn extract_ghostty_search_overlay(
+        &mut self,
+        index: usize,
+    ) -> Result<bool, crate::ghostty::GhosttyError> {
+        let vp = self.frame_layout().term;
+        let frame_dims = self.tabs[index]
+            .ghostty_frame
+            .as_ref()
+            .map(|frame| (frame.cols, frame.rows));
+        let Ok(cols) = u16::try_from(vp.cols) else {
+            self.clear_ghostty_search_overlay(index);
+            return Ok(false);
+        };
+        let Ok(rows) = u16::try_from(vp.rows) else {
+            self.clear_ghostty_search_overlay(index);
+            return Ok(false);
+        };
+        if cols == 0 || rows == 0 || frame_dims != Some((vp.cols as usize, vp.rows as usize)) {
+            self.clear_ghostty_search_overlay(index);
+            return Ok(false);
+        }
+        let viewport = {
+            let tab = &mut self.tabs[index];
+            tab.engine.search_viewport_spans(cols, rows)?
+        };
+        let selected = {
+            let tab = &mut self.tabs[index];
+            tab.engine.search_selected_span(cols, rows)?
+        };
+        match (viewport, selected) {
+            (
+                crate::ghostty::SearchSnapshot::Fresh(matches),
+                crate::ghostty::SearchSnapshot::Fresh(selected),
+            ) => {
+                let overlay = zet_gpu::renderer::ViewportSearchOverlay {
+                    matches: ghostty_flatten_match_spans(matches),
+                    selected: selected
+                        .map(|spans| ghostty_flatten_match_spans(vec![spans]))
+                        .unwrap_or_default(),
+                };
+                let ui = &mut self.tabs[index].search.ghostty;
+                ui.overlay = Some(overlay);
+                ui.overlay_dims = Some((cols, rows));
+                Ok(true)
+            }
+            _ => {
+                self.clear_ghostty_search_overlay(index);
+                Ok(false)
+            }
+        }
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    fn clear_ghostty_search_overlay(&mut self, index: usize) {
+        let ui = &mut self.tabs[index].search.ghostty;
+        ui.overlay = None;
+        ui.overlay_dims = None;
+    }
+
+    /// Advance the active Ghostty find by at most one bounded turn. Only the
+    /// active open nonempty search can be scheduled; each turn performs at
+    /// most two feed/tick operations and continuation is paced at 16 ms.
+    #[cfg(feature = "ghostty-vt")]
+    fn service_ghostty_search_at(&mut self, now: std::time::Instant) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        if !tab.engine.is_ghostty() {
+            return;
+        }
+        if self.engine_error.is_some() {
+            self.clear_ghostty_search_overlay(self.active);
+            self.tabs[self.active].search.ghostty.next_turn = None;
+            return;
+        }
+        let eligible =
+            tab.search.on && !tab.search.query.is_empty() && tab.search.ghostty.notice.is_none();
+        if !eligible {
+            self.tabs[self.active].search.ghostty.next_turn = None;
+            return;
+        }
+        let Some(deadline) = self.tabs[self.active].search.ghostty.next_turn else {
+            return;
+        };
+        if now < deadline {
+            return;
+        }
+        let active = self.active;
+        self.tabs[active].search.ghostty.next_turn = None;
+        let budget = if self.tabs[active].search.ghostty.first_select_pending {
+            1
+        } else {
+            GHOSTTY_SEARCH_TURN_BUDGET
+        };
+        let result = {
+            let tab = &mut self.tabs[active];
+            tab.engine.search_step(budget)
+        };
+        let mut progress = match result {
+            Ok(Some(progress)) => progress,
+            Ok(None) => return,
+            Err(e) => {
+                self.ghostty_search_fail_active(&e);
+                return;
+            }
+        };
+        self.needs_draw = true;
+        if progress.stale {
+            self.clear_ghostty_search_overlay(active);
+            self.tabs[active].search.ghostty.progress = Some(progress);
+            self.tabs[active].search.ghostty.next_turn = Some(add_ghostty_search_interval(now));
+            return;
+        }
+        if progress.status != crate::ghostty::SearchStatus::Complete {
+            self.clear_ghostty_search_overlay(active);
+            self.tabs[active].search.ghostty.progress = Some(progress);
+            self.tabs[active].search.ghostty.next_turn = Some(add_ghostty_search_interval(now));
+            return;
+        }
+        self.tabs[active].search.ghostty.progress = Some(progress);
+
+        let select_first = self.tabs[active].search.ghostty.first_select_pending;
+        if select_first {
+            self.tabs[active].search.ghostty.first_select_pending = false;
+            if progress.total_matches > 0 {
+                let selected = {
+                    let tab = &mut self.tabs[active];
+                    tab.engine.search_select_next()
+                };
+                match selected {
+                    Ok(selected_index) => {
+                        let refreshed = {
+                            let tab = &mut self.tabs[active];
+                            tab.engine.search_progress()
+                        };
+                        match refreshed {
+                            Ok(Some(mut refreshed)) => {
+                                if refreshed.selected_index.is_none() {
+                                    refreshed.selected_index = selected_index;
+                                }
+                                progress = refreshed;
+                            }
+                            Ok(None) => {
+                                self.ghostty_search_fail_active(&"missing search progress");
+                                return;
+                            }
+                            Err(e) => {
+                                self.ghostty_search_fail_active(&e);
+                                return;
+                            }
+                        }
+                        if progress.stale {
+                            self.clear_ghostty_search_overlay(active);
+                            self.tabs[active].search.ghostty.progress = Some(progress);
+                            self.tabs[active].search.ghostty.next_turn =
+                                Some(add_ghostty_search_interval(now));
+                            return;
+                        }
+                        if progress.status != crate::ghostty::SearchStatus::Complete {
+                            self.clear_ghostty_search_overlay(active);
+                            self.tabs[active].search.ghostty.progress = Some(progress);
+                            self.tabs[active].search.ghostty.next_turn =
+                                Some(add_ghostty_search_interval(now));
+                            return;
+                        }
+                        self.tabs[active].search.ghostty.progress = Some(progress);
+                    }
+                    Err(e) => {
+                        self.ghostty_search_fail_active(&e);
+                        return;
+                    }
+                }
+                self.refresh_active_ghostty_frame();
+                if self.engine_error.is_some() {
+                    self.ghostty_search_fail_active(&"frame refresh failed");
+                    return;
+                }
+            }
+        }
+
+        match self.extract_ghostty_search_overlay(active) {
+            Ok(true) => {
+                self.tabs[active].search.ghostty.next_turn = None;
+            }
+            Ok(false) => {
+                self.tabs[active].search.ghostty.progress = None;
+                self.tabs[active].search.ghostty.next_turn = Some(add_ghostty_search_interval(now));
+            }
+            Err(e) => self.ghostty_search_fail_active(&e),
+        }
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    fn ghostty_search_active_tab_changed(&mut self) {
+        // Background tabs cannot be scheduled; active find state refreshes on
+        // reactivation or after a close switches focus.
+        for index in 0..self.tabs.len() {
+            if self.tabs[index].engine.is_ghostty() {
+                self.ghostty_search_terminal_mutated(index);
+            }
+        }
+        self.needs_draw = true;
+    }
+
+    /// Mutating terminal operations (output, resize, scroll, screen change)
+    /// invalidate cached overlays; only the active eligible search reschedules.
+    #[cfg(feature = "ghostty-vt")]
+    fn ghostty_search_terminal_mutated(&mut self, index: usize) {
+        if index >= self.tabs.len() || !self.tabs[index].engine.is_ghostty() {
+            return;
+        }
+        let active = self.active;
+        let now = std::time::Instant::now();
+        let tab = &mut self.tabs[index];
+        if !tab.search.on {
+            let ui = &mut tab.search.ghostty;
+            ui.overlay = None;
+            ui.overlay_dims = None;
+            ui.progress = None;
+            ui.next_turn = None;
+            return;
+        }
+        let ui = &mut tab.search.ghostty;
+        ui.overlay = None;
+        ui.overlay_dims = None;
+        ui.progress = None;
+        if index == active
+            && !tab.search.query.is_empty()
+            && ui.notice.is_none()
+            && self.engine_error.is_none()
+        {
+            ui.next_turn = Some(add_ghostty_search_interval(now));
+        } else {
+            ui.next_turn = None;
+        }
+    }
+
+    /// Navigate the current Ghostty search result. Only a fresh complete search
+    /// may navigate; stale/incomplete/error states fail closed or wait.
+    #[cfg(feature = "ghostty-vt")]
+    fn ghostty_search_navigate(&mut self, dir: isize, now: std::time::Instant) {
+        let active = self.active;
+        let ready = {
+            let tab = &self.tabs[active];
+            if !tab.engine.is_ghostty()
+                || !tab.search.on
+                || tab.search.query.is_empty()
+                || tab.search.ghostty.notice.is_some()
+            {
+                false
+            } else {
+                tab.search.ghostty.progress.is_some_and(|progress| {
+                    !progress.stale
+                        && progress.status == crate::ghostty::SearchStatus::Complete
+                        && progress.total_matches > 0
+                })
+            }
+        };
+        if !ready {
+            return;
+        }
+        let result = {
+            let tab = &mut self.tabs[active];
+            if dir >= 0 {
+                tab.engine.search_select_next()
+            } else {
+                tab.engine.search_select_prev()
+            }
+        };
+        match result {
+            Ok(selected_index) => {
+                let refreshed = {
+                    let tab = &mut self.tabs[active];
+                    tab.engine.search_progress()
+                };
+                let mut progress = match refreshed {
+                    Ok(Some(progress)) => progress,
+                    Ok(None) => {
+                        self.ghostty_search_fail_active(&"missing search progress");
+                        return;
+                    }
+                    Err(e) => {
+                        self.ghostty_search_fail_active(&e);
+                        return;
+                    }
+                };
+                if progress.selected_index.is_none() {
+                    progress.selected_index = selected_index;
+                }
+                self.needs_draw = true;
+                if progress.stale || progress.status != crate::ghostty::SearchStatus::Complete {
+                    self.clear_ghostty_search_overlay(active);
+                    self.tabs[active].search.ghostty.progress = Some(progress);
+                    self.tabs[active].search.ghostty.next_turn =
+                        Some(add_ghostty_search_interval(now));
+                    self.refresh_active_ghostty_frame();
+                    if self.engine_error.is_some() {
+                        self.ghostty_search_fail_active(&"frame refresh failed");
+                    }
+                    return;
+                }
+                self.tabs[active].search.ghostty.progress = Some(progress);
+                // Navigation may have scrolled the authoritative viewport;
+                // refresh the frame before extracting viewport spans.
+                self.refresh_active_ghostty_frame();
+                if self.engine_error.is_some() {
+                    self.ghostty_search_fail_active(&"frame refresh failed");
+                    return;
+                }
+                match self.extract_ghostty_search_overlay(active) {
+                    Ok(true) => {
+                        self.tabs[active].search.ghostty.next_turn = None;
+                    }
+                    Ok(false) => {
+                        self.tabs[active].search.ghostty.overlay = None;
+                        self.tabs[active].search.ghostty.overlay_dims = None;
+                        self.tabs[active].search.ghostty.progress = Some(progress);
+                        self.tabs[active].search.ghostty.next_turn =
+                            Some(add_ghostty_search_interval(now));
+                    }
+                    Err(e) => self.ghostty_search_fail_active(&e),
+                }
+            }
+            Err(e) => self.ghostty_search_fail_active(&e),
         }
     }
 
@@ -1092,8 +1974,56 @@ impl App {
         zet_gpu::renderer::viewport_hit_test(x, y, gpu_vp, cw, ch, 0)
     }
 
+    #[cfg(feature = "ghostty-vt")]
+    fn copy_ghostty_selection(&mut self) {
+        let input = self.current_text().unwrap_or_default();
+        let text = {
+            let tab = &mut self.tabs[self.active];
+            match tab.engine.copy_selection_text() {
+                Ok(Some(text)) if !text.is_empty() => text,
+                Ok(_) => return,
+                Err(e) => {
+                    self.tabs[self.active]
+                        .ghost
+                        .notify(input, format!("(copy failed: {e})"));
+                    return;
+                }
+            }
+        };
+        let lines = text.lines().count().max(1);
+        let word = if lines == 1 { "line" } else { "lines" };
+        match clipboard_set_text(&text) {
+            Ok(()) => {
+                self.tabs[self.active].ghost.notify(
+                    input,
+                    format!("(copied {lines} line{})", if lines == 1 { "" } else { "s" }),
+                );
+                std::thread::spawn(move || {
+                    let _ = notify_rust::Notification::new()
+                        .summary("Copied to clipboard")
+                        .body(&format!("{lines} {word} from ZET"))
+                        .show();
+                });
+            }
+            Err(e) => {
+                self.tabs[self.active]
+                    .ghost
+                    .notify(input, format!("(copy failed: {e})"));
+            }
+        }
+    }
+
     /// Copy the mouse selection to the clipboard (no-op when empty).
     fn copy_selection(&mut self) {
+        // In Ghostty mode only the native terminal-owned selection is readable.
+        // Drop stale observer state and never fall back to observer text.
+        if self.tabs[self.active].engine.is_ghostty() {
+            #[cfg(feature = "ghostty-vt")]
+            self.copy_ghostty_selection();
+            self.tabs[self.active].selection = None;
+            self.tabs[self.active].selecting = false;
+            return;
+        }
         let Some(sel) = &self.tabs[self.active].selection else {
             return;
         };
@@ -1102,7 +2032,7 @@ impl App {
             return;
         }
         let input = self.current_text().unwrap_or_default();
-        match arboard::Clipboard::new().and_then(|mut clip| clip.set_text(text)) {
+        match clipboard_set_text(&text) {
             Ok(()) => {
                 let (s, e) = sel.normalized();
                 let lines = e.row - s.row + 1;
@@ -1148,17 +2078,71 @@ impl App {
         if text.is_empty() {
             return;
         }
-        let bracketed = self.tabs[self.active].term.bracketed_paste();
+        #[cfg(feature = "ghostty-vt")]
+        let bytes = {
+            let tab = &self.tabs[self.active];
+            match tab.engine.try_paste(&text, &tab.term) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => {
+                    self.tabs[self.active].ghost.notify(
+                        input,
+                        "multiline paste is disabled in Ghostty mode until authoritative bracketed-paste state is available".to_string(),
+                    );
+                    return;
+                }
+                Err(e) => {
+                    self.tabs[self.active]
+                        .ghost
+                        .notify(input, format!("(paste failed: {e})"));
+                    return;
+                }
+            }
+        };
+        #[cfg(not(feature = "ghostty-vt"))]
+        let bytes = {
+            let tab = &self.tabs[self.active];
+            zet_gpu::input::paste_wrapped(&text, tab.term.bracketed_paste())
+        };
         if let Some(s) = &mut self.tabs[self.active].session {
-            let _ = s.write_all(&zet_gpu::input::paste_wrapped(&text, bracketed));
+            if let Err(e) = s.write_all(&bytes) {
+                self.tabs[self.active]
+                    .ghost
+                    .notify(input, format!("(paste failed: {e})"));
+            }
         }
     }
 
     /// Highlight the whole buffer (scrollback + grid) for copying.
     /// Follow with Ctrl+Shift+C or right-click to copy it.
     fn select_all(&mut self) {
-        // Alt screen owns its grid: no scrollback above it.
-        let total = if self.tabs[self.active].term.alt_active() {
+        #[cfg(feature = "ghostty-vt")]
+        if self.tabs[self.active].engine.is_ghostty() {
+            self.tabs[self.active].selection = None;
+            self.tabs[self.active].selecting = false;
+            let result = {
+                let tab = &mut self.tabs[self.active];
+                tab.engine.select_all()
+            };
+            match result {
+                Ok(()) => self.refresh_active_ghostty_frame(),
+                Err(e) => eprintln!("zet: ghostty select-all failed: {e}"),
+            }
+            self.needs_draw = true;
+            return;
+        }
+        // Alt screen owns its grid: no scrollback above it. An unknown
+        // authoritative query fails closed instead of assuming primary.
+        let alt = {
+            let tab = &self.tabs[self.active];
+            match tab.engine.alt_active(&tab.term) {
+                Ok(alt) => alt,
+                Err(e) => {
+                    eprintln!("zet: ghostty alternate-screen query failed: {e}");
+                    return;
+                }
+            }
+        };
+        let total = if alt {
             self.rows
         } else {
             self.tabs[self.active].term.scrollback_len() + self.rows
@@ -2109,11 +3093,43 @@ impl App {
         );
         let (cols, rows) = (cols as usize, rows as usize);
         self.welcome.release_placement();
+        let mut engine_error = None;
         for tab in &mut self.tabs {
             tab.term.resize(cols, rows);
+            // The authoritative engine resizes too. A refusal is a runtime
+            // failure of that engine, never a silent switch to zet-term.
+            let engine_cols = cols.min(u16::MAX as usize) as u16;
+            let engine_rows = rows.min(u16::MAX as usize) as u16;
+            if let Err(e) = tab.engine.resize(engine_cols, engine_rows) {
+                engine_error.get_or_insert(e.to_string());
+            }
             if let Some(s) = &tab.session {
                 let _ = s.resize(cols.min(32767) as u16, rows.min(32767) as u16);
             }
+        }
+        if let Some(err) = engine_error {
+            self.engine_error.get_or_insert(err);
+        }
+        #[cfg(feature = "ghostty-vt")]
+        for index in 0..self.tabs.len() {
+            if self.tabs[index].engine.is_ghostty() {
+                self.ghostty_search_terminal_mutated(index);
+            }
+        }
+    }
+
+    /// Paint the explicit engine-failure surface over the terminal viewport.
+    ///
+    /// Nothing else is drawn there: the grid behind it belongs to a different
+    /// engine, and presenting it would misreport which engine is live.
+    fn draw_engine_error(r: &mut Renderer, vp: zet_gpu::renderer::Viewport, message: &str) {
+        r.draw_fill(vp, zet_gpu::renderer::RAIL_BG);
+        let ink = zet_gpu::quad::Rgba::rgb(1.0, 0.45, 0.45);
+        for (i, line) in engine_error_lines(message, vp.cols).into_iter().enumerate() {
+            if i as u32 >= vp.rows {
+                break;
+            }
+            r.draw_text_row(vp, i as u32, 0, &line, ink);
         }
     }
 
@@ -2317,7 +3333,13 @@ impl App {
                 self.cols,
                 self.tabs.len(),
             ) {
+                #[cfg(feature = "ghostty-vt")]
+                let previous = self.active;
                 self.active = seg;
+                #[cfg(feature = "ghostty-vt")]
+                if previous != self.active {
+                    self.ghostty_search_active_tab_changed();
+                }
                 self.rail_sel = seg;
                 self.inspector_cache.mark_dirty();
                 self.inspector_sel = None;
@@ -2501,6 +3523,43 @@ impl App {
             cols: vp.cols,
             rows: vp.rows,
         };
+        #[cfg(feature = "ghostty-vt")]
+        if self.tabs[self.active].engine.is_ghostty() {
+            let Some(geometry) = self.terminal_mouse_geometry() else {
+                return;
+            };
+            if geometry.local_point(x, y).is_none() {
+                self.tabs[self.active].selecting = false;
+                self.tabs[self.active].selection = None;
+                let result = self.tabs[self.active].engine.clear_selection();
+                match result {
+                    Ok(()) => self.refresh_active_ghostty_frame(),
+                    Err(e) => eprintln!("zet: ghostty selection clear failed: {e}"),
+                }
+                return;
+            }
+            self.focus = Focus::Terminal;
+            self.tabs[self.active].selection = None;
+            let result = {
+                let tab = &mut self.tabs[self.active];
+                tab.engine.begin_selection(x, y, geometry)
+            };
+            match result {
+                Ok(true) => {
+                    self.tabs[self.active].selecting = true;
+                    self.refresh_active_ghostty_frame();
+                }
+                Ok(false) => {
+                    self.tabs[self.active].selecting = false;
+                    self.refresh_active_ghostty_frame();
+                }
+                Err(e) => {
+                    self.tabs[self.active].selecting = false;
+                    eprintln!("zet: ghostty selection failed: {e}");
+                }
+            }
+            return;
+        }
         if let Some(cell) = zet_gpu::renderer::viewport_hit_test(
             x,
             y,
@@ -5272,9 +6331,25 @@ impl App {
         let Some(wake) = self.wake.clone() else {
             return;
         };
-        self.tabs
-            .push(Tab::spawn(&self.prog, self.hook.clone(), wake));
+        // Same engine as the tabs already open; a tab never downgrades to a
+        // different engine than the one this session resolved.
+        let kind = self
+            .tabs
+            .first()
+            .map(|tab| tab.engine.kind())
+            .unwrap_or(EngineKind::ZetTerm);
+        let tab = match Tab::spawn(&self.prog, self.hook.clone(), wake, kind) {
+            Ok(tab) => tab,
+            Err(e) => {
+                eprintln!("zet: {e}");
+                self.engine_error.get_or_insert(e.to_string());
+                return;
+            }
+        };
+        self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
+        #[cfg(feature = "ghostty-vt")]
+        self.ghostty_search_active_tab_changed();
         self.rail_sel = self.active;
         self.inspector_cache.mark_dirty();
         self.inspector_sel = None;
@@ -5391,6 +6466,11 @@ impl App {
             return;
         }
         self.finalize_tab_for_closure(self.active);
+        self.remove_active_tab();
+    }
+
+    /// Remove the already-finalized active tab and focus the neighbor.
+    fn remove_active_tab(&mut self) {
         let tab = self.tabs.remove(self.active);
         drop(tab);
         self.active = self.active.min(self.tabs.len() - 1);
@@ -5404,6 +6484,8 @@ impl App {
         self.inspector_expanded_id = None;
         // Bar may vanish: remaining grids grow back.
         self.fit_all();
+        #[cfg(feature = "ghostty-vt")]
+        self.ghostty_search_active_tab_changed();
         self.needs_draw = true;
         self.retitle();
     }
@@ -5413,8 +6495,14 @@ impl App {
         if self.tabs.len() <= 1 {
             return;
         }
+        #[cfg(feature = "ghostty-vt")]
+        let previous = self.active;
         let n = self.tabs.len() as isize;
         self.active = (self.active as isize + dir).rem_euclid(n) as usize;
+        #[cfg(feature = "ghostty-vt")]
+        if previous != self.active {
+            self.ghostty_search_active_tab_changed();
+        }
         self.rail_sel = self.active;
         self.inspector_cache.mark_dirty();
         self.inspector_sel = None;
@@ -5760,11 +6848,39 @@ impl App {
         }
     }
 
+    /// Compatibility entry for callers/tests that only have logical keys.
+    /// The real window event path always calls [`Self::handle_key_event`]
+    /// with winit's physical key, repeat bit and current modifiers.
+    #[cfg(test)]
     pub fn handle_key_parts(
         &mut self,
         logical: winit::keyboard::Key,
         text: Option<&str>,
         pressed: bool,
+        mods: winit::keyboard::ModifiersState,
+        event_loop: Option<&ActiveEventLoop>,
+    ) {
+        self.handle_key_event(
+            winit::keyboard::PhysicalKey::Unidentified(
+                winit::keyboard::NativeKeyCode::Unidentified,
+            ),
+            logical,
+            text,
+            pressed,
+            self.key_repeat,
+            mods,
+            event_loop,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_key_event(
+        &mut self,
+        physical: winit::keyboard::PhysicalKey,
+        logical: winit::keyboard::Key,
+        text: Option<&str>,
+        pressed: bool,
+        repeat: bool,
         mods: winit::keyboard::ModifiersState,
         event_loop: Option<&ActiveEventLoop>,
     ) {
@@ -5816,7 +6932,11 @@ impl App {
         }
         // Typing returns to live (the cursor is there, not in history).
         // Search mode keeps its revealed view (snap would fight it).
-        if pressed && self.focus == Focus::Terminal && !self.tabs[self.active].search.on {
+        if pressed
+            && self.focus == Focus::Terminal
+            && !self.tabs[self.active].search.on
+            && !self.tabs[self.active].engine.is_ghostty()
+        {
             self.tabs[self.active].term.snap_to_bottom();
         }
         if pressed && self.perf_t0.is_some() {
@@ -5999,7 +7119,13 @@ impl App {
                 Key::Named(NamedKey::Enter)
                     if self.focus == Focus::Rail && self.rail_sel < self.tabs.len() =>
                 {
+                    #[cfg(feature = "ghostty-vt")]
+                    let previous = self.active;
                     self.active = self.rail_sel;
+                    #[cfg(feature = "ghostty-vt")]
+                    if previous != self.active {
+                        self.ghostty_search_active_tab_changed();
+                    }
                     self.inspector_cache.mark_dirty();
                     self.clear_inspector_selection();
                     self.focus = Focus::Terminal;
@@ -6035,10 +7161,21 @@ impl App {
                 self.select_all();
                 return;
             }
-            if let Some(bytes) = translate(&logical, text, pressed, &mods) {
-                if bytes == [0x03] {
+            let ghostty_mode = self.tabs[self.active].engine.is_ghostty();
+            if is_busy_emergency_ctrl_c(ghostty_mode, &physical, &logical, pressed, &mods) {
+                if let Some(bytes) = encode_pty_key(
+                    &mut self.tabs[self.active].engine,
+                    &physical,
+                    &logical,
+                    text,
+                    pressed,
+                    repeat,
+                    &mods,
+                ) {
                     if let Some(s) = &mut self.tabs[self.active].session {
-                        let _ = s.write_all(&bytes);
+                        if let Err(e) = s.write_all(&bytes) {
+                            eprintln!("zet: PTY input write failed: {e}");
+                        }
                     }
                 }
             }
@@ -6087,12 +7224,45 @@ impl App {
         }
         // Scrollback find: typing goes to the query, never the PTY.
         if is_search(&logical, pressed, &mods) && !self.tabs[self.active].search.on {
+            #[cfg(feature = "ghostty-vt")]
+            if self.tabs[self.active].engine.is_ghostty() {
+                self.ghostty_search_enter();
+                return;
+            }
             self.tabs[self.active].search.on = true;
             self.tabs[self.active].search.query.clear();
             self.research();
             return;
         }
         if self.tabs[self.active].search.on {
+            #[cfg(feature = "ghostty-vt")]
+            if self.tabs[self.active].engine.is_ghostty() {
+                if !pressed {
+                    return;
+                }
+                let shift = mods.contains(ModifiersState::SHIFT);
+                match &logical {
+                    Key::Named(NamedKey::Escape) => self.search_exit(),
+                    Key::Named(NamedKey::Enter) => {
+                        self.search_step(if shift { -1 } else { 1 });
+                    }
+                    Key::Named(NamedKey::Backspace) => {
+                        let mut proposed = self.tabs[self.active].search.query.clone();
+                        proposed.pop();
+                        self.ghostty_search_apply_query(proposed, std::time::Instant::now());
+                    }
+                    Key::Character(_) if !mods.contains(ModifiersState::CONTROL) => {
+                        if let Some(text) = text {
+                            let mut proposed = self.tabs[self.active].search.query.clone();
+                            proposed.push_str(text);
+                            self.ghostty_search_apply_query(proposed, std::time::Instant::now());
+                        }
+                    }
+                    Key::Character(_) => {}
+                    _ => {}
+                }
+                return;
+            }
             if !pressed {
                 return;
             }
@@ -6242,17 +7412,35 @@ impl App {
         if is_enter && self.tabs[self.active].nl_rx.is_some() {
             return;
         }
-        if let Some(mut bytes) = translate(&logical, text, pressed, &mods) {
+        let ghostty_mode = self.tabs[self.active].engine.is_ghostty();
+        let bytes_opt = encode_pty_key(
+            &mut self.tabs[self.active].engine,
+            &physical,
+            &logical,
+            text,
+            pressed,
+            repeat,
+            &mods,
+        );
+        if let Some(bytes) = bytes_opt {
             // Typing clears the mouse selection.
             if pressed {
                 self.tabs[self.active].selection = None;
+                #[cfg(feature = "ghostty-vt")]
+                if ghostty_mode {
+                    let result = self.tabs[self.active].engine.clear_selection();
+                    if let Err(e) = result {
+                        eprintln!("zet: ghostty selection clear failed: {e}");
+                    }
+                }
             }
-            // Send exactly what the line discipline erases with.
-            if bytes == [0x7f] {
-                bytes = vec![self.tabs[self.active].erase];
-            }
+            // zet-term keeps its line-discipline erase substitution; Ghostty
+            // bytes are the sole encoding authority and are sent unchanged.
+            let bytes = apply_erase_character(ghostty_mode, bytes, self.tabs[self.active].erase);
             if let Some(s) = &mut self.tabs[self.active].session {
-                let _ = s.write_all(&bytes);
+                if let Err(e) = s.write_all(&bytes) {
+                    eprintln!("zet: PTY input write failed: {e}");
+                }
             }
             // Settle-probe stamps (ZET_PERF=1 only): Enter on a
             // non-empty line starts the clock; Ctrl+C voids it
@@ -6268,6 +7456,486 @@ impl App {
                     self.cmd_t0 = None;
                 }
             }
+        }
+    }
+
+    /// Actual terminal viewport pixel geometry from the renderer and layout.
+    #[cfg(feature = "ghostty-vt")]
+    fn terminal_mouse_geometry(&self) -> Option<crate::ghostty::MouseGeometry> {
+        let cell_px = self.renderer.as_ref().map(|r| r.cell_px());
+        #[cfg(test)]
+        let cell_px = cell_px.or(self.test_cell_px);
+        let (cw, ch) = cell_px?;
+        let vp = self.frame_layout().term;
+        crate::ghostty::MouseGeometry::from_cell_viewport(vp.x, vp.y, vp.cols, vp.rows, cw, ch)
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    fn write_mouse_bytes(&mut self, bytes: &[u8]) {
+        if let Some(s) = &mut self.tabs[self.active].session {
+            if let Err(e) = s.write_all(bytes) {
+                eprintln!("zet: PTY mouse write failed: {e}");
+            }
+        }
+    }
+
+    /// Refresh the active tab's Ghostty frame immediately after an explicit
+    /// viewport change. A failed update clears the frame so a stale surface is
+    /// never presented as the successful scroll result.
+    #[cfg(feature = "ghostty-vt")]
+    fn refresh_active_ghostty_frame(&mut self) {
+        if self.engine_error.is_some() {
+            return;
+        }
+        let (frame, background, frame_error) = {
+            let tab = &mut self.tabs[self.active];
+            match tab.engine.frame_rich_with_background() {
+                Ok(Some((frame, background))) => (Some(frame), Some(background), None),
+                Ok(None) => (None, None, None),
+                Err(e) => (None, None, Some(e.to_string())),
+            }
+        };
+        self.tabs[self.active].ghostty_frame = frame;
+        self.tabs[self.active].ghostty_background = background;
+        if let Some(err) = frame_error {
+            self.engine_error.get_or_insert(err);
+        }
+    }
+
+    /// Historical local mouse handling: panel/tab focus, selection, copy.
+    fn handle_local_mouse_input(&mut self, state: ElementState, button: MouseButton) {
+        let ghostty = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|tab| tab.engine.is_ghostty());
+        match (button, state) {
+            // Left-drag selects; click without drag clears.
+            (MouseButton::Left, ElementState::Pressed) => {
+                if ghostty {
+                    // Observer selection is never used in Ghostty mode.
+                    self.tabs[self.active].selection = None;
+                    self.tabs[self.active].selecting = false;
+                }
+                if let Some((x, y)) = self.mouse_px {
+                    let cell_px = self.renderer.as_ref().map(|r| r.cell_px());
+                    #[cfg(all(test, feature = "ghostty-vt"))]
+                    let cell_px = cell_px.or(self.test_cell_px);
+                    let (cw, ch) = cell_px.unwrap_or((1, 1));
+                    self.handle_mouse_click(x, y, cw, ch);
+                }
+            }
+            (MouseButton::Left, ElementState::Released) => {
+                if ghostty {
+                    let was_selecting = self.tabs[self.active].selecting;
+                    self.tabs[self.active].selecting = false;
+                    self.tabs[self.active].selection = None;
+                    #[cfg(feature = "ghostty-vt")]
+                    if was_selecting {
+                        let position = self.mouse_px;
+                        let geometry = self.terminal_mouse_geometry();
+                        let result = {
+                            let tab = &mut self.tabs[self.active];
+                            tab.engine.end_selection(position, geometry)
+                        };
+                        if let Err(e) = result {
+                            eprintln!("zet: ghostty selection release failed: {e}");
+                        } else {
+                            // Select-to-copy: only an active native selection
+                            // reaches the clipboard; click-without-drag has no
+                            // selection after the press cleared it.
+                            self.copy_selection();
+                        }
+                    }
+                    #[cfg(not(feature = "ghostty-vt"))]
+                    let _ = was_selecting;
+                    return;
+                }
+                self.tabs[self.active].selecting = false;
+                if self.tabs[self.active]
+                    .selection
+                    .is_some_and(|s| s.is_empty())
+                {
+                    self.tabs[self.active].selection = None;
+                } else if self.tabs[self.active].selection.is_some() {
+                    // Select-to-copy: a finished drag lands in the
+                    // clipboard with confirmation, no second gesture.
+                    self.copy_selection();
+                }
+            }
+            // Right-click copies the selection (terminal convention).
+            (MouseButton::Right, ElementState::Pressed) => {
+                if ghostty {
+                    self.tabs[self.active].selection = None;
+                    self.copy_selection();
+                    return;
+                }
+                self.copy_selection();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_mouse_input_event(&mut self, state: ElementState, button: MouseButton) {
+        if self.mission_overlay_owns_pointer() {
+            return;
+        }
+        self.needs_draw = true;
+        // Clicking inside the live terminal is interaction: retire the
+        // identity before selection or PTY routing runs.
+        if state == ElementState::Pressed && self.mouse_cell().is_some() {
+            self.welcome.dismiss();
+        }
+        #[cfg(feature = "ghostty-vt")]
+        if self
+            .tabs
+            .get(self.active)
+            .is_some_and(|t| t.engine.is_ghostty())
+        {
+            self.handle_ghostty_mouse_input(state, button);
+            return;
+        }
+        self.handle_local_mouse_input(state, button);
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    fn handle_ghostty_mouse_input(&mut self, state: ElementState, button: MouseButton) {
+        let was_app_button = self.mouse_pressed.contains(&button);
+        if state == ElementState::Released {
+            self.mouse_pressed.retain(|b| *b != button);
+        }
+        let geometry = self.terminal_mouse_geometry();
+        let position = self.mouse_px;
+        let inside = match (geometry, position) {
+            (Some(geometry), Some((x, y))) => geometry.local_point(x, y).is_some(),
+            _ => false,
+        };
+        // ZET chrome (tab bar, rail, inspector, overlay) always owns presses
+        // that begin outside the terminal, even while the app captures the
+        // terminal area. The captured button is cleared on release before any
+        // routing. When the authoritative tracking query succeeds and tracking
+        // remains active, an out-of-viewport captured release is forwarded to
+        // the encoder so the TUI cannot keep a stuck button; protocol bytes
+        // are still emitted only when the active mode/format permits them,
+        // and outside position alone does not suppress a mode-eligible
+        // release. If the tracking query errors or tracking is disabled, the
+        // captured button is cleared without protocol output.
+        if state == ElementState::Pressed && !inside {
+            if !was_app_button {
+                self.handle_local_mouse_input(state, button);
+            }
+            return;
+        }
+        if state == ElementState::Released && !inside && !was_app_button {
+            self.handle_local_mouse_input(state, button);
+            return;
+        }
+        let (Some(geometry), Some((x, y))) = (geometry, position) else {
+            if !was_app_button {
+                self.handle_local_mouse_input(state, button);
+            }
+            return;
+        };
+        let tracking = match self.tabs[self.active].engine.mouse_tracking_active() {
+            Ok(tracking) => tracking,
+            Err(e) => {
+                eprintln!("zet: ghostty mouse mode query failed: {e}");
+                return;
+            }
+        };
+        if !tracking {
+            if !was_app_button {
+                self.handle_local_mouse_input(state, button);
+            }
+            return;
+        }
+        if state == ElementState::Pressed {
+            if !self.mouse_pressed.contains(&button) {
+                self.mouse_pressed.push(button);
+            }
+            if button == MouseButton::Left {
+                self.focus = Focus::Terminal;
+                self.needs_draw = true;
+            }
+        }
+        let action = match state {
+            ElementState::Pressed => crate::ghostty::MouseAction::Press,
+            ElementState::Released => crate::ghostty::MouseAction::Release,
+        };
+        let any_button_pressed = !self.mouse_pressed.is_empty();
+        let mapped = ghostty_mouse_button(button);
+        let mods = self.mods;
+        let result = self.tabs[self.active]
+            .engine
+            .encode_mouse(crate::ghostty::MouseInput {
+                action,
+                button: Some(mapped),
+                mods,
+                x,
+                y,
+                geometry,
+                any_button_pressed,
+            });
+        match result {
+            Ok(Some(bytes)) if !bytes.is_empty() => self.write_mouse_bytes(&bytes),
+            Ok(_) => {}
+            Err(e) => eprintln!("zet: ghostty mouse encode error: {e}"),
+        }
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    fn handle_ghostty_cursor_moved(&mut self) {
+        let Some((x, y)) = self.mouse_px else {
+            return;
+        };
+        let Some(geometry) = self.terminal_mouse_geometry() else {
+            return;
+        };
+        let tracking = match self.tabs[self.active].engine.mouse_tracking_active() {
+            Ok(tracking) => tracking,
+            Err(e) => {
+                eprintln!("zet: ghostty mouse mode query failed: {e}");
+                return;
+            }
+        };
+        if !tracking {
+            // Observer selection is never extended in Ghostty mode. A local
+            // drag (press routed to ZET because the app did not own it)
+            // updates only the terminal-owned Ghostty selection.
+            self.tabs[self.active].selection = None;
+            if self.tabs[self.active].selecting {
+                let result = {
+                    let tab = &mut self.tabs[self.active];
+                    tab.engine.update_selection(x, y, geometry)
+                };
+                match result {
+                    Ok(()) => self.refresh_active_ghostty_frame(),
+                    Err(e) => {
+                        self.tabs[self.active].selecting = false;
+                        eprintln!("zet: ghostty selection update failed: {e}");
+                    }
+                }
+            }
+            return;
+        }
+        // Pass out-of-viewport coordinates to the pinned encoder so captured
+        // drags keep reporting on motion-capable modes; the encoder drops
+        // out-of-viewport motion when no button is held.
+        let button = self
+            .mouse_pressed
+            .first()
+            .copied()
+            .map(ghostty_mouse_button);
+        let any_button_pressed = !self.mouse_pressed.is_empty();
+        let mods = self.mods;
+        let result = self.tabs[self.active]
+            .engine
+            .encode_mouse(crate::ghostty::MouseInput {
+                action: crate::ghostty::MouseAction::Motion,
+                button,
+                mods,
+                x,
+                y,
+                geometry,
+                any_button_pressed,
+            });
+        match result {
+            Ok(Some(bytes)) if !bytes.is_empty() => self.write_mouse_bytes(&bytes),
+            Ok(_) => {}
+            Err(e) => eprintln!("zet: ghostty mouse encode error: {e}"),
+        }
+    }
+
+    fn handle_cursor_moved_event(&mut self, position: winit::dpi::PhysicalPosition<f64>) {
+        if self.mission_overlay_owns_pointer() {
+            return;
+        }
+        let previous = self.mouse_px;
+        self.mouse_px = Some((position.x, position.y));
+        if previous != self.mouse_px {
+            self.needs_draw = true;
+        }
+        #[cfg(feature = "ghostty-vt")]
+        if self
+            .tabs
+            .get(self.active)
+            .is_some_and(|t| t.engine.is_ghostty())
+        {
+            self.handle_ghostty_cursor_moved();
+            return;
+        }
+        if self.tabs[self.active].selecting {
+            if let Some(cell) = self.mouse_cell() {
+                if let Some(sel) = &mut self.tabs[self.active].selection {
+                    sel.active = zet_gpu::selection::CellPos {
+                        col: cell.col,
+                        row: cell.row,
+                    };
+                    self.needs_draw = true;
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    fn handle_ghostty_mouse_wheel(&mut self, lines: isize) {
+        if lines == 0 {
+            return;
+        }
+        let Some((x, y)) = self.mouse_px else {
+            return;
+        };
+        let Some(geometry) = self.terminal_mouse_geometry() else {
+            return;
+        };
+        if geometry.local_point(x, y).is_none() {
+            return;
+        }
+        let tracking = match self.tabs[self.active].engine.mouse_tracking_active() {
+            Ok(tracking) => tracking,
+            Err(e) => {
+                eprintln!("zet: ghostty mouse mode query failed: {e}");
+                return;
+            }
+        };
+        if !tracking {
+            let alt = {
+                let tab = &self.tabs[self.active];
+                match tab.engine.alt_active(&tab.term) {
+                    Ok(alt) => alt,
+                    Err(e) => {
+                        eprintln!("zet: ghostty alternate-screen query failed: {e}");
+                        return;
+                    }
+                }
+            };
+            // Non-tracking wheel clears selection on both screens before any
+            // return or scroll.
+            self.tabs[self.active].selection = None;
+            self.tabs[self.active].selecting = false;
+            let result = self.tabs[self.active].engine.clear_selection();
+            if let Err(e) = result {
+                eprintln!("zet: ghostty selection clear failed: {e}");
+                return;
+            }
+            if alt {
+                // The alternate screen has no scrollback: fail closed rather
+                // than scrolling Ghostty history or the passive observer.
+                self.refresh_active_ghostty_frame();
+                return;
+            }
+            let delta = ghostty_scroll_delta(lines);
+            match self.tabs[self.active].engine.scroll_viewport(delta) {
+                Ok(()) => {
+                    #[cfg(feature = "ghostty-vt")]
+                    self.ghostty_search_terminal_mutated(self.active);
+                    self.refresh_active_ghostty_frame();
+                }
+                Err(e) => eprintln!("zet: ghostty viewport scroll failed: {e}"),
+            }
+            return;
+        }
+        let count = lines.saturating_abs().min(10) as usize;
+        let button = if lines > 0 {
+            crate::ghostty::MouseButton::Four
+        } else {
+            crate::ghostty::MouseButton::Five
+        };
+        let mods = self.mods;
+        let any_button_pressed = !self.mouse_pressed.is_empty();
+        let mut out = Vec::new();
+        for _ in 0..count {
+            match self.tabs[self.active]
+                .engine
+                .encode_mouse(crate::ghostty::MouseInput {
+                    action: crate::ghostty::MouseAction::Press,
+                    button: Some(button),
+                    mods,
+                    x,
+                    y,
+                    geometry,
+                    any_button_pressed,
+                }) {
+                Ok(Some(bytes)) => out.extend_from_slice(&bytes),
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("zet: ghostty mouse encode error: {e}");
+                    return;
+                }
+            }
+        }
+        if !out.is_empty() {
+            self.write_mouse_bytes(&out);
+        }
+    }
+
+    fn handle_mouse_wheel_event(&mut self, delta: MouseScrollDelta) {
+        if self.mission_overlay_owns_pointer() {
+            return;
+        }
+        self.needs_draw = true;
+        // Wheel interaction over the terminal retires the identity
+        // before scrollback or mouse protocol handling changes the
+        // view underneath it.
+        if self.terminal_mouse_cell().is_some() {
+            self.welcome.dismiss();
+        }
+        // Wheel notch: 3 lines (LineDelta) or ~1 line per 20px.
+        let lines = match delta {
+            MouseScrollDelta::LineDelta(_, y) => (y * 3.0).round() as isize,
+            MouseScrollDelta::PixelDelta(p) => (p.y / 20.0).round() as isize,
+        };
+        #[cfg(feature = "ghostty-vt")]
+        if self
+            .tabs
+            .get(self.active)
+            .is_some_and(|t| t.engine.is_ghostty())
+        {
+            self.handle_ghostty_mouse_wheel(lines);
+            return;
+        }
+        let action = {
+            let tab = &self.tabs[self.active];
+            match tab.engine.mouse_state(&tab.term) {
+                Some((mouse_mode, mouse_sgr, alt_active)) => mouse_report::wheel_action(
+                    mouse_mode,
+                    mouse_sgr,
+                    alt_active,
+                    lines,
+                    self.terminal_mouse_cell(),
+                ),
+                // Ghostty mode never reaches this legacy tuple path.
+                None => mouse_report::WheelAction::Scroll(lines),
+            }
+        };
+        match action {
+            mouse_report::WheelAction::Report(events) => {
+                if let Some(s) = &mut self.tabs[self.active].session {
+                    for bytes in events {
+                        let _ = s.write_all(&bytes);
+                    }
+                }
+            }
+            mouse_report::WheelAction::AltArrows { up, count } => {
+                if let Some(s) = &mut self.tabs[self.active].session {
+                    let seq: &[u8] = if up { b"\x1b[A" } else { b"\x1b[B" };
+                    for _ in 0..count {
+                        let _ = s.write_all(seq);
+                    }
+                }
+            }
+            mouse_report::WheelAction::Scroll(lines) => {
+                // Scrollback selection belongs to the previous view.
+                self.tabs[self.active].selection = None;
+                self.tabs[self.active].selecting = false;
+                if lines > 0 {
+                    self.tabs[self.active].term.scroll_view_up(lines as usize);
+                } else {
+                    self.tabs[self.active]
+                        .term
+                        .scroll_view_down(lines.saturating_abs() as usize);
+                }
+            }
+            mouse_report::WheelAction::Ignore => {}
         }
     }
 }
@@ -6364,14 +8032,23 @@ impl ApplicationHandler for App {
                 self.start_agent(goal, None);
             }
         }
+        let now = std::time::Instant::now();
+        #[cfg(feature = "ghostty-vt")]
+        self.service_ghostty_search_at(now);
         // Requesting unconditionally here would keep a redraw permanently
         // pending and the loop would never sleep — the original spin.
-        if self.needs_draw || std::time::Instant::now() >= self.last_frame + FRAME {
+        if self.needs_draw || now >= self.last_frame + FRAME {
             if let Some(w) = &self.window {
                 w.request_redraw();
             }
         }
-        event_loop.set_control_flow(ControlFlow::WaitUntil(self.last_frame + FRAME));
+        let wake = self.last_frame + FRAME;
+        #[cfg(feature = "ghostty-vt")]
+        let wake = match self.ghostty_search_deadline() {
+            Some(deadline) => wake.min(deadline),
+            None => wake,
+        };
+        event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
     }
 
     /// Safety net for any winit shutdown path not named above. Explicit
@@ -6395,10 +8072,13 @@ impl ApplicationHandler for App {
                 self.mods = m.state();
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                self.handle_key_parts(
+                self.key_repeat = event.repeat;
+                self.handle_key_event(
+                    event.physical_key,
                     event.logical_key.clone(),
                     event.text.as_deref(),
                     event.state == ElementState::Pressed,
+                    event.repeat,
                     self.mods,
                     Some(event_loop),
                 );
@@ -6430,9 +8110,9 @@ impl ApplicationHandler for App {
                 }
                 // Drag-select autoscroll: holding the mouse past the
                 // top/bottom edge walks the view each frame so the
-                // selection reaches off-screen text. needs_draw only
-                // when something moved, or the loop would spin.
-                if self.tabs[self.active].selecting {
+                // selection reaches off-screen text. Ghostty mode has no
+                // authoritative selection yet, so never scroll its observer.
+                if self.tabs[self.active].selecting && !self.tabs[self.active].engine.is_ghostty() {
                     if let (Some((_, my)), Some(r)) = (self.mouse_px, self.renderer.as_ref()) {
                         let (_, ch) = r.cell_px();
                         let view_h = self.rows as f64 * ch.max(1) as f64;
@@ -6469,20 +8149,17 @@ impl ApplicationHandler for App {
                 // bar offset, labels, selection are Copy/owned.
                 let (bar, cols, active) = (self.bar_rows(), self.cols, self.active);
                 let labels = self.tab_labels();
-                let sel = self.tabs[self.active].selection;
+                let sel = if self.tabs[self.active].engine.is_ghostty() {
+                    None
+                } else {
+                    self.tabs[self.active].selection
+                };
                 let ghost = self.tabs[self.active].ghost.visible().map(|g| {
                     let (cx, cy) = self.tabs[self.active].term.cursor();
                     (cx, cy, g.to_string())
                 });
                 // Search hits snapshot (owned; renderer borrows below).
-                let search = if self.tabs[self.active].search.on {
-                    Some((
-                        self.tabs[self.active].search.matches.clone(),
-                        self.tabs[self.active].search.current,
-                    ))
-                } else {
-                    None
-                };
+                let search = self.search_highlights();
                 let rail_cols = self.rail_cols();
                 self.refresh_chrome();
                 self.refresh_inspector();
@@ -6492,6 +8169,14 @@ impl ApplicationHandler for App {
                     y: vp.y,
                     cols: vp.cols,
                     rows: vp.rows,
+                };
+                #[cfg(feature = "ghostty-vt")]
+                let ghostty_search_overlay = self.ghostty_search_render_overlay(gpu_vp);
+                #[cfg(feature = "ghostty-vt")]
+                let search_status = if self.engine_error.is_none() {
+                    self.ghostty_search_status_text()
+                } else {
+                    None
                 };
                 let rail_snapshot = if rail_cols > 0 {
                     self.chrome.snapshot_handle()
@@ -6505,15 +8190,45 @@ impl ApplicationHandler for App {
                 let inspector_snapshot = self.inspector_cache.snapshot_handle();
                 let inspector_output = self.inspector_output.as_deref();
                 let inspector_expanded = self.inspector_expanded();
-                // Plan before borrowing the renderer. The identity only uses
-                // genuinely free rows and retires itself when content or the
-                // cursor reaches its reserved region.
-                let welcome = self
-                    .welcome
-                    .present(&self.tabs[self.active].term, gpu_vp.cols, gpu_vp.rows)
-                    .cloned();
+                // Plan before borrowing the renderer. The identity is planned
+                // from the terminal grid, and in Ghostty mode that grid is only
+                // an observer, so the identity would decorate the wrong
+                // surface; skip it there rather than mislead.
+                let welcome = if self.tabs[self.active].engine.is_ghostty() {
+                    None
+                } else {
+                    self.welcome
+                        .present(&self.tabs[self.active].term, gpu_vp.cols, gpu_vp.rows)
+                        .cloned()
+                };
                 if let (Some(r), Some(_)) = (&mut self.renderer, &self.window) {
-                    r.draw_terminal_in(&self.tabs[self.active].term, gpu_vp, sel);
+                    if let Some(err) = self.engine_error.clone() {
+                        // Explicit failure surface. The legacy grid is never
+                        // painted as if the selected engine were running.
+                        Self::draw_engine_error(r, gpu_vp, &err);
+                    } else {
+                        #[cfg(feature = "ghostty-vt")]
+                        if self.tabs[self.active].engine.is_ghostty() {
+                            match &self.tabs[self.active].ghostty_frame {
+                                Some(frame) => {
+                                    let background = self.tabs[self.active]
+                                        .ghostty_background
+                                        .unwrap_or(zet_gpu::renderer::GHOSTTY_DEFAULT_BG);
+                                    r.draw_ghostty_rich_frame_with_search_and_background(
+                                        frame,
+                                        gpu_vp,
+                                        ghostty_search_overlay.as_ref(),
+                                        background,
+                                    );
+                                }
+                                None => r.draw_fill(gpu_vp, zet_gpu::renderer::RAIL_BG),
+                            }
+                        } else {
+                            r.draw_terminal_in(&self.tabs[self.active].term, gpu_vp, sel);
+                        }
+                        #[cfg(not(feature = "ghostty-vt"))]
+                        r.draw_terminal_in(&self.tabs[self.active].term, gpu_vp, sel);
+                    }
                     if self.focus == Focus::Terminal {
                         let (cw, ch) = r.cell_px();
                         let tx = gpu_vp.x.saturating_mul(cw);
@@ -6679,6 +8394,10 @@ impl ApplicationHandler for App {
                     if let Some((hits, cur)) = &search {
                         r.draw_search(&self.tabs[self.active].term, hits, *cur, gpu_vp);
                     }
+                    #[cfg(feature = "ghostty-vt")]
+                    if let Some(status) = &search_status {
+                        r.draw_search_status(gpu_vp, status);
+                    }
                     if self.perf_t0.is_some() {
                         let render_t0 = std::time::Instant::now();
                         r.render();
@@ -6693,122 +8412,13 @@ impl ApplicationHandler for App {
                 // No re-arm here: about_to_wait drives the heartbeat.
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                if self.mission_overlay_owns_pointer() {
-                    return;
-                }
-                self.needs_draw = true;
-                // Clicking inside the live terminal is interaction: retire
-                // the identity before selection or PTY routing runs.
-                if state == ElementState::Pressed && self.mouse_cell().is_some() {
-                    self.welcome.dismiss();
-                }
-                match (button, state) {
-                    // Left-drag selects; click without drag clears.
-                    (MouseButton::Left, ElementState::Pressed) => {
-                        if let Some((x, y)) = self.mouse_px {
-                            if let Some(r) = &self.renderer {
-                                let (cw, ch) = r.cell_px();
-                                self.handle_mouse_click(x, y, cw, ch);
-                            } else {
-                                self.handle_mouse_click(x, y, 1, 1);
-                            }
-                        }
-                    }
-                    (MouseButton::Left, ElementState::Released) => {
-                        self.tabs[self.active].selecting = false;
-                        if self.tabs[self.active]
-                            .selection
-                            .is_some_and(|s| s.is_empty())
-                        {
-                            self.tabs[self.active].selection = None;
-                        } else if self.tabs[self.active].selection.is_some() {
-                            // Select-to-copy: a finished drag lands in the
-                            // clipboard with confirmation, no second gesture.
-                            self.copy_selection();
-                        }
-                    }
-                    // Right-click copies the selection (terminal convention).
-                    (MouseButton::Right, ElementState::Pressed) => {
-                        self.copy_selection();
-                    }
-                    _ => {}
-                }
+                self.handle_mouse_input_event(state, button);
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if self.mission_overlay_owns_pointer() {
-                    return;
-                }
-                self.needs_draw = true;
-                // Wheel interaction over the terminal retires the identity
-                // before scrollback or mouse protocol handling changes the
-                // view underneath it.
-                if self.terminal_mouse_cell().is_some() {
-                    self.welcome.dismiss();
-                }
-                // Wheel notch: 3 lines (LineDelta) or ~1 line per 20px.
-                let lines = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => (y * 3.0).round() as isize,
-                    MouseScrollDelta::PixelDelta(p) => (p.y / 20.0).round() as isize,
-                };
-                let term = &self.tabs[self.active].term;
-                let action = mouse_report::wheel_action(
-                    term.mouse_mode(),
-                    term.mouse_sgr(),
-                    term.alt_active(),
-                    lines,
-                    self.terminal_mouse_cell(),
-                );
-                match action {
-                    mouse_report::WheelAction::Report(events) => {
-                        if let Some(s) = &mut self.tabs[self.active].session {
-                            for bytes in events {
-                                let _ = s.write_all(&bytes);
-                            }
-                        }
-                    }
-                    mouse_report::WheelAction::AltArrows { up, count } => {
-                        if let Some(s) = &mut self.tabs[self.active].session {
-                            let seq: &[u8] = if up { b"\x1b[A" } else { b"\x1b[B" };
-                            for _ in 0..count {
-                                let _ = s.write_all(seq);
-                            }
-                        }
-                    }
-                    mouse_report::WheelAction::Scroll(lines) => {
-                        // Scrollback selection belongs to the previous view.
-                        self.tabs[self.active].selection = None;
-                        self.tabs[self.active].selecting = false;
-                        if lines > 0 {
-                            self.tabs[self.active].term.scroll_view_up(lines as usize);
-                        } else {
-                            self.tabs[self.active]
-                                .term
-                                .scroll_view_down(lines.saturating_abs() as usize);
-                        }
-                    }
-                    mouse_report::WheelAction::Ignore => {}
-                }
+                self.handle_mouse_wheel_event(delta);
             }
             WindowEvent::CursorMoved { position, .. } => {
-                if self.mission_overlay_owns_pointer() {
-                    return;
-                }
-                let previous = self.mouse_px;
-                self.mouse_px = Some((position.x, position.y));
-                if previous != self.mouse_px {
-                    self.needs_draw = true;
-                }
-                if self.tabs[self.active].selecting {
-                    if let Some(cell) = self.mouse_cell() {
-                        if let Some(sel) = &mut self.tabs[self.active].selection {
-                            sel.active = zet_gpu::selection::CellPos {
-                                col: cell.col,
-                                row: cell.row,
-                            };
-                            self.needs_draw = true;
-                        }
-                    }
-                }
+                self.handle_cursor_moved_event(position);
             }
             _ => {}
         }
@@ -6822,6 +8432,10 @@ impl ApplicationHandler for App {
 /// agent turn as soon as the active tab reaches its first prompt.
 pub fn run(goal: Option<String>) -> std::io::Result<()> {
     zet_gpu::perf_mark("main");
+    // Resolve the live engine once, before anything is spawned: an explicit
+    // request this build cannot honour fails here with a clear message
+    // instead of opening a window under a false engine identity.
+    let engine_kind = crate::terminal_engine::select_from_env().map_err(std::io::Error::other)?;
     let (prog, hook) = shell_program();
     let shell_name = prog.clone();
     // Establish the instrumentation origin before shell/session startup.
@@ -6836,7 +8450,8 @@ pub fn run(goal: Option<String>) -> std::io::Result<()> {
     // Wake the loop the moment PTY bytes land: output renders instantly
     // instead of waiting for the heartbeat.
     let proxy = event_loop.create_proxy();
-    let mut tab = Tab::spawn(&prog, hook.clone(), proxy.clone());
+    let mut tab = Tab::spawn(&prog, hook.clone(), proxy.clone(), engine_kind)
+        .map_err(std::io::Error::other)?;
     tab.term.set_perf_enabled(perf_enabled);
     // Model for plain-language input: explicit ZET_INLINE_SPEC (launch config)
     // wins; else the persisted `zet inline` choice re-read per request;
@@ -6858,6 +8473,7 @@ pub fn run(goal: Option<String>) -> std::io::Result<()> {
         hook: hook.clone(),
         wake: Some(proxy),
         mods: ModifiersState::empty(),
+        key_repeat: false,
         cols: 80,
         rows: 24,
         layout: crate::window::layout::LayoutMode::TerminalFocus.layout(),
@@ -6890,6 +8506,10 @@ pub fn run(goal: Option<String>) -> std::io::Result<()> {
         startup_spec,
         known: zet_pty::KnownCommands::from_env(),
         mouse_px: None,
+        #[cfg(feature = "ghostty-vt")]
+        mouse_pressed: Vec::new(),
+        #[cfg(all(test, feature = "ghostty-vt"))]
+        test_cell_px: None,
         last_frame: std::time::Instant::now(),
         needs_draw: true,
         perf_t0,
@@ -6900,8 +8520,52 @@ pub fn run(goal: Option<String>) -> std::io::Result<()> {
         pending_goal: goal,
         welcome: welcome::WelcomeIdentity::new(welcome::WelcomeIdentity::disabled_from_env()),
         mission: MissionState::open_default(),
+        engine_error: None,
     };
     event_loop.run_app(&mut app).map_err(io_error)
+}
+
+/// Wrap an engine failure into terminal-width lines: a truthful headline
+/// followed by the reason, never truncating the reason away.
+fn engine_error_lines(message: &str, cols: u32) -> Vec<String> {
+    if cols == 0 {
+        return Vec::new();
+    }
+    let width = cols as usize;
+    let mut lines = Vec::new();
+    wrap_into("ZET terminal engine failed", width, &mut lines);
+    wrap_into(message, width, &mut lines);
+    lines
+}
+
+/// Greedy word wrap for plain ASCII diagnostics, hard-splitting a token that
+/// is wider than the line.
+fn wrap_into(text: &str, width: usize, out: &mut Vec<String>) {
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let mut word = word;
+        while word.chars().count() > width {
+            if !line.is_empty() {
+                out.push(std::mem::take(&mut line));
+            }
+            let head: String = word.chars().take(width).collect();
+            let rest = &word[head.len()..];
+            out.push(head);
+            word = rest;
+        }
+        if line.is_empty() {
+            line.push_str(word);
+        } else if line.chars().count() + 1 + word.chars().count() <= width {
+            line.push(' ');
+            line.push_str(word);
+        } else {
+            out.push(std::mem::take(&mut line));
+            line.push_str(word);
+        }
+    }
+    if !line.is_empty() {
+        out.push(line);
+    }
 }
 
 /// winit errors are plain IO failures for us: the window could not be
@@ -6916,6 +8580,40 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use zet_pty::Session;
+
+    /// The engine-failure surface names the engine and keeps the reason on
+    /// screen, wrapped to the terminal width.
+    #[test]
+    fn engine_failure_lines_name_the_engine_and_keep_the_reason() {
+        let lines = super::engine_error_lines(
+            "ghostty engine stopped (ghostty_terminal_resize failed: -2); \
+             zet has no silent fallback to zet-term",
+            80,
+        );
+        assert_eq!(lines[0], "ZET terminal engine failed");
+        let joined = lines[1..].join(" ");
+        assert!(
+            joined.contains("ghostty_terminal_resize failed: -2"),
+            "{joined}"
+        );
+        assert!(
+            lines.iter().all(|line| line.chars().count() <= 80),
+            "{lines:?}"
+        );
+        assert!(lines.iter().all(|line| !line.trim().is_empty()));
+    }
+
+    /// A viewport too small for the text still yields bounded, non-empty
+    /// lines instead of a panic or an unreadable overflow.
+    #[test]
+    fn engine_failure_lines_respect_the_viewport() {
+        assert!(super::engine_error_lines("boom", 0).is_empty());
+        let lines = super::engine_error_lines("averylongunbrokentoken", 5);
+        assert_eq!(lines[0], "ZET");
+        assert_eq!(lines[1], "termi");
+        assert!(lines.iter().any(|line| line == "avery"), "{lines:?}");
+        assert!(lines.iter().all(|line| line.chars().count() <= 5));
+    }
 
     /// A shell like the window's: `env TERM=… <shell> -i`.
     fn spawn_shell() -> Session {
@@ -7019,6 +8717,8 @@ mod tests {
 mod layout_fit_tests {
     use super::App;
     use super::Tab;
+    #[cfg(feature = "ghostty-vt")]
+    use winit::event::{ElementState, MouseButton, MouseScrollDelta};
     use zet_blocks::Store;
 
     fn make_test_tab() -> Tab {
@@ -7054,7 +8754,14 @@ mod layout_fit_tests {
                 query: String::new(),
                 matches: Vec::new(),
                 current: 0,
+                #[cfg(feature = "ghostty-vt")]
+                ghostty: super::GhosttySearchState::default(),
             },
+            engine: super::TerminalEngine::ZetTerm,
+            #[cfg(feature = "ghostty-vt")]
+            ghostty_frame: None,
+            #[cfg(feature = "ghostty-vt")]
+            ghostty_background: None,
         }
     }
 
@@ -7069,6 +8776,7 @@ mod layout_fit_tests {
             hook: None,
             wake: None,
             mods: winit::keyboard::ModifiersState::empty(),
+            key_repeat: false,
             cols,
             rows,
             layout,
@@ -7101,6 +8809,10 @@ mod layout_fit_tests {
             startup_spec: None,
             known: zet_pty::KnownCommands::from_env(),
             mouse_px: None,
+            #[cfg(feature = "ghostty-vt")]
+            mouse_pressed: Vec::new(),
+            #[cfg(all(test, feature = "ghostty-vt"))]
+            test_cell_px: None,
             last_frame: std::time::Instant::now(),
             needs_draw: true,
             perf_t0: None,
@@ -7111,6 +8823,7 @@ mod layout_fit_tests {
             pending_goal: None,
             welcome: super::welcome::WelcomeIdentity::new(false),
             mission: super::MissionState::default(),
+            engine_error: None,
         }
     }
 
@@ -9410,6 +11123,3777 @@ mod layout_fit_tests {
         assert_eq!(app.agent_observations.recorded_delivery_incomplete(), 1);
         drop(tx);
     }
+
+    const PTY_SENTINEL: &[u8] = b"\x1b]9999;ZET-END\x07";
+
+    /// A real PTY whose child echoes raw input back, then exits only after the
+    /// test sends `PTY_SENTINEL`. Capturing the reader to EOF proves the exact
+    /// complete byte stream (no unobserved trailing writes).
+    struct PtyProbe {
+        output: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        reader: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl PtyProbe {
+        fn spawn() -> (zet_pty::Session, Self) {
+            let mut session = zet_pty::Session::spawn(
+                "sh",
+                &["-c", "stty raw -echo; printf READY; exec cat"],
+                80,
+                24,
+            )
+            .unwrap();
+            let mut reader = session.clone_reader().unwrap();
+            let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink = std::sync::Arc::clone(&output);
+            let handle = std::thread::spawn(move || {
+                let mut buf = [0u8; 256];
+                loop {
+                    match std::io::Read::read(&mut *reader, &mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => sink.lock().unwrap().extend_from_slice(&buf[..n]),
+                    }
+                }
+            });
+            let start = std::time::Instant::now();
+            loop {
+                if output.lock().unwrap().starts_with(b"READY") {
+                    break;
+                }
+                if start.elapsed() > std::time::Duration::from_secs(3) {
+                    session.shutdown();
+                    let _ = handle.join();
+                    panic!(
+                        "capture shell did not become ready: {:?}",
+                        output.lock().unwrap()
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            (
+                session,
+                Self {
+                    output,
+                    reader: Some(handle),
+                },
+            )
+        }
+
+        fn finish(mut self, session: &mut zet_pty::Session) -> Vec<u8> {
+            session.write_all(PTY_SENTINEL).unwrap();
+            let start = std::time::Instant::now();
+            loop {
+                let echoed = {
+                    let out = self.output.lock().unwrap();
+                    out.windows(PTY_SENTINEL.len()).any(|w| w == PTY_SENTINEL)
+                };
+                if echoed {
+                    break;
+                }
+                if start.elapsed() > std::time::Duration::from_secs(3) {
+                    session.shutdown();
+                    if let Some(h) = self.reader.take() {
+                        let _ = h.join();
+                    }
+                    panic!(
+                        "PTY sentinel was not echoed: {:?}",
+                        self.output.lock().unwrap()
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            session.shutdown();
+            if let Some(h) = self.reader.take() {
+                h.join().unwrap();
+            }
+            let out = self.output.lock().unwrap().clone();
+            let rest = out
+                .strip_prefix(b"READY")
+                .unwrap_or_else(|| panic!("capture missing READY: {out:?}"));
+            rest.strip_suffix(PTY_SENTINEL)
+                .unwrap_or_else(|| panic!("capture missing sentinel suffix: {out:?}"))
+                .to_vec()
+        }
+    }
+
+    fn busy_app_with_pty(engine: super::TerminalEngine, session: zet_pty::Session) -> App {
+        let mut app = make_test_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+        );
+        let mut tab = make_test_tab();
+        tab.session = Some(session);
+        tab.engine = engine;
+        tab.agent_busy = true;
+        app.tabs = vec![tab];
+        app.active = 0;
+        app.focus = super::Focus::Terminal;
+        app
+    }
+
+    fn send_busy_ctrl_c(app: &mut App) {
+        app.handle_key_event(
+            winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyC),
+            winit::keyboard::Key::Character("c".into()),
+            Some("c"),
+            true,
+            false,
+            winit::keyboard::ModifiersState::CONTROL,
+            None,
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    fn ghostty_kitty_engine() -> super::TerminalEngine {
+        let mut engine = super::TerminalEngine::init(super::EngineKind::Ghostty).unwrap();
+        let mut observer = zet_term::Terminal::new(80, 24);
+        engine.feed(b"\x1b[>3u", &mut observer).unwrap();
+        engine
+    }
+
+    #[test]
+    fn busy_legacy_ctrl_c_writes_exact_etx_once_to_real_pty() {
+        let engine = super::TerminalEngine::init(super::EngineKind::ZetTerm).unwrap();
+        let (session, probe) = PtyProbe::spawn();
+        let mut app = busy_app_with_pty(engine, session);
+
+        send_busy_ctrl_c(&mut app);
+
+        let mut session = app.tabs[0].session.take().unwrap();
+        let captured = probe.finish(&mut session);
+        assert_eq!(
+            captured,
+            vec![0x03],
+            "legacy Ctrl+C must keep sending one exact ETX byte"
+        );
+    }
+
+    #[test]
+    fn busy_legacy_blocked_keys_write_no_bytes_to_real_pty() {
+        use winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey};
+
+        let engine = super::TerminalEngine::init(super::EngineKind::ZetTerm).unwrap();
+        let (session, probe) = PtyProbe::spawn();
+        let mut app = busy_app_with_pty(engine, session);
+        let control = ModifiersState::CONTROL;
+        let control_shift = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        let control_alt = ModifiersState::CONTROL | ModifiersState::ALT;
+        let control_super = ModifiersState::CONTROL | ModifiersState::SUPER;
+        let key_c = PhysicalKey::Code(KeyCode::KeyC);
+        let logical_c = || Key::Character("c".into());
+        let logical_a = || Key::Character("a".into());
+
+        app.handle_key_event(
+            key_c,
+            logical_c(),
+            Some("c"),
+            true,
+            false,
+            control_shift,
+            None,
+        );
+        app.handle_key_event(
+            key_c,
+            logical_c(),
+            Some("c"),
+            true,
+            false,
+            control_alt,
+            None,
+        );
+        app.handle_key_event(
+            key_c,
+            logical_c(),
+            Some("c"),
+            true,
+            false,
+            control_super,
+            None,
+        );
+        app.handle_key_event(key_c, logical_c(), Some("c"), false, false, control, None);
+        app.handle_key_event(key_c, logical_a(), Some("a"), true, false, control, None);
+        app.handle_key_event(
+            key_c,
+            logical_c(),
+            Some("c"),
+            true,
+            false,
+            ModifiersState::empty(),
+            None,
+        );
+
+        let mut session = app.tabs[0].session.take().unwrap();
+        let captured = probe.finish(&mut session);
+        assert!(
+            captured.is_empty(),
+            "legacy busy blocked keys must write no PTY bytes: {captured:?}"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn busy_ghostty_kitty_ctrl_c_writes_observed_encoding_unchanged_to_real_pty() {
+        use winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey};
+
+        let mut observed_engine = ghostty_kitty_engine();
+        let observed = super::encode_pty_key(
+            &mut observed_engine,
+            &PhysicalKey::Code(KeyCode::KeyC),
+            &Key::Character("c".into()),
+            Some("c"),
+            true,
+            false,
+            &ModifiersState::CONTROL,
+        )
+        .expect("pinned Kitty-mode Ctrl+C must produce an encoding");
+        assert!(
+            !observed.is_empty(),
+            "pinned Kitty-mode Ctrl+C encoding must not be empty"
+        );
+        assert_ne!(
+            observed,
+            vec![0x03],
+            "this test requires the pinned non-ETX Kitty encoding: {observed:?}"
+        );
+
+        let (session, probe) = PtyProbe::spawn();
+        let mut app = busy_app_with_pty(ghostty_kitty_engine(), session);
+        send_busy_ctrl_c(&mut app);
+
+        let mut session = app.tabs[0].session.take().unwrap();
+        let captured = probe.finish(&mut session);
+        assert_eq!(
+            captured, observed,
+            "busy Ctrl+C must write the authority encoder bytes unchanged exactly once"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn busy_ghostty_default_mode_ctrl_c_keeps_etx_to_real_pty() {
+        let engine = super::TerminalEngine::init(super::EngineKind::Ghostty).unwrap();
+        let (session, probe) = PtyProbe::spawn();
+        let mut app = busy_app_with_pty(engine, session);
+
+        send_busy_ctrl_c(&mut app);
+
+        let mut session = app.tabs[0].session.take().unwrap();
+        let captured = probe.finish(&mut session);
+        assert_eq!(captured, vec![0x03]);
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn busy_ghostty_blocked_and_mismatched_keys_write_no_bytes_to_real_pty() {
+        use winit::keyboard::{Key, KeyCode, ModifiersState, NativeKeyCode, PhysicalKey};
+
+        let (session, probe) = PtyProbe::spawn();
+        let mut app = busy_app_with_pty(ghostty_kitty_engine(), session);
+        let control = ModifiersState::CONTROL;
+        let control_shift = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        let control_alt = ModifiersState::CONTROL | ModifiersState::ALT;
+        let control_super = ModifiersState::CONTROL | ModifiersState::SUPER;
+        let key_c = PhysicalKey::Code(KeyCode::KeyC);
+        let key_a = PhysicalKey::Code(KeyCode::KeyA);
+        let logical_c = || Key::Character("c".into());
+        let logical_a = || Key::Character("a".into());
+
+        // Ctrl+Shift+C is a local shortcut, never shell input; observer-backed
+        // copy is never used in Ghostty mode and drops the stale selection.
+        app.tabs[0].selection = Some(zet_gpu::selection::Selection::new((0, 0), (0, 0)));
+        app.handle_key_event(
+            key_c,
+            logical_c(),
+            Some("c"),
+            true,
+            false,
+            control_shift,
+            None,
+        );
+        assert!(app.tabs[0].selection.is_none());
+
+        // Shift/Alt/Super variants and release never authorize or write.
+        app.handle_key_event(
+            key_c,
+            logical_c(),
+            Some("c"),
+            true,
+            false,
+            control_alt,
+            None,
+        );
+        app.handle_key_event(
+            key_c,
+            logical_c(),
+            Some("c"),
+            true,
+            false,
+            control_super,
+            None,
+        );
+        app.handle_key_event(key_c, logical_c(), Some("c"), false, false, control, None);
+
+        // Other keys, mismatched physical/logical identities, and an
+        // unidentified physical key never authorize (no inference).
+        app.handle_key_event(key_a, logical_a(), Some("a"), true, false, control, None);
+        app.handle_key_event(
+            key_c,
+            logical_c(),
+            Some("c"),
+            true,
+            false,
+            ModifiersState::empty(),
+            None,
+        );
+        app.handle_key_event(key_a, logical_c(), Some("c"), true, false, control, None);
+        app.handle_key_event(key_c, logical_a(), Some("a"), true, false, control, None);
+        app.handle_key_event(
+            PhysicalKey::Unidentified(NativeKeyCode::Unidentified),
+            logical_c(),
+            Some("c"),
+            true,
+            false,
+            control,
+            None,
+        );
+
+        // Kitty-mode NoOutput cases: no text and C0 text filtered by valid_key_text.
+        app.handle_key_event(key_c, logical_c(), None, true, false, control, None);
+        app.handle_key_event(key_c, logical_c(), Some("\x03"), true, false, control, None);
+
+        let mut session = app.tabs[0].session.take().unwrap();
+        let captured = probe.finish(&mut session);
+        assert!(
+            captured.is_empty(),
+            "blocked/mismatched/NoOutput busy keys must write no PTY bytes: {captured:?}"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn busy_ghostty_encoding_error_writes_no_bytes_and_no_synthesized_etx() {
+        let (session, probe) = PtyProbe::spawn();
+        let mut app = busy_app_with_pty(ghostty_kitty_engine(), session);
+        match &mut app.tabs[0].engine {
+            super::TerminalEngine::Ghostty(ghostty) => ghostty.fail_next_key_after_new(),
+            _ => panic!("expected Ghostty engine"),
+        }
+
+        send_busy_ctrl_c(&mut app);
+
+        let mut session = app.tabs[0].session.take().unwrap();
+        let captured = probe.finish(&mut session);
+        assert!(
+            captured.is_empty(),
+            "encoder failure must fail closed with no fallback ETX: {captured:?}"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn busy_ghostty_missing_session_fails_closed_without_panic() {
+        let mut app = make_test_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+        );
+        let mut tab = make_test_tab();
+        tab.engine = ghostty_kitty_engine();
+        tab.agent_busy = true;
+        app.tabs = vec![tab];
+
+        send_busy_ctrl_c(&mut app);
+        assert!(app.tabs[0].session.is_none());
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn busy_ghostty_mission_input_and_panel_focus_keep_ownership() {
+        use winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey};
+
+        // Mission editor owns the keyboard: Ctrl+C cancels input, never PTY.
+        let (session, probe) = PtyProbe::spawn();
+        let mut app = busy_app_with_pty(ghostty_kitty_engine(), session);
+        app.mission.input = Some("draft".to_string());
+        send_busy_ctrl_c(&mut app);
+        assert!(app.mission.input.is_none());
+        let mut session = app.tabs[0].session.take().unwrap();
+        let captured = probe.finish(&mut session);
+        assert!(
+            captured.is_empty(),
+            "mission editor Ctrl+C must not reach the PTY: {captured:?}"
+        );
+
+        // Panel focus owns ordinary keys; its Ctrl+C route back to the
+        // terminal still reaches the busy emergency path.
+        let mut observed_engine = ghostty_kitty_engine();
+        let observed = super::encode_pty_key(
+            &mut observed_engine,
+            &PhysicalKey::Code(KeyCode::KeyC),
+            &Key::Character("c".into()),
+            Some("c"),
+            true,
+            false,
+            &ModifiersState::CONTROL,
+        )
+        .unwrap();
+
+        let (session, probe) = PtyProbe::spawn();
+        let mut app = busy_app_with_pty(ghostty_kitty_engine(), session);
+        app.focus = super::Focus::Inspector;
+        app.handle_key_event(
+            PhysicalKey::Code(KeyCode::KeyA),
+            Key::Character("a".into()),
+            Some("a"),
+            true,
+            false,
+            ModifiersState::empty(),
+            None,
+        );
+        assert_eq!(app.focus, super::Focus::Inspector);
+        send_busy_ctrl_c(&mut app);
+        assert_eq!(app.focus, super::Focus::Terminal);
+        let mut session = app.tabs[0].session.take().unwrap();
+        let captured = probe.finish(&mut session);
+        assert_eq!(captured, observed);
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn ghostty_key_path_writes_exact_bytes_to_real_pty_once_in_order() {
+        use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
+
+        let mut app = make_test_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+        );
+        let (session, probe) = PtyProbe::spawn();
+        let mut tab = make_test_tab();
+        tab.session = Some(session);
+        tab.engine = super::TerminalEngine::init(super::EngineKind::Ghostty).unwrap();
+        app.tabs = vec![tab];
+        app.active = 0;
+
+        let mods = ModifiersState::empty();
+        // F13 must produce Ghostty's CSI 25~ (legacy translate would drop it);
+        // KeyA then produces 'a'. Logical keys deliberately disagree with the
+        // physical keys to prove physical identity is the authority.
+        app.handle_key_event(
+            PhysicalKey::Code(KeyCode::F13),
+            Key::Character("a".into()),
+            None,
+            true,
+            false,
+            mods,
+            None,
+        );
+        app.handle_key_event(
+            PhysicalKey::Code(KeyCode::KeyA),
+            Key::Named(NamedKey::F1),
+            Some("a"),
+            true,
+            false,
+            mods,
+            None,
+        );
+
+        let mut session = app.tabs[0].session.take().unwrap();
+        let captured = probe.finish(&mut session);
+        assert_eq!(
+            captured,
+            b"\x1b[25~a".to_vec(),
+            "complete PTY stream to EOF must be exactly one ordered write"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    fn s2b_ghostty_mouse_app(
+        cols: usize,
+        rows: usize,
+        layout: crate::window::layout::Layout,
+        cell_px: (u32, u32),
+        session: Option<zet_pty::Session>,
+        feed: &[u8],
+    ) -> App {
+        let mut app = make_test_app(cols, rows, layout);
+        let mut tab = make_test_tab();
+        tab.engine = super::TerminalEngine::init(super::EngineKind::Ghostty).unwrap();
+        if !feed.is_empty() {
+            tab.engine.feed(feed, &mut tab.term).unwrap();
+        }
+        tab.session = session;
+        app.tabs = vec![tab];
+        app.active = 0;
+        app.test_cell_px = Some(cell_px);
+        app
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2b_ghostty_mouse_writes_exact_bytes_once_and_keeps_local_shortcuts() {
+        use winit::dpi::PhysicalPosition;
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let (session, probe) = PtyProbe::spawn();
+        let mut app = s2b_ghostty_mouse_app(
+            104,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            Some(session),
+            b"\x1b[?1000h\x1b[?1006h",
+        );
+        app.focus = super::Focus::Inspector;
+        // Cell (1, 2) in terminal space (0-indexed): click inside cell.
+        let x = cw as f64 + 1.0;
+        let y = 2.0 * ch as f64 + 1.0;
+        app.handle_cursor_moved_event(PhysicalPosition::new(x, y));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        assert_eq!(app.focus, super::Focus::Terminal);
+        assert!(
+            app.tabs[0].selection.is_none(),
+            "app-captured click must not start local selection"
+        );
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        // Right-click is also app-owned while tracking is active (no local copy).
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Right);
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Right);
+        app.handle_mouse_wheel_event(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+            0.0, 20.0,
+        )));
+        // Ctrl+Shift+C stays a ZET local shortcut and emits no PTY bytes.
+        app.tabs[0].selection = Some(zet_gpu::selection::Selection::new((0, 0), (0, 0)));
+        app.handle_key_event(
+            winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyC),
+            winit::keyboard::Key::Character("c".into()),
+            Some("c"),
+            true,
+            false,
+            winit::keyboard::ModifiersState::CONTROL | winit::keyboard::ModifiersState::SHIFT,
+            None,
+        );
+
+        let mut session = app.tabs[0].session.take().unwrap();
+        let captured = probe.finish(&mut session);
+        assert_eq!(
+            captured,
+            b"\x1b[<0;2;3M\x1b[<0;2;3m\x1b[<2;2;3M\x1b[<2;2;3m\x1b[<64;2;3M".to_vec(),
+            "exact mouse bytes once each in order; local copy writes nothing"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2b_ghostty_disabled_out_of_viewport_and_error_write_nothing_without_observer_selection() {
+        use winit::dpi::PhysicalPosition;
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let (session, probe) = PtyProbe::spawn();
+        let mut app = s2b_ghostty_mouse_app(
+            104,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            Some(session),
+            b"",
+        );
+        let x = cw as f64 + 1.0;
+        let y = ch as f64 + 1.0;
+        app.handle_cursor_moved_event(PhysicalPosition::new(x, y));
+        // Tracking disabled: button events stay local and write no PTY bytes;
+        // a local press starts a native Ghostty gesture, never observer text.
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        assert!(
+            app.tabs[0].selection.is_none(),
+            "Ghostty mode must not start observer-backed selection"
+        );
+        assert!(
+            app.tabs[0].selecting,
+            "Ghostty local press owns a native selection gesture"
+        );
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        assert!(
+            app.tabs[0].selection.is_none(),
+            "Ghostty mode must not retain observer-backed selection"
+        );
+        app.handle_mouse_wheel_event(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+            0.0, 20.0,
+        )));
+        let mut session = app.tabs[0].session.take().unwrap();
+        let captured = probe.finish(&mut session);
+        assert!(
+            captured.is_empty(),
+            "disabled Ghostty mouse modes must write no PTY bytes: {captured:?}"
+        );
+
+        // Tracking enabled but pointer in ZET rail (out of terminal viewport):
+        // panel handling owns the click and no PTY bytes are emitted.
+        let (session, probe) = PtyProbe::spawn();
+        let mut app = s2b_ghostty_mouse_app(
+            104,
+            24,
+            crate::window::layout::LayoutMode::Workspace.layout(),
+            (1, 1),
+            Some(session),
+            b"\x1b[?1003h\x1b[?1006h",
+        );
+        app.handle_cursor_moved_event(PhysicalPosition::new(10.0, 10.0));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        assert_eq!(app.focus, super::Focus::Rail);
+        assert!(app.tabs[0].selection.is_none());
+        let mut session = app.tabs[0].session.take().unwrap();
+        let captured = probe.finish(&mut session);
+        assert!(
+            captured.is_empty(),
+            "out-of-viewport/rail click must not reach the PTY: {captured:?}"
+        );
+
+        // FFI encode error fails closed with no PTY bytes and no local selection.
+        let (session, probe) = PtyProbe::spawn();
+        let mut app = s2b_ghostty_mouse_app(
+            104,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            Some(session),
+            b"\x1b[?1003h\x1b[?1006h",
+        );
+        app.mouse_px = Some((x, y));
+        if let super::TerminalEngine::Ghostty(ghostty) = &app.tabs[0].engine {
+            ghostty.fail_next_mouse_encode();
+        }
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        assert!(app.tabs[0].selection.is_none());
+        let mut session = app.tabs[0].session.take().unwrap();
+        let captured = probe.finish(&mut session);
+        assert!(
+            captured.is_empty(),
+            "Ghostty mouse encode error must fail closed: {captured:?}"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2b_ghostty_window_mouse_uses_viewport_origin_last_cell_and_resize() {
+        use winit::dpi::PhysicalPosition;
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let (session, probe) = PtyProbe::spawn();
+        let mut app = s2b_ghostty_mouse_app(
+            104,
+            24,
+            crate::window::layout::LayoutMode::Workspace.layout(),
+            (cw, ch),
+            Some(session),
+            b"\x1b[?1000h\x1b[?1006h",
+        );
+        let vp = app.frame_layout().term;
+        assert!(
+            vp.x > 0 && vp.y > 0,
+            "workspace terminal has nonzero origin"
+        );
+        let first_x = vp.x as f64 * cw as f64;
+        let first_y = vp.y as f64 * ch as f64;
+        let last_x = (vp.x + vp.cols - 1) as f64 * cw as f64 + (cw - 1) as f64;
+        let last_y = (vp.y + vp.rows - 1) as f64 * ch as f64 + (ch - 1) as f64;
+        app.handle_cursor_moved_event(PhysicalPosition::new(first_x, first_y));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        app.handle_cursor_moved_event(PhysicalPosition::new(last_x, last_y));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        // Above the terminal viewport (chrome bar) and left of it (rail):
+        app.handle_cursor_moved_event(PhysicalPosition::new(first_x, first_y - 1.0));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        app.handle_cursor_moved_event(PhysicalPosition::new(first_x - 1.0, first_y + 1.0));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        // Resize geometry: update window cell dimensions to a smaller viewport.
+        app.cols = 80;
+        app.rows = 20;
+        let resized = app.frame_layout().term;
+        let resized_last_x = (resized.x + resized.cols - 1) as f64 * cw as f64 + (cw - 1) as f64;
+        let resized_last_y = (resized.y + resized.rows - 1) as f64 * ch as f64 + (ch - 1) as f64;
+        app.handle_cursor_moved_event(PhysicalPosition::new(resized_last_x, resized_last_y));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(b"\x1b[<0;1;1M");
+        expected.extend_from_slice(b"\x1b[<0;1;1m");
+        expected.extend_from_slice(format!("\x1b[<0;{};{}M", vp.cols, vp.rows).as_bytes());
+        expected.extend_from_slice(format!("\x1b[<0;{};{}m", vp.cols, vp.rows).as_bytes());
+        expected
+            .extend_from_slice(format!("\x1b[<0;{};{}M", resized.cols, resized.rows).as_bytes());
+        expected
+            .extend_from_slice(format!("\x1b[<0;{};{}m", resized.cols, resized.rows).as_bytes());
+        let mut session = app.tabs[0].session.take().unwrap();
+        let captured = probe.finish(&mut session);
+        assert_eq!(
+            captured, expected,
+            "viewport origin/last cell/resize translation and out-of-viewport silence"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2b_ghostty_drag_and_motion_window_path_writes_exact_bytes() {
+        use winit::dpi::PhysicalPosition;
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let (session, probe) = PtyProbe::spawn();
+        let mut app = s2b_ghostty_mouse_app(
+            104,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            Some(session),
+            b"\x1b[?1003h\x1b[?1006h",
+        );
+        // First cell (0,0) direct position avoids an extra pre-press motion.
+        app.mouse_px = Some((1.0, 1.0));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        // Drag into cell (2,1) reports motion with left button held.
+        app.handle_cursor_moved_event(PhysicalPosition::new(
+            2.0 * cw as f64 + 1.0,
+            ch as f64 + 1.0,
+        ));
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        let mut session = app.tabs[0].session.take().unwrap();
+        let captured = probe.finish(&mut session);
+        assert_eq!(
+            captured,
+            b"\x1b[<0;1;1M\x1b[<32;3;2M\x1b[<0;3;2m".to_vec(),
+            "press, dragged motion and release each write exactly once"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2b_ghostty_mouse_overlay_suppresses_all_pointer_paths() {
+        use winit::dpi::PhysicalPosition;
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let (session, probe) = PtyProbe::spawn();
+        let mut app = s2b_ghostty_mouse_app(
+            104,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            Some(session),
+            b"\x1b[?1003h\x1b[?1006h",
+        );
+        app.mouse_px = Some((cw as f64 + 1.0, ch as f64 + 1.0));
+        let before = app.mouse_px;
+        app.mission.begin_input();
+        app.handle_cursor_moved_event(PhysicalPosition::new(500.0, 500.0));
+        assert_eq!(app.mouse_px, before, "overlay owns pointer movement");
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        app.handle_mouse_wheel_event(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+            0.0, 20.0,
+        )));
+        assert!(app.tabs[0].selection.is_none());
+
+        let mut session = app.tabs[0].session.take().unwrap();
+        let captured = probe.finish(&mut session);
+        assert!(
+            captured.is_empty(),
+            "mission overlay must suppress background mouse PTY paths: {captured:?}"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    fn s2b_frame_rows(app: &App) -> Vec<String> {
+        let Some(frame) = &app.tabs[0].ghostty_frame else {
+            return Vec::new();
+        };
+        (0..frame.rows)
+            .map(|y| {
+                (0..frame.cols)
+                    .map(|x| frame.cell(x, y).map(|cell| cell.ch).unwrap_or(' '))
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    fn s2b_frame_has(app: &App, needle: &str) -> bool {
+        s2b_frame_rows(app).iter().any(|row| row.contains(needle))
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    fn s2b_frame_has_tab(app: &App, index: usize, needle: &str) -> bool {
+        let Some(frame) = &app.tabs[index].ghostty_frame else {
+            return false;
+        };
+        (0..frame.rows).any(|y| {
+            (0..frame.cols)
+                .map(|x| frame.cell(x, y).map(|cell| cell.ch).unwrap_or(' '))
+                .collect::<String>()
+                .contains(needle)
+        })
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2b_ghostty_drag_and_release_outside_viewport_keep_capture_and_clear_button() {
+        use winit::dpi::PhysicalPosition;
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let (session, probe) = PtyProbe::spawn();
+        let mut app = s2b_ghostty_mouse_app(
+            104,
+            24,
+            crate::window::layout::LayoutMode::Workspace.layout(),
+            (cw, ch),
+            Some(session),
+            b"\x1b[?1003h\x1b[?1006h",
+        );
+        let vp = app.frame_layout().term;
+        assert!(vp.x > 0 && vp.y > 0);
+        let start_x = (vp.x + 1) as f64 * cw as f64 + 1.0;
+        let start_y = (vp.y + 1) as f64 * ch as f64 + 1.0;
+        app.mouse_px = Some((start_x, start_y));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        // Drag out past the right edge of the terminal viewport.
+        let outside_x = (vp.x + vp.cols) as f64 * cw as f64 + cw as f64;
+        app.handle_cursor_moved_event(PhysicalPosition::new(outside_x, start_y));
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        assert!(
+            app.mouse_pressed.is_empty(),
+            "release outside must clear app mouse capture"
+        );
+        assert!(app.tabs[0].selection.is_none());
+        // Any-event motion after release must be buttonless, not stuck-left.
+        let inside_x = (vp.x + 2) as f64 * cw as f64 + 1.0;
+        let inside_y = (vp.y + 2) as f64 * ch as f64 + 1.0;
+        app.handle_cursor_moved_event(PhysicalPosition::new(inside_x, inside_y));
+        let mut session = app.tabs[0].session.take().unwrap();
+        let captured = probe.finish(&mut session);
+        let expected = format!(
+            "\x1b[<0;2;2M\x1b[<32;{};2M\x1b[<0;{};2m\x1b[<35;3;3M",
+            vp.cols, vp.cols
+        );
+        assert_eq!(
+            captured,
+            expected.into_bytes(),
+            "press, out-of-viewport drag, out-of-viewport release, and buttonless follow-up motion"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2b_ghostty_wheel_alt_query_failure_fails_closed_without_observer_scroll() {
+        use winit::dpi::PhysicalPosition;
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let (session, probe) = PtyProbe::spawn();
+        let mut app = s2b_ghostty_mouse_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            Some(session),
+            b"",
+        );
+        for i in 0..100 {
+            app.tabs[0].term.feed(format!("line {i}\r\n").as_bytes());
+        }
+        let before = app.tabs[0].term.view_offset();
+        assert!(app.tabs[0].term.scrollback_len() > before);
+        app.mouse_px = Some((cw as f64 + 1.0, ch as f64 + 1.0));
+        if let super::TerminalEngine::Ghostty(ghostty) = &app.tabs[0].engine {
+            ghostty.fail_next_active_screen_query();
+        }
+        app.handle_mouse_wheel_event(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+            0.0, 20.0,
+        )));
+        assert_eq!(
+            app.tabs[0].term.view_offset(),
+            before,
+            "unconfirmed alternate-screen query must fail closed, not scroll observer"
+        );
+        // The next query succeeds as primary and proves this fixture scrolls.
+        app.handle_mouse_wheel_event(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+            0.0, 20.0,
+        )));
+        assert_eq!(
+            app.tabs[0].term.view_offset(),
+            before,
+            "Ghostty wheel handling must never scroll the observer"
+        );
+        let mut session = app.tabs[0].session.take().unwrap();
+        let captured = probe.finish(&mut session);
+        assert!(
+            captured.is_empty(),
+            "wheel without tracking or alt arrows must not write PTY: {captured:?}"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    fn s2c_lines(n: usize) -> Vec<u8> {
+        (0..n)
+            .map(|i| format!("L{i:02}"))
+            .collect::<Vec<_>>()
+            .join("\r\n")
+            .into_bytes()
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    fn s2c_point_inside(app: &App, cw: u32, ch: u32) -> (f64, f64) {
+        let vp = app.frame_layout().term;
+        (
+            (vp.x as f64 * cw as f64) + 1.0,
+            (vp.y as f64 * ch as f64) + 1.0,
+        )
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    fn s2c_frame_top(app: &App) -> String {
+        s2b_frame_rows(app)
+            .first()
+            .map(|row| row.trim_end().to_string())
+            .unwrap_or_default()
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    fn s2c_observer_snapshot(app: &App) -> (usize, Vec<String>) {
+        let term = &app.tabs[0].term;
+        let rows = (0..term.rows())
+            .map(|y| term.visible_line_text(y))
+            .collect();
+        (term.view_offset(), rows)
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c_ghostty_primary_wheel_scrolls_authoritative_viewport_without_observer() {
+        use winit::dpi::PhysicalPosition;
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let mut app = s2b_ghostty_mouse_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            None,
+            &s2c_lines(60),
+        );
+        // Deliberately diverge the passive observer's text and viewport.
+        app.tabs[0].term.feed(b"\r\nOBSERVER_ONLY");
+        app.tabs[0].term.scroll_view_up(7);
+        app.pump_tab(0);
+        let observer_before = s2c_observer_snapshot(&app);
+        assert_eq!(s2c_frame_top(&app), "L36");
+        assert!(s2b_frame_has(&app, "L59"));
+        assert!(!s2b_frame_has(&app, "OBSERVER_ONLY"));
+
+        let (x, y) = s2c_point_inside(&app, cw, ch);
+        app.mouse_px = Some((x, y));
+
+        // Positive winit y is wheel-up: three rows back into Ghostty history.
+        app.handle_mouse_wheel_event(MouseScrollDelta::LineDelta(0.0, 1.0));
+        assert_eq!(s2c_frame_top(&app), "L33");
+        assert!(s2b_frame_has(&app, "L56"));
+        assert!(!s2b_frame_has(&app, "L59"));
+        assert_eq!(
+            s2c_observer_snapshot(&app),
+            observer_before,
+            "observer viewport/text must remain untouched"
+        );
+
+        app.handle_mouse_wheel_event(MouseScrollDelta::LineDelta(0.0, -1.0));
+        assert_eq!(s2c_frame_top(&app), "L36");
+        assert!(s2b_frame_has(&app, "L59"));
+        assert_eq!(s2c_observer_snapshot(&app), observer_before);
+
+        app.handle_mouse_wheel_event(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+            0.0, 20.0,
+        )));
+        assert_eq!(s2c_frame_top(&app), "L35");
+        app.handle_mouse_wheel_event(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+            0.0, -20.0,
+        )));
+        assert_eq!(s2c_frame_top(&app), "L36");
+        assert_eq!(s2c_observer_snapshot(&app), observer_before);
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c_ghostty_primary_wheel_clamps_top_bottom_and_returns_to_live() {
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let mut app = s2b_ghostty_mouse_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            None,
+            &s2c_lines(60),
+        );
+        app.pump_tab(0);
+        let (x, y) = s2c_point_inside(&app, cw, ch);
+        app.mouse_px = Some((x, y));
+        let observer_before = s2c_observer_snapshot(&app);
+
+        app.handle_mouse_wheel_event(MouseScrollDelta::LineDelta(0.0, 1000.0));
+        assert_eq!(s2c_frame_top(&app), "L00");
+        assert!(s2b_frame_has(&app, "L23"));
+        assert!(!s2b_frame_has(&app, "L24"));
+        app.handle_mouse_wheel_event(MouseScrollDelta::LineDelta(0.0, 1000.0));
+        assert_eq!(s2c_frame_top(&app), "L00");
+
+        app.handle_mouse_wheel_event(MouseScrollDelta::LineDelta(0.0, -1000.0));
+        assert_eq!(s2c_frame_top(&app), "L36");
+        assert!(s2b_frame_has(&app, "L59"));
+        app.handle_mouse_wheel_event(MouseScrollDelta::LineDelta(0.0, -1000.0));
+        assert_eq!(s2c_frame_top(&app), "L36");
+
+        // Back at live output, new PTY lines follow the active area.
+        {
+            let tab = &mut app.tabs[0];
+            tab.engine.feed(b"\r\nL60", &mut tab.term).unwrap();
+        }
+        app.pump_tab(0);
+        assert_eq!(s2c_frame_top(&app), "L37");
+        assert!(s2b_frame_has(&app, "L60"));
+        assert_eq!(
+            app.tabs[0].term.view_offset(),
+            observer_before.0,
+            "PTY output must not move the observer viewport either"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c_ghostty_alt_screen_and_query_errors_fail_closed() {
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let mut app = s2b_ghostty_mouse_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            None,
+            &s2c_lines(60),
+        );
+        app.pump_tab(0);
+        let (x, y) = s2c_point_inside(&app, cw, ch);
+        app.mouse_px = Some((x, y));
+        let frame_before = s2b_frame_rows(&app);
+        let observer_before = s2c_observer_snapshot(&app);
+
+        // Authoritative alternate-screen query failure: no state moves.
+        if let super::TerminalEngine::Ghostty(ghostty) = &app.tabs[0].engine {
+            ghostty.fail_next_active_screen_query();
+        }
+        app.handle_mouse_wheel_event(MouseScrollDelta::LineDelta(0.0, 1.0));
+        assert_eq!(s2b_frame_rows(&app), frame_before);
+        assert_eq!(s2c_observer_snapshot(&app), observer_before);
+
+        // Authoritative tracking query failure: no state moves either.
+        if let super::TerminalEngine::Ghostty(ghostty) = &app.tabs[0].engine {
+            ghostty.fail_next_mouse_tracking_query();
+        }
+        app.handle_mouse_wheel_event(MouseScrollDelta::LineDelta(0.0, 1.0));
+        assert_eq!(s2b_frame_rows(&app), frame_before);
+        assert_eq!(s2c_observer_snapshot(&app), observer_before);
+
+        // Confirmed alternate screen: no Ghostty history or observer scroll.
+        {
+            let tab = &mut app.tabs[0];
+            tab.engine
+                .feed(b"\x1b[?1049hALT_SCREEN\r\nALT_2", &mut tab.term)
+                .unwrap();
+        }
+        app.pump_tab(0);
+        assert!(app.tabs[0].was_alt);
+        let alt_frame_before = s2b_frame_rows(&app);
+        let alt_observer_before = s2c_observer_snapshot(&app);
+        app.handle_mouse_wheel_event(MouseScrollDelta::LineDelta(0.0, 1.0));
+        app.handle_mouse_wheel_event(MouseScrollDelta::LineDelta(0.0, -1.0));
+        assert_eq!(s2b_frame_rows(&app), alt_frame_before);
+        assert_eq!(s2c_observer_snapshot(&app), alt_observer_before);
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c_ghostty_wheel_invalid_geometry_and_outside_viewport_fail_closed() {
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let mut app = s2b_ghostty_mouse_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            None,
+            &s2c_lines(60),
+        );
+        app.pump_tab(0);
+        let frame_before = s2b_frame_rows(&app);
+        let observer_before = s2c_observer_snapshot(&app);
+        app.mouse_px = Some((1.0, 1.0));
+
+        app.test_cell_px = Some((0, 0));
+        app.handle_mouse_wheel_event(MouseScrollDelta::LineDelta(0.0, 1.0));
+        assert_eq!(s2b_frame_rows(&app), frame_before);
+        assert_eq!(s2c_observer_snapshot(&app), observer_before);
+
+        app.test_cell_px = Some((cw, ch));
+        app.mouse_px = Some((f64::INFINITY, 1.0));
+        app.handle_mouse_wheel_event(MouseScrollDelta::LineDelta(0.0, 1.0));
+        app.mouse_px = Some((1_000_000.0, 1_000_000.0));
+        app.handle_mouse_wheel_event(MouseScrollDelta::LineDelta(0.0, 1.0));
+        assert_eq!(s2b_frame_rows(&app), frame_before);
+        assert_eq!(s2c_observer_snapshot(&app), observer_before);
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c_ghostty_scroll_error_fails_closed_without_moving_or_observer_scroll() {
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let mut app = s2b_ghostty_mouse_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            None,
+            &s2c_lines(60),
+        );
+        app.pump_tab(0);
+        let (x, y) = s2c_point_inside(&app, cw, ch);
+        app.mouse_px = Some((x, y));
+        let frame_before = s2b_frame_rows(&app);
+        let observer_before = s2c_observer_snapshot(&app);
+        if let super::TerminalEngine::Ghostty(ghostty) = &app.tabs[0].engine {
+            ghostty.fail_next_scroll_viewport();
+        }
+        app.handle_mouse_wheel_event(MouseScrollDelta::LineDelta(0.0, 1.0));
+        assert_eq!(
+            s2b_frame_rows(&app),
+            frame_before,
+            "failed Ghostty scroll must not claim a new frame"
+        );
+        assert_eq!(s2c_observer_snapshot(&app), observer_before);
+        // The next scroll succeeds and refreshes the authoritative frame.
+        app.handle_mouse_wheel_event(MouseScrollDelta::LineDelta(0.0, 1.0));
+        assert_eq!(s2c_frame_top(&app), "L33");
+        assert_eq!(s2c_observer_snapshot(&app), observer_before);
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c2_ghostty_mouse_selection_is_native_and_never_uses_observer() {
+        use winit::dpi::PhysicalPosition;
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let mut app = s2b_ghostty_mouse_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            None,
+            &s2c_lines(60),
+        );
+        app.pump_tab(0);
+        let frame_before = s2b_frame_rows(&app);
+        let observer_before = s2c_observer_snapshot(&app);
+        let (x, y) = s2c_point_inside(&app, cw, ch);
+        app.mouse_px = Some((x, y));
+
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        assert!(
+            app.tabs[0].selection.is_none(),
+            "Ghostty native selection must not populate observer selection"
+        );
+        assert!(
+            app.tabs[0].selecting,
+            "local Ghostty press owns the native selection gesture"
+        );
+        app.handle_cursor_moved_event(PhysicalPosition::new(x + cw as f64, y));
+        assert!(
+            app.tabs[0].selection.is_none(),
+            "Ghostty local drag must not populate observer selection"
+        );
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        assert!(app.tabs[0].selection.is_none());
+        assert!(!app.tabs[0].selecting);
+        assert_eq!(s2b_frame_rows(&app), frame_before);
+        assert_eq!(s2c_observer_snapshot(&app), observer_before);
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c_ghostty_copy_does_not_use_or_retain_observer_selection() {
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let mut app = s2b_ghostty_mouse_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            None,
+            &s2c_lines(60),
+        );
+        app.pump_tab(0);
+        app.tabs[0].selection = Some(zet_gpu::selection::Selection::new((0, 0), (5, 0)));
+        app.tabs[0].ghost.reset();
+        let observer_before = s2c_observer_snapshot(&app);
+        app.handle_key_parts(
+            winit::keyboard::Key::Character("c".into()),
+            None,
+            true,
+            winit::keyboard::ModifiersState::CONTROL | winit::keyboard::ModifiersState::SHIFT,
+            None,
+        );
+        assert!(
+            app.tabs[0].selection.is_none(),
+            "Ghostty copy must not consume an observer selection"
+        );
+        assert!(
+            app.tabs[0].ghost.visible().is_none(),
+            "Ghostty copy must not attempt clipboard reporting from observer text"
+        );
+        assert_eq!(s2c_observer_snapshot(&app), observer_before);
+
+        // Right-click copy path is equally unavailable and drops stale state.
+        app.tabs[0].selection = Some(zet_gpu::selection::Selection::new((0, 0), (5, 0)));
+        app.tabs[0].ghost.reset();
+        let (x, y) = s2c_point_inside(&app, cw, ch);
+        app.mouse_px = Some((x, y));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Right);
+        assert!(app.tabs[0].selection.is_none());
+        assert!(app.tabs[0].ghost.visible().is_none());
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c_ghostty_select_all_and_search_do_not_use_observer() {
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let mut app = s2b_ghostty_mouse_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            None,
+            &s2c_lines(60),
+        );
+        app.pump_tab(0);
+        let frame_before = s2b_frame_rows(&app);
+        let observer_before = s2c_observer_snapshot(&app);
+        let ctrl_shift =
+            winit::keyboard::ModifiersState::CONTROL | winit::keyboard::ModifiersState::SHIFT;
+        app.handle_key_parts(
+            winit::keyboard::Key::Character("a".into()),
+            None,
+            true,
+            ctrl_shift,
+            None,
+        );
+        assert!(
+            app.tabs[0].selection.is_none(),
+            "Ghostty select-all must not build an observer selection"
+        );
+        app.handle_key_parts(
+            winit::keyboard::Key::Character("f".into()),
+            None,
+            true,
+            ctrl_shift,
+            None,
+        );
+        assert!(
+            app.tabs[0].search.on,
+            "S2C5 Ctrl+Shift+F enters Ghostty-native find"
+        );
+        assert!(app.tabs[0].ghost.visible().is_none());
+        for ch in ["L", "0", "0"] {
+            app.handle_key_parts(
+                winit::keyboard::Key::Character(ch.into()),
+                Some(ch),
+                true,
+                winit::keyboard::ModifiersState::empty(),
+                None,
+            );
+        }
+        assert_eq!(app.tabs[0].search.query, "L00");
+        assert!(
+            app.tabs[0].search.matches.is_empty(),
+            "observer search matches are never populated in Ghostty mode"
+        );
+        assert!(app.tabs[0].search.ghostty.next_turn.is_some());
+        assert_eq!(s2b_frame_rows(&app), frame_before);
+        assert_eq!(
+            s2c_observer_snapshot(&app),
+            observer_before,
+            "observer scrollback must not be searched or revealed"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c_ghostty_search_highlights_never_present_observer_matches() {
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let mut app = s2b_ghostty_mouse_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            None,
+            &s2c_lines(60),
+        );
+        app.pump_tab(0);
+        // Even if stale observer-backed search state exists, Ghostty rendering
+        // must not present those matches as Ghostty highlights.
+        app.tabs[0].search.on = true;
+        app.tabs[0].search.query = "L00".to_string();
+        app.tabs[0].search.matches = app.tabs[0].term.search_matches("L00");
+        assert!(!app.tabs[0].search.matches.is_empty());
+        assert!(
+            app.search_highlights().is_none(),
+            "Ghostty mode must not present observer-backed search highlights"
+        );
+
+        let mut legacy = make_test_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+        );
+        legacy.tabs[0].term.feed(&s2c_lines(60));
+        legacy.tabs[0].search.on = true;
+        legacy.tabs[0].search.query = "L00".to_string();
+        legacy.tabs[0].search.matches = legacy.tabs[0].term.search_matches("L00");
+        assert!(!legacy.tabs[0].search.matches.is_empty());
+        assert!(
+            legacy.search_highlights().is_some(),
+            "zet-term search highlights remain available"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    fn s2c5_ffi_counts(app: &App) -> (usize, usize) {
+        match &app.tabs[app.active].engine {
+            super::TerminalEngine::Ghostty(ghostty) => ghostty.search_ffi_call_counts(),
+            _ => panic!("fixture must be Ghostty"),
+        }
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    fn s2c5_ffi_counts_at(app: &App, index: usize) -> (usize, usize) {
+        match &app.tabs[index].engine {
+            super::TerminalEngine::Ghostty(ghostty) => ghostty.search_ffi_call_counts(),
+            _ => panic!("fixture must be Ghostty"),
+        }
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    fn s2c5_select_calls(app: &App) -> usize {
+        match &app.tabs[app.active].engine {
+            super::TerminalEngine::Ghostty(ghostty) => ghostty.search_select_calls(),
+            _ => panic!("fixture must be Ghostty"),
+        }
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    fn s2c5_ghostty_search_app(
+        cols: usize,
+        rows: usize,
+        feed: &[u8],
+    ) -> (App, std::sync::mpsc::Sender<Vec<u8>>) {
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let mut app = s2b_ghostty_mouse_app(
+            cols,
+            rows,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            None,
+            feed,
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.tabs[0].rx = Some(rx);
+        (app, tx)
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    fn s2c5_enter_and_type(app: &mut App, query: &str) {
+        let ctrl_shift =
+            winit::keyboard::ModifiersState::CONTROL | winit::keyboard::ModifiersState::SHIFT;
+        app.handle_key_parts(
+            winit::keyboard::Key::Character("f".into()),
+            None,
+            true,
+            ctrl_shift,
+            None,
+        );
+        assert!(app.tabs[app.active].search.on);
+        for ch in query.chars() {
+            let text = ch.to_string();
+            app.handle_key_parts(
+                winit::keyboard::Key::Character(text.clone().into()),
+                Some(&text),
+                true,
+                winit::keyboard::ModifiersState::empty(),
+                None,
+            );
+        }
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    fn s2c5_drive_search_to_complete(app: &mut App) {
+        let active = app.active;
+        for _ in 0..64 {
+            if app.tabs[active]
+                .search
+                .ghostty
+                .progress
+                .is_some_and(|progress| {
+                    !progress.stale && progress.status == crate::ghostty::SearchStatus::Complete
+                })
+            {
+                return;
+            }
+            let deadline = app.tabs[active]
+                .search
+                .ghostty
+                .next_turn
+                .expect("incomplete search must schedule a continuation");
+            let before = s2c5_ffi_counts_at(app, active);
+            app.service_ghostty_search_at(deadline - std::time::Duration::from_millis(1));
+            assert_eq!(
+                s2c5_ffi_counts_at(app, active),
+                before,
+                "search turn must not run before its deadline"
+            );
+            app.service_ghostty_search_at(deadline);
+            let after = s2c5_ffi_counts_at(app, active);
+            let ops = (after.0 - before.0) + (after.1 - before.1);
+            assert!(ops <= 2, "scheduled turn used {ops} feed/tick operations");
+            if app.tabs[active]
+                .search
+                .ghostty
+                .progress
+                .is_some_and(|progress| {
+                    !progress.stale && progress.status == crate::ghostty::SearchStatus::Complete
+                })
+            {
+                return;
+            }
+            assert_eq!(
+                app.tabs[active].search.ghostty.next_turn,
+                Some(deadline + std::time::Duration::from_millis(16)),
+                "incomplete search continuation is paced at 16 ms"
+            );
+        }
+        panic!("search did not become fresh complete within bounded turns");
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c5_ghostty_fresh_query_selects_once_and_exposes_owned_viewport_overlay() {
+        use zet_gpu::renderer::ViewportSearchSpan;
+        let (mut app, tx) = s2c5_ghostty_search_app(80, 24, &s2c_lines(60));
+        app.pump_tab(0);
+        s2c5_enter_and_type(&mut app, "L59");
+        assert_eq!(
+            app.ghostty_search_status_text().as_deref(),
+            Some("search: L59 (searching)")
+        );
+        assert!(app.tabs[0].search.ghostty.overlay.is_none());
+
+        let mut saw_incomplete = false;
+        for _ in 0..64 {
+            let deadline = app.tabs[0]
+                .search
+                .ghostty
+                .next_turn
+                .expect("nonempty query schedules continuation");
+            let before = s2c5_ffi_counts(&app);
+            app.service_ghostty_search_at(deadline - std::time::Duration::from_millis(1));
+            assert_eq!(
+                s2c5_ffi_counts(&app),
+                before,
+                "turn must wait for the 16 ms deadline"
+            );
+            app.service_ghostty_search_at(deadline);
+            let after = s2c5_ffi_counts(&app);
+            let ops = (after.0 - before.0) + (after.1 - before.1);
+            assert!(ops <= 2, "scheduled turn used {ops} feed/tick operations");
+            let complete = app.tabs[0].search.ghostty.progress.is_some_and(|progress| {
+                !progress.stale && progress.status == crate::ghostty::SearchStatus::Complete
+            });
+            if complete {
+                break;
+            }
+            saw_incomplete = true;
+            assert_eq!(
+                app.ghostty_search_status_text().as_deref(),
+                Some("search: L59 (searching)"),
+                "incomplete progress must not claim no-match"
+            );
+            assert!(app.tabs[0].search.ghostty.overlay.is_none());
+            assert_eq!(
+                app.tabs[0].search.ghostty.next_turn,
+                Some(deadline + std::time::Duration::from_millis(16)),
+                "continuation is paced at 16 ms"
+            );
+        }
+        assert!(saw_incomplete);
+        let progress = app.tabs[0].search.ghostty.progress.expect("fresh progress");
+        assert_eq!(progress.status, crate::ghostty::SearchStatus::Complete);
+        assert_eq!(progress.total_matches, 1);
+        assert_eq!(progress.selected_index, Some(0));
+        assert!(!progress.stale);
+        assert_eq!(s2c5_select_calls(&app), 1, "first result selected once");
+        assert_eq!(
+            app.ghostty_search_status_text().as_deref(),
+            Some("search: L59 (1/1)")
+        );
+        assert!(
+            app.tabs[0].search.ghostty.next_turn.is_none(),
+            "complete search must cancel the scheduler"
+        );
+        let expected = ViewportSearchSpan {
+            row: 23,
+            start_col: 0,
+            end_col: 2,
+        };
+        let overlay = app.tabs[0]
+            .search
+            .ghostty
+            .overlay
+            .as_ref()
+            .expect("fresh owned overlay");
+        assert_eq!(overlay.matches, vec![expected]);
+        assert_eq!(overlay.selected, vec![expected]);
+        assert_eq!(app.tabs[0].search.ghostty.overlay_dims, Some((80, 24)));
+
+        // Complete searches do not spin.
+        let settled_counts = s2c5_ffi_counts(&app);
+        app.service_ghostty_search_at(
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+        );
+        assert_eq!(s2c5_ffi_counts(&app), settled_counts);
+
+        // New terminal output invalidates the overlay and refreshes without
+        // re-running the automatic first-result selection.
+        tx.send(b"\r\nL59 extra".to_vec()).unwrap();
+        app.pump_tab(0);
+        assert!(app.tabs[0].search.ghostty.overlay.is_none());
+        assert!(app.tabs[0].search.ghostty.progress.is_none());
+        assert_eq!(
+            app.ghostty_search_status_text().as_deref(),
+            Some("search: L59 (searching)")
+        );
+        assert!(app.tabs[0].search.ghostty.next_turn.is_some());
+        s2c5_drive_search_to_complete(&mut app);
+        assert_eq!(
+            s2c5_select_calls(&app),
+            1,
+            "later feeds must not repeat the automatic first selection"
+        );
+        let progress = app.tabs[0]
+            .search
+            .ghostty
+            .progress
+            .expect("refreshed progress");
+        assert_eq!(progress.total_matches, 2);
+        let idx = progress.selected_index.expect("selection survives refresh");
+        assert_eq!(
+            app.ghostty_search_status_text(),
+            Some(format!("search: L59 ({}/2)", idx + 1))
+        );
+        let overlay = app.tabs[0]
+            .search
+            .ghostty
+            .overlay
+            .as_ref()
+            .expect("refreshed overlay");
+        assert!(
+            overlay.matches.len() >= 2,
+            "both visible matches must be presented"
+        );
+        assert!(app.tabs[0].search.ghostty.next_turn.is_none());
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c5_ghostty_status_distinguishes_no_match_from_incomplete_and_stale_zero() {
+        let (mut app, tx) = s2c5_ghostty_search_app(80, 24, &s2c_lines(60));
+        app.pump_tab(0);
+        s2c5_enter_and_type(&mut app, "absent");
+        assert_eq!(
+            app.ghostty_search_status_text().as_deref(),
+            Some("search: absent (searching)")
+        );
+        s2c5_drive_search_to_complete(&mut app);
+        let progress = app.tabs[0].search.ghostty.progress.expect("fresh progress");
+        assert_eq!(progress.status, crate::ghostty::SearchStatus::Complete);
+        assert_eq!(progress.total_matches, 0);
+        assert_eq!(
+            app.ghostty_search_status_text().as_deref(),
+            Some("search: absent (no match)"),
+            "no-match is shown only for fresh complete zero"
+        );
+        let overlay = app.tabs[0]
+            .search
+            .ghostty
+            .overlay
+            .as_ref()
+            .expect("fresh empty overlay");
+        assert!(overlay.matches.is_empty() && overlay.selected.is_empty());
+
+        // A stale or incomplete zero count reports searching, never no-match.
+        app.tabs[0].search.ghostty.progress = Some(crate::ghostty::SearchProgress {
+            status: crate::ghostty::SearchStatus::Running,
+            total_matches: 0,
+            selected_index: None,
+            stale: false,
+        });
+        assert_eq!(
+            app.ghostty_search_status_text().as_deref(),
+            Some("search: absent (searching)")
+        );
+        app.tabs[0].search.ghostty.progress = Some(crate::ghostty::SearchProgress {
+            status: crate::ghostty::SearchStatus::Complete,
+            total_matches: 0,
+            selected_index: None,
+            stale: true,
+        });
+        assert_eq!(
+            app.ghostty_search_status_text().as_deref(),
+            Some("search: absent (searching)")
+        );
+
+        // Terminal output makes a previously fresh zero stale -> searching.
+        app.tabs[0].search.ghostty.progress = Some(progress);
+        tx.send(b"\r\nnew output".to_vec()).unwrap();
+        app.pump_tab(0);
+        assert_eq!(
+            app.ghostty_search_status_text().as_deref(),
+            Some("search: absent (searching)")
+        );
+        s2c5_drive_search_to_complete(&mut app);
+        assert_eq!(
+            app.ghostty_search_status_text().as_deref(),
+            Some("search: absent (no match)")
+        );
+
+        // Empty find query has its own prompt, never no-match.
+        app.ghostty_search_exit();
+        s2c5_enter_and_type(&mut app, "");
+        assert_eq!(
+            app.ghostty_search_status_text().as_deref(),
+            Some("search: (type to find)")
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c5_ghostty_empty_query_setter_failure_is_visible() {
+        let (mut app, _tx) = s2c5_ghostty_search_app(80, 24, b"alpha");
+        s2c5_with_ghostty(&mut app, |ghostty| ghostty.fail_next_search_set());
+
+        s2c5_enter_and_type(&mut app, "");
+
+        assert_eq!(
+            app.tabs[0].search.ghostty.notice,
+            Some(super::GhosttySearchNotice::Failed)
+        );
+        assert_eq!(
+            app.ghostty_search_status_text().as_deref(),
+            Some("search: failed"),
+            "the empty-query prompt must not mask a failed native setter"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c5_ghostty_oversized_proposal_is_visible_for_empty_query() {
+        let (mut app, _tx) = s2c5_ghostty_search_app(80, 24, b"alpha");
+        s2c5_enter_and_type(&mut app, "");
+        let oversized = "a".repeat(crate::ghostty::MAX_SEARCH_NEEDLE_BYTES + 1);
+
+        assert!(!app.ghostty_search_apply_query(oversized, std::time::Instant::now()));
+        assert!(app.tabs[0].search.query.is_empty());
+        assert_eq!(
+            app.tabs[0].search.ghostty.notice,
+            Some(super::GhosttySearchNotice::QueryTooLong)
+        );
+        assert_eq!(
+            app.ghostty_search_status_text().as_deref(),
+            Some("search: query too long"),
+            "the empty-query prompt must not mask an oversized proposal"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c5_ghostty_navigation_directions_and_wrap() {
+        let (mut app, _tx) =
+            s2c5_ghostty_search_app(80, 24, b"alpha one\r\nalpha two\r\nalpha three");
+        app.pump_tab(0);
+        s2c5_enter_and_type(&mut app, "alpha");
+        s2c5_drive_search_to_complete(&mut app);
+        assert_eq!(
+            app.tabs[0].search.ghostty.progress.unwrap().selected_index,
+            Some(0)
+        );
+        assert_eq!(
+            app.ghostty_search_status_text().as_deref(),
+            Some("search: alpha (1/3)")
+        );
+        let press = |app: &mut App, shift: bool| {
+            let mut mods = winit::keyboard::ModifiersState::empty();
+            if shift {
+                mods |= winit::keyboard::ModifiersState::SHIFT;
+            }
+            app.handle_key_parts(
+                winit::keyboard::Key::Named(winit::keyboard::NamedKey::Enter),
+                None,
+                true,
+                mods,
+                None,
+            );
+        };
+        for (shift, expected_index, expected_status) in [
+            (false, 1, "search: alpha (2/3)"),
+            (false, 2, "search: alpha (3/3)"),
+            (false, 0, "search: alpha (1/3)"),
+            (true, 2, "search: alpha (3/3)"),
+            (true, 1, "search: alpha (2/3)"),
+            (true, 0, "search: alpha (1/3)"),
+        ] {
+            press(&mut app, shift);
+            let progress = app.tabs[0].search.ghostty.progress.unwrap();
+            assert_eq!(
+                progress.selected_index,
+                Some(expected_index),
+                "shift={shift}"
+            );
+            assert_eq!(
+                app.ghostty_search_status_text().as_deref(),
+                Some(expected_status),
+                "shift={shift}"
+            );
+            let overlay = app.tabs[0]
+                .search
+                .ghostty
+                .overlay
+                .as_ref()
+                .expect("navigation refreshes overlay");
+            assert!(
+                !overlay.selected.is_empty(),
+                "selected match must remain highlighted after navigation"
+            );
+            assert_eq!(
+                overlay.selected,
+                vec![zet_gpu::renderer::ViewportSearchSpan {
+                    row: 2 - expected_index as u16,
+                    start_col: 0,
+                    end_col: 4,
+                }],
+                "selected highlight must follow the navigated match (shift={shift})"
+            );
+            assert!(
+                overlay.matches.len() >= overlay.selected.len(),
+                "visible matches remain present"
+            );
+            assert!(overlay
+                .matches
+                .iter()
+                .any(|span| overlay.selected.contains(span)));
+        }
+        assert!(app.tabs[0].search.ghostty.next_turn.is_none());
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c5_ghostty_navigation_refreshes_authoritative_frame_and_overlay() {
+        use zet_gpu::renderer::ViewportSearchSpan;
+        let content = (0..120)
+            .map(|row| {
+                if row == 0 || row == 119 {
+                    format!("alpha {row}")
+                } else {
+                    format!("line {row}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\r\n")
+            .into_bytes();
+        let (mut app, _tx) = s2c5_ghostty_search_app(80, 24, &content);
+        app.pump_tab(0);
+        s2c5_enter_and_type(&mut app, "alpha");
+        s2c5_drive_search_to_complete(&mut app);
+        let progress = app.tabs[0].search.ghostty.progress.unwrap();
+        assert_eq!(progress.total_matches, 2);
+        assert_eq!(progress.selected_index, Some(0));
+        assert!(s2b_frame_has(&app, "alpha 119"));
+        assert!(!s2b_frame_has(&app, "alpha 0"));
+        assert_eq!(
+            app.ghostty_search_status_text().as_deref(),
+            Some("search: alpha (1/2)")
+        );
+
+        // Enter selects the older off-screen match and refreshes frame+overlay.
+        app.handle_key_parts(
+            winit::keyboard::Key::Named(winit::keyboard::NamedKey::Enter),
+            None,
+            true,
+            winit::keyboard::ModifiersState::empty(),
+            None,
+        );
+        assert_eq!(
+            app.tabs[0].search.ghostty.progress.unwrap().selected_index,
+            Some(1)
+        );
+        assert!(s2b_frame_has(&app, "alpha 0"));
+        assert!(!s2b_frame_has(&app, "alpha 119"));
+        assert_eq!(
+            app.ghostty_search_status_text().as_deref(),
+            Some("search: alpha (2/2)")
+        );
+        let top = ViewportSearchSpan {
+            row: 0,
+            start_col: 0,
+            end_col: 4,
+        };
+        let overlay = app.tabs[0].search.ghostty.overlay.as_ref().unwrap();
+        assert!(overlay.matches.contains(&top));
+        assert_eq!(overlay.selected, vec![top]);
+
+        // Enter again wraps to the newest match and refreshes back.
+        app.handle_key_parts(
+            winit::keyboard::Key::Named(winit::keyboard::NamedKey::Enter),
+            None,
+            true,
+            winit::keyboard::ModifiersState::empty(),
+            None,
+        );
+        assert_eq!(
+            app.tabs[0].search.ghostty.progress.unwrap().selected_index,
+            Some(0)
+        );
+        assert!(s2b_frame_has(&app, "alpha 119"));
+        assert_eq!(
+            app.ghostty_search_status_text().as_deref(),
+            Some("search: alpha (1/2)")
+        );
+        let bottom = ViewportSearchSpan {
+            row: 23,
+            start_col: 0,
+            end_col: 4,
+        };
+        let overlay = app.tabs[0].search.ghostty.overlay.as_ref().unwrap();
+        assert!(overlay.matches.contains(&bottom));
+        assert_eq!(overlay.selected, vec![bottom]);
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c5_ghostty_find_navigation_and_exit_preserve_native_copy_selection() {
+        use winit::dpi::PhysicalPosition;
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let mut app = s2b_ghostty_mouse_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            None,
+            b"hello world\r\nL50\r\nL51\r\nL52\r\nL53\r\nL59",
+        );
+        app.pump_tab(0);
+        let vp = app.frame_layout().term;
+        let x = |col: usize, frac: f64| -> f64 { (vp.x as f64 + col as f64 + frac) * cw as f64 };
+        let y = (vp.y as f64 + 0.5) * ch as f64;
+        let ctrl_shift =
+            winit::keyboard::ModifiersState::CONTROL | winit::keyboard::ModifiersState::SHIFT;
+        let copy = |app: &mut App| {
+            app.handle_key_parts(
+                winit::keyboard::Key::Character("c".into()),
+                Some("c"),
+                true,
+                ctrl_shift,
+                None,
+            );
+            super::test_clipboard()
+        };
+
+        // Establish the exact S2C2 native selection with a local drag.
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(0, 0.2), y));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(4, 0.8), y));
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        super::reset_test_clipboard(Some("SENTINEL"));
+        assert_eq!(copy(&mut app), Some("hello".to_string()));
+        assert!(
+            app.tabs[0]
+                .ghostty_frame
+                .as_ref()
+                .unwrap()
+                .cell(0, 0)
+                .unwrap()
+                .selected
+        );
+
+        super::reset_test_clipboard(Some("SENTINEL"));
+        app.tabs[0].ghost.reset();
+        s2c5_enter_and_type(&mut app, "L5");
+        s2c5_drive_search_to_complete(&mut app);
+        assert_eq!(super::test_clipboard(), Some("SENTINEL".to_string()));
+        app.handle_key_parts(
+            winit::keyboard::Key::Named(winit::keyboard::NamedKey::Enter),
+            None,
+            true,
+            winit::keyboard::ModifiersState::empty(),
+            None,
+        );
+        assert_eq!(super::test_clipboard(), Some("SENTINEL".to_string()));
+        app.handle_key_parts(
+            winit::keyboard::Key::Named(winit::keyboard::NamedKey::Enter),
+            None,
+            true,
+            winit::keyboard::ModifiersState::SHIFT,
+            None,
+        );
+        assert_eq!(super::test_clipboard(), Some("SENTINEL".to_string()));
+        app.handle_key_parts(
+            winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape),
+            None,
+            true,
+            winit::keyboard::ModifiersState::empty(),
+            None,
+        );
+        assert!(!app.tabs[0].search.on);
+        assert_eq!(super::test_clipboard(), Some("SENTINEL".to_string()));
+        assert!(
+            app.tabs[0].ghost.visible().is_none(),
+            "find/navigation/exit must not use the ghost notice"
+        );
+        assert!(
+            app.tabs[0]
+                .ghostty_frame
+                .as_ref()
+                .unwrap()
+                .cell(0, 0)
+                .unwrap()
+                .selected,
+            "find/navigation/exit must not mutate the native selection styling"
+        );
+        assert_eq!(
+            copy(&mut app),
+            Some("hello".to_string()),
+            "S2C2 native selection copy survives find/navigation/exit exactly"
+        );
+        assert!(app.tabs[0].selection.is_none());
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c5_ghostty_find_keys_never_write_to_the_pty() {
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let (session, probe) = PtyProbe::spawn();
+        let mut app = s2b_ghostty_mouse_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            Some(session),
+            b"alpha one\r\nalpha two\r\nalpha three",
+        );
+        app.pump_tab(0);
+        s2c5_enter_and_type(&mut app, "alpha");
+        s2c5_drive_search_to_complete(&mut app);
+        app.handle_key_parts(
+            winit::keyboard::Key::Named(winit::keyboard::NamedKey::Backspace),
+            None,
+            true,
+            winit::keyboard::ModifiersState::empty(),
+            None,
+        );
+        app.handle_key_parts(
+            winit::keyboard::Key::Named(winit::keyboard::NamedKey::Enter),
+            None,
+            true,
+            winit::keyboard::ModifiersState::empty(),
+            None,
+        );
+        app.handle_key_parts(
+            winit::keyboard::Key::Named(winit::keyboard::NamedKey::Enter),
+            None,
+            true,
+            winit::keyboard::ModifiersState::SHIFT,
+            None,
+        );
+        app.handle_key_parts(
+            winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape),
+            None,
+            true,
+            winit::keyboard::ModifiersState::empty(),
+            None,
+        );
+        let mut session = app.tabs[0].session.take().unwrap();
+        let captured = probe.finish(&mut session);
+        assert!(
+            captured.is_empty(),
+            "find entry/typing/backspace/navigation/exit must never reach the PTY: {captured:?}"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    fn s2c5_with_ghostty(app: &mut App, f: impl FnOnce(&mut crate::ghostty::GhosttyTerminal)) {
+        match &mut app.tabs[app.active].engine {
+            super::TerminalEngine::Ghostty(ghostty) => f(ghostty),
+            _ => panic!("fixture must be Ghostty"),
+        }
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn ghostty_frame_background_tracks_osc11_and_clears_on_frame_error() {
+        let (mut app, _tx) = s2c5_ghostty_search_app(80, 24, b"alpha");
+        app.pump_tab(0);
+        assert_eq!(
+            app.tabs[0].ghostty_background,
+            Some(zet_gpu::quad::Rgba::from_hex(0x080C14))
+        );
+
+        s2c5_with_ghostty(&mut app, |ghostty| {
+            ghostty.feed(b"\x1b]11;rgb:11/22/33\x1b\\");
+        });
+        app.pump_tab(0);
+        assert_eq!(
+            app.tabs[0].ghostty_background,
+            Some(zet_gpu::quad::Rgba::from_hex(0x112233))
+        );
+
+        s2c5_with_ghostty(&mut app, |ghostty| {
+            ghostty.feed(b"\x1b]111\x1b\\");
+        });
+        app.pump_tab(0);
+        assert_eq!(
+            app.tabs[0].ghostty_background,
+            Some(zet_gpu::quad::Rgba::from_hex(0x080C14))
+        );
+
+        s2c5_with_ghostty(&mut app, |ghostty| ghostty.fail_next_terminal_background());
+        app.pump_tab(0);
+        assert!(app.engine_error.is_some());
+        assert!(app.tabs[0].ghostty_frame.is_none());
+        assert!(app.tabs[0].ghostty_background.is_none());
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn ghostty_window_frame_carries_rich_clusters_and_wide_physical_cells() {
+        let (mut app, _tx) = s2c5_ghostty_search_app(8, 3, "e\u{301}界".as_bytes());
+        app.pump_tab(0);
+        let frame = app.tabs[0]
+            .ghostty_frame
+            .as_ref()
+            .expect("Ghostty rich frame");
+        let combined = frame.cell(0, 0).unwrap();
+        assert_eq!(
+            combined.grapheme.codepoints().collect::<Vec<_>>(),
+            vec!['e' as u32, 0x301]
+        );
+        assert_eq!(combined.wide, zet_gpu::renderer::GhosttyCellWide::Narrow);
+        let lead = frame.cell(1, 0).unwrap();
+        assert_eq!(lead.ch, '界');
+        assert_eq!(lead.wide, zet_gpu::renderer::GhosttyCellWide::Wide);
+        let tail = frame.cell(2, 0).unwrap();
+        assert!(tail.grapheme.is_empty());
+        assert_eq!(tail.wide, zet_gpu::renderer::GhosttyCellWide::SpacerTail);
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn ghostty_rich_grapheme_limit_failure_clears_window_state() {
+        let (mut app, _tx) = s2c5_ghostty_search_app(80, 24, b"alpha");
+        app.pump_tab(0);
+        assert!(app.tabs[0].ghostty_frame.is_some());
+        s2c5_with_ghostty(&mut app, |ghostty| {
+            ghostty.fail_next_rich_grapheme_out_of_space();
+        });
+        app.pump_tab(0);
+        let err = app.engine_error.as_ref().expect("grapheme failure");
+        assert!(err.contains("graphemes_buf"), "{err}");
+        assert!(err.contains("65 elements"), "{err}");
+        assert!(app.tabs[0].ghostty_frame.is_none());
+        assert!(app.tabs[0].ghostty_background.is_none());
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn ghostty_frame_resolved_color_errors_clear_window_state() {
+        for (seam, expected_op) in [
+            ("foreground", "ghostty_terminal_get(color_foreground)"),
+            ("reverse mode", "ghostty_terminal_get(mode)"),
+            (
+                "row cell fg",
+                "ghostty_render_state_row_cells_get(fg_color)",
+            ),
+            (
+                "row cell bg",
+                "ghostty_render_state_row_cells_get(bg_color)",
+            ),
+        ] {
+            let (mut app, _tx) = s2c5_ghostty_search_app(80, 24, b"alpha");
+            app.pump_tab(0);
+            assert!(app.tabs[0].ghostty_frame.is_some(), "{seam}: initial frame");
+            assert!(
+                app.tabs[0].ghostty_background.is_some(),
+                "{seam}: initial background"
+            );
+            assert!(app.engine_error.is_none(), "{seam}: initial error state");
+
+            s2c5_with_ghostty(&mut app, |ghostty| match seam {
+                "foreground" => ghostty.fail_next_terminal_foreground(),
+                "reverse mode" => ghostty.fail_next_mode_query(),
+                "row cell fg" => ghostty.fail_next_row_cell_fg_color(),
+                "row cell bg" => ghostty.fail_next_row_cell_bg_color(),
+                _ => unreachable!(),
+            });
+            app.pump_tab(0);
+
+            let err = app
+                .engine_error
+                .as_ref()
+                .unwrap_or_else(|| panic!("{seam}: resolved color failure must fail closed"));
+            assert!(err.contains(expected_op), "{seam}: {err}");
+            assert!(
+                app.tabs[0].ghostty_frame.is_none(),
+                "{seam}: stale frame must be cleared"
+            );
+            assert!(
+                app.tabs[0].ghostty_background.is_none(),
+                "{seam}: stale background must be cleared"
+            );
+        }
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c5_ghostty_query_limit_is_utf8_bytes_and_rejects_before_ffi() {
+        let (mut app, _tx) = s2c5_ghostty_search_app(80, 24, b"alpha");
+        let ctrl_shift =
+            winit::keyboard::ModifiersState::CONTROL | winit::keyboard::ModifiersState::SHIFT;
+        app.handle_key_parts(
+            winit::keyboard::Key::Character("f".into()),
+            None,
+            true,
+            ctrl_shift,
+            None,
+        );
+        let at_limit = "é".repeat(crate::ghostty::MAX_SEARCH_NEEDLE_BYTES / 2);
+        assert_eq!(
+            at_limit.len(),
+            crate::ghostty::MAX_SEARCH_NEEDLE_BYTES,
+            "UTF-8 multi-byte query is exactly at the byte limit"
+        );
+        app.handle_key_parts(
+            winit::keyboard::Key::Character("é".into()),
+            Some(&at_limit),
+            true,
+            winit::keyboard::ModifiersState::empty(),
+            None,
+        );
+        assert_eq!(app.tabs[0].search.query, at_limit);
+        assert_eq!(app.tabs[0].search.ghostty.notice, None);
+        assert!(app.tabs[0].search.ghostty.next_turn.is_some());
+
+        // One more ASCII byte exceeds the limit and must be rejected before
+        // mutating the accepted query or touching the fallible FFI setter.
+        s2c5_with_ghostty(&mut app, |ghostty| ghostty.fail_next_search_set());
+        app.handle_key_parts(
+            winit::keyboard::Key::Character("a".into()),
+            Some("a"),
+            true,
+            winit::keyboard::ModifiersState::empty(),
+            None,
+        );
+        assert_eq!(
+            app.tabs[0].search.query, at_limit,
+            "oversized edit must not be accepted"
+        );
+        assert_eq!(
+            app.tabs[0].search.ghostty.notice,
+            Some(super::GhosttySearchNotice::QueryTooLong)
+        );
+        assert!(app.tabs[0].search.ghostty.overlay.is_none());
+        assert!(app.tabs[0].search.ghostty.progress.is_none());
+        assert!(app.tabs[0].search.ghostty.next_turn.is_none());
+        let status = app.ghostty_search_status_text().unwrap();
+        assert_eq!(status, "search: query too long");
+        assert!(status.len() < 64 && !status.contains('é'));
+
+        // The untouched setter-failure seam proves no FFI call happened for
+        // the oversized edit; the next valid edit consumes it and fails closed.
+        app.handle_key_parts(
+            winit::keyboard::Key::Named(winit::keyboard::NamedKey::Backspace),
+            None,
+            true,
+            winit::keyboard::ModifiersState::empty(),
+            None,
+        );
+        assert_eq!(app.tabs[0].search.query.len(), at_limit.len() - 2);
+        assert_eq!(
+            app.tabs[0].search.ghostty.notice,
+            Some(super::GhosttySearchNotice::Failed)
+        );
+        let status = app.ghostty_search_status_text().unwrap();
+        assert_eq!(status, "search: failed");
+        assert!(!status.contains('é'));
+        assert!(app.tabs[0].search.ghostty.next_turn.is_none());
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c5_ghostty_adapter_failures_fail_closed_with_content_free_notice_and_cancel() {
+        let ctrl_shift =
+            winit::keyboard::ModifiersState::CONTROL | winit::keyboard::ModifiersState::SHIFT;
+        let enter_find = |app: &mut App| {
+            app.handle_key_parts(
+                winit::keyboard::Key::Character("f".into()),
+                None,
+                true,
+                ctrl_shift,
+                None,
+            );
+        };
+        let type_query = |app: &mut App, query: &str| {
+            for ch in query.chars() {
+                let text = ch.to_string();
+                app.handle_key_parts(
+                    winit::keyboard::Key::Character(text.clone().into()),
+                    Some(&text),
+                    true,
+                    winit::keyboard::ModifiersState::empty(),
+                    None,
+                );
+            }
+        };
+        let assert_failed_closed = |app: &App, secret: &str| {
+            assert_eq!(
+                app.tabs[0].search.ghostty.notice,
+                Some(super::GhosttySearchNotice::Failed)
+            );
+            let status = app.ghostty_search_status_text().unwrap();
+            assert_eq!(status, "search: failed");
+            assert!(!status.contains(secret), "status leaked query: {status:?}");
+            assert!(app.tabs[0].search.ghostty.overlay.is_none());
+            assert!(app.tabs[0].search.ghostty.progress.is_none());
+            assert!(app.tabs[0].search.ghostty.next_turn.is_none());
+        };
+        let no_spin = |app: &mut App| {
+            let before = s2c5_ffi_counts(app);
+            app.service_ghostty_search_at(
+                std::time::Instant::now() + std::time::Duration::from_secs(1),
+            );
+            assert_eq!(s2c5_ffi_counts(app), before, "failed search must not spin");
+        };
+
+        // Setter failure: the changed query invalidates state and fails closed.
+        let (mut app, _tx) = s2c5_ghostty_search_app(80, 24, b"alpha");
+        enter_find(&mut app);
+        type_query(&mut app, "alph");
+        s2c5_with_ghostty(&mut app, |ghostty| ghostty.fail_next_search_set());
+        type_query(&mut app, "a");
+        assert_eq!(app.tabs[0].search.query, "alpha");
+        assert_failed_closed(&app, "alpha");
+        no_spin(&mut app);
+
+        // Feed failure on the first scheduled turn.
+        let (mut app, _tx) = s2c5_ghostty_search_app(80, 24, b"alpha\r\nalpha");
+        enter_find(&mut app);
+        type_query(&mut app, "alpha");
+        let deadline = app.tabs[0].search.ghostty.next_turn.unwrap();
+        s2c5_with_ghostty(&mut app, |ghostty| ghostty.fail_next_search_feed());
+        app.service_ghostty_search_at(deadline);
+        assert_failed_closed(&app, "alpha");
+        no_spin(&mut app);
+
+        // Tick failure after a successful feed.
+        let (mut app, _tx) = s2c5_ghostty_search_app(80, 24, b"alpha\r\nalpha\r\nalpha");
+        enter_find(&mut app);
+        type_query(&mut app, "alpha");
+        let deadline = app.tabs[0].search.ghostty.next_turn.unwrap();
+        app.service_ghostty_search_at(deadline);
+        let progress = app.tabs[0].search.ghostty.progress.unwrap();
+        assert_ne!(progress.status, crate::ghostty::SearchStatus::Complete);
+        let deadline = app.tabs[0].search.ghostty.next_turn.unwrap();
+        s2c5_with_ghostty(&mut app, |ghostty| ghostty.fail_next_search_tick());
+        app.service_ghostty_search_at(deadline);
+        assert_failed_closed(&app, "alpha");
+        no_spin(&mut app);
+
+        // Auto-selection failure when the new query first becomes fresh.
+        let (mut app, _tx) = s2c5_ghostty_search_app(80, 24, b"alpha\r\nalpha\r\nalpha");
+        enter_find(&mut app);
+        type_query(&mut app, "alpha");
+        s2c5_with_ghostty(&mut app, |ghostty| ghostty.fail_next_search_select());
+        for _ in 0..16 {
+            if app.tabs[0].search.ghostty.notice.is_some() {
+                break;
+            }
+            let deadline = app.tabs[0]
+                .search
+                .ghostty
+                .next_turn
+                .expect("pending search turn");
+            app.service_ghostty_search_at(deadline);
+        }
+        assert_failed_closed(&app, "alpha");
+        no_spin(&mut app);
+
+        // Explicit navigation failure and scalar-get failure also fail closed.
+        let (mut app, _tx) = s2c5_ghostty_search_app(80, 24, b"alpha\r\nalpha");
+        enter_find(&mut app);
+        type_query(&mut app, "alpha");
+        s2c5_drive_search_to_complete(&mut app);
+        s2c5_with_ghostty(&mut app, |ghostty| ghostty.fail_next_search_select());
+        app.handle_key_parts(
+            winit::keyboard::Key::Named(winit::keyboard::NamedKey::Enter),
+            None,
+            true,
+            winit::keyboard::ModifiersState::empty(),
+            None,
+        );
+        assert_failed_closed(&app, "alpha");
+        no_spin(&mut app);
+
+        let (mut app, _tx) = s2c5_ghostty_search_app(80, 24, b"alpha\r\nalpha");
+        enter_find(&mut app);
+        type_query(&mut app, "alpha");
+        s2c5_drive_search_to_complete(&mut app);
+        s2c5_with_ghostty(&mut app, |ghostty| ghostty.fail_next_search_get());
+        app.handle_key_parts(
+            winit::keyboard::Key::Named(winit::keyboard::NamedKey::Enter),
+            None,
+            true,
+            winit::keyboard::ModifiersState::empty(),
+            None,
+        );
+        assert_failed_closed(&app, "alpha");
+        no_spin(&mut app);
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c5_ghostty_terminal_mutations_discard_and_refresh_overlay() {
+        let (mut app, tx) = s2c5_ghostty_search_app(80, 24, &s2c_lines(60));
+        app.pump_tab(0);
+        s2c5_enter_and_type(&mut app, "L5");
+        s2c5_drive_search_to_complete(&mut app);
+        let primary_matches = app.tabs[0].search.ghostty.progress.unwrap().total_matches;
+        assert!(primary_matches >= 2);
+        assert!(app.tabs[0].search.ghostty.overlay.is_some());
+
+        // Wheel scroll moves the authoritative viewport; observer untouched.
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let observer_before = s2c_observer_snapshot(&app);
+        let (x, y) = s2c_point_inside(&app, cw, ch);
+        app.mouse_px = Some((x, y));
+        app.handle_mouse_wheel_event(MouseScrollDelta::LineDelta(0.0, 1.0));
+        assert_eq!(s2c_frame_top(&app), "L33");
+        assert_eq!(s2c_observer_snapshot(&app), observer_before);
+        assert!(app.tabs[0].search.ghostty.overlay.is_none());
+        assert!(app.tabs[0].search.ghostty.progress.is_none());
+        assert_eq!(
+            app.ghostty_search_status_text().as_deref(),
+            Some("search: L5 (searching)")
+        );
+        assert!(app.tabs[0].search.ghostty.next_turn.is_some());
+        s2c5_drive_search_to_complete(&mut app);
+        let scrolled = app.tabs[0]
+            .search
+            .ghostty
+            .overlay
+            .as_ref()
+            .expect("fresh overlay after scroll");
+        assert!(!scrolled.matches.is_empty());
+        assert!(scrolled.matches.iter().all(|span| span.row < 24));
+        assert!(
+            scrolled.selected.len() <= 1,
+            "selected highlight is only present while the selected match is visible"
+        );
+        assert!(scrolled
+            .selected
+            .iter()
+            .all(|span| scrolled.matches.contains(span)));
+
+        // Return to live output before testing PTY mutation invalidation.
+        app.mouse_px = Some((x, y));
+        app.handle_mouse_wheel_event(MouseScrollDelta::LineDelta(0.0, -1.0));
+        assert_eq!(s2c_frame_top(&app), "L36");
+        assert!(app.tabs[0].search.ghostty.overlay.is_none());
+        s2c5_drive_search_to_complete(&mut app);
+        assert!(app.tabs[0].search.ghostty.overlay.is_some());
+
+        // PTY output invalidates synchronously in pump and refreshes on schedule.
+        tx.send(b"\r\nL57 extra".to_vec()).unwrap();
+        app.pump_tab(0);
+        assert!(s2b_frame_has(&app, "L57 extra"));
+        assert!(app.tabs[0].search.ghostty.overlay.is_none());
+        assert!(app.tabs[0].search.ghostty.progress.is_none());
+        assert_eq!(
+            app.ghostty_search_status_text().as_deref(),
+            Some("search: L5 (searching)")
+        );
+        assert!(app.tabs[0].search.ghostty.next_turn.is_some());
+        s2c5_drive_search_to_complete(&mut app);
+        assert!(app.tabs[0].search.ghostty.overlay.is_some());
+
+        // Layout resize invalidates old spans and refreshes to the new dimensions.
+        app.toggle_rail();
+        assert!(app.tabs[0].search.ghostty.overlay.is_none());
+        assert!(app.tabs[0].search.ghostty.progress.is_none());
+        assert!(app.tabs[0].search.ghostty.next_turn.is_some());
+        app.pump_tab(0);
+        let vp = app.frame_layout().term;
+        let frame = app.tabs[0].ghostty_frame.as_ref().expect("resized frame");
+        assert_eq!(
+            (frame.cols, frame.rows),
+            (vp.cols as usize, vp.rows as usize)
+        );
+        s2c5_drive_search_to_complete(&mut app);
+        assert_eq!(
+            app.tabs[0].search.ghostty.overlay_dims,
+            Some((vp.cols as u16, vp.rows as u16))
+        );
+        assert!(app.tabs[0].search.ghostty.overlay.is_some());
+        let before_alt_matches = app.tabs[0].search.ghostty.progress.unwrap().total_matches;
+
+        // Alternate screen switch discards/refreshes scoped results and returns
+        // to the retained primary results without combining screens.
+        tx.send(b"\x1b[?1049hALT L5\r\nL5 alt".to_vec()).unwrap();
+        app.pump_tab(0);
+        assert!(app.tabs[0].was_alt);
+        assert!(app.tabs[0].search.ghostty.overlay.is_none());
+        assert!(app.tabs[0].search.ghostty.progress.is_none());
+        assert!(app.tabs[0].search.ghostty.next_turn.is_some());
+        s2c5_drive_search_to_complete(&mut app);
+        assert_eq!(
+            app.tabs[0].search.ghostty.progress.unwrap().total_matches,
+            2
+        );
+        assert!(app.tabs[0].search.ghostty.overlay.is_some());
+        tx.send(b"\x1b[?1049l".to_vec()).unwrap();
+        app.pump_tab(0);
+        assert!(!app.tabs[0].was_alt);
+        assert!(app.tabs[0].search.ghostty.overlay.is_none());
+        s2c5_drive_search_to_complete(&mut app);
+        assert_eq!(
+            app.tabs[0].search.ghostty.progress.unwrap().total_matches,
+            before_alt_matches,
+            "returning to primary restores retained primary results"
+        );
+
+        // A frame/layout dimension mismatch discards overlays.
+        if let Some(frame) = app.tabs[0].ghostty_frame.as_mut() {
+            frame.cols += 1;
+        }
+        assert!(!app.extract_ghostty_search_overlay(0).unwrap());
+        assert!(app.tabs[0].search.ghostty.overlay.is_none());
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    fn s2c5_ghostty_two_tabs_app(
+        feed0: &[u8],
+        feed1: &[u8],
+    ) -> (
+        App,
+        std::sync::mpsc::Sender<Vec<u8>>,
+        std::sync::mpsc::Sender<Vec<u8>>,
+    ) {
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let mut app = s2b_ghostty_mouse_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            None,
+            feed0,
+        );
+        let mut tab = make_test_tab();
+        tab.engine = super::TerminalEngine::init(super::EngineKind::Ghostty).unwrap();
+        if !feed1.is_empty() {
+            tab.engine.feed(feed1, &mut tab.term).unwrap();
+        }
+        let (tx0, rx0) = std::sync::mpsc::channel();
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        app.tabs[0].rx = Some(rx0);
+        tab.rx = Some(rx1);
+        app.tabs.push(tab);
+        app.fit_all();
+        app.pump_tab(0);
+        app.pump_tab(1);
+        (app, tx0, tx1)
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c5_ghostty_search_only_schedules_active_tab_and_cancels_on_background() {
+        let (mut app, _tx0, tx1) = s2c5_ghostty_two_tabs_app(&s2c_lines(40), &s2c_lines(40));
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.active, 0);
+
+        // Pending search on the active tab is cancelled when it goes background.
+        s2c5_enter_and_type(&mut app, "L5");
+        assert!(app.tabs[0].search.ghostty.next_turn.is_some());
+        let tab0_before = s2c5_ffi_counts_at(&app, 0);
+        app.cycle_tab(1);
+        assert_eq!(app.active, 1);
+        assert!(app.tabs[0].search.on, "find session stays per-tab");
+        assert_eq!(app.tabs[0].search.query, "L5");
+        assert!(app.tabs[0].search.ghostty.overlay.is_none());
+        assert!(app.tabs[0].search.ghostty.progress.is_none());
+        assert!(app.tabs[0].search.ghostty.next_turn.is_none());
+        assert!(app.tabs[1].search.ghostty.next_turn.is_none());
+        let tab1_before = s2c5_ffi_counts_at(&app, 1);
+        app.service_ghostty_search_at(
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+        );
+        assert_eq!(
+            s2c5_ffi_counts_at(&app, 0),
+            tab0_before,
+            "background tab must not advance while inactive"
+        );
+        assert_eq!(s2c5_ffi_counts_at(&app, 1), tab1_before);
+
+        // Search the second tab actively.
+        s2c5_enter_and_type(&mut app, "L5");
+        s2c5_drive_search_to_complete(&mut app);
+        let tab1_done = s2c5_ffi_counts_at(&app, 1);
+        assert!(app.tabs[1].search.ghostty.overlay.is_some());
+
+        // Returning to tab 0 cancels tab 1 and refreshes tab 0 on activation.
+        app.cycle_tab(1);
+        assert_eq!(app.active, 0);
+        assert!(app.tabs[1].search.ghostty.overlay.is_none());
+        assert!(app.tabs[1].search.ghostty.progress.is_none());
+        assert!(app.tabs[1].search.ghostty.next_turn.is_none());
+        assert!(app.tabs[0].search.ghostty.overlay.is_none());
+        assert!(app.tabs[0].search.ghostty.progress.is_none());
+        assert!(app.tabs[0].search.ghostty.next_turn.is_some());
+        s2c5_drive_search_to_complete(&mut app);
+        assert!(app.tabs[0].search.ghostty.overlay.is_some());
+        assert_eq!(
+            s2c5_ffi_counts_at(&app, 1),
+            tab1_done,
+            "inactive tab 1 must not perform search work"
+        );
+
+        // Background PTY output invalidates but never schedules the inactive tab.
+        tx1.send(b"\r\nL50 background".to_vec()).unwrap();
+        app.pump_tab(1);
+        assert!(app.tabs[1].search.on);
+        assert!(app.tabs[1].search.ghostty.overlay.is_none());
+        assert!(app.tabs[1].search.ghostty.progress.is_none());
+        assert!(app.tabs[1].search.ghostty.next_turn.is_none());
+        assert_eq!(
+            s2c5_ffi_counts_at(&app, 1),
+            tab1_done,
+            "background output must not run search FFI off the active tab"
+        );
+
+        // Reactivating tab 1 refreshes against the mutated authoritative screen.
+        let tab0_done = s2c5_ffi_counts_at(&app, 0);
+        app.cycle_tab(1);
+        assert_eq!(app.active, 1);
+        assert!(app.tabs[0].search.ghostty.overlay.is_none());
+        assert!(app.tabs[0].search.ghostty.next_turn.is_none());
+        assert!(app.tabs[1].search.ghostty.overlay.is_none());
+        assert!(app.tabs[1].search.ghostty.next_turn.is_some());
+        s2c5_drive_search_to_complete(&mut app);
+        assert!(app.tabs[1].search.ghostty.overlay.is_some());
+        assert!(s2b_frame_has_tab(&app, 1, "L50 background"));
+        assert_eq!(s2c5_ffi_counts_at(&app, 0), tab0_done);
+
+        // Closing the active searched tab drops its state and activates/
+        // refreshes the remaining tab; no stale schedule survives.
+        app.finalize_tab_for_closure(1);
+        app.remove_active_tab();
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.active, 0);
+        assert!(app.tabs[0].search.on);
+        assert!(app.tabs[0].search.ghostty.overlay.is_none());
+        assert!(app.tabs[0].search.ghostty.progress.is_none());
+        assert!(app.tabs[0].search.ghostty.next_turn.is_some());
+        app.pump_tab(0);
+        s2c5_drive_search_to_complete(&mut app);
+        assert!(app.tabs[0].search.ghostty.overlay.is_some());
+        assert!(app.tabs[0].search.ghostty.next_turn.is_none());
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c5_ghostty_search_cancel_on_empty_exit_and_never_spins() {
+        let (mut app, _tx) = s2c5_ghostty_search_app(80, 24, &s2c_lines(60));
+        app.pump_tab(0);
+        s2c5_enter_and_type(&mut app, "L5");
+        assert!(app.tabs[0].search.ghostty.next_turn.is_some());
+        for _ in 0..2 {
+            app.handle_key_parts(
+                winit::keyboard::Key::Named(winit::keyboard::NamedKey::Backspace),
+                None,
+                true,
+                winit::keyboard::ModifiersState::empty(),
+                None,
+            );
+        }
+        assert_eq!(app.tabs[0].search.query, "");
+        assert!(app.tabs[0].search.ghostty.next_turn.is_none());
+        assert!(app.tabs[0].search.ghostty.progress.is_none());
+        assert!(app.tabs[0].search.ghostty.overlay.is_none());
+        assert_eq!(
+            app.ghostty_search_status_text().as_deref(),
+            Some("search: (type to find)")
+        );
+        let before = s2c5_ffi_counts(&app);
+        app.service_ghostty_search_at(
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+        );
+        assert_eq!(s2c5_ffi_counts(&app), before);
+
+        // A scheduled query exits cleanly and does not continue afterward.
+        s2c5_enter_and_type(&mut app, "L5");
+        assert!(app.tabs[0].search.ghostty.next_turn.is_some());
+        let deadline = app.tabs[0].search.ghostty.next_turn.unwrap();
+        app.handle_key_parts(
+            winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape),
+            None,
+            true,
+            winit::keyboard::ModifiersState::empty(),
+            None,
+        );
+        assert!(!app.tabs[0].search.on);
+        assert!(app.tabs[0].search.ghostty.next_turn.is_none());
+        assert!(app.tabs[0].search.ghostty.progress.is_none());
+        assert!(app.tabs[0].search.ghostty.overlay.is_none());
+        assert!(app.tabs[0].search.ghostty.notice.is_none());
+        assert_eq!(app.ghostty_search_status_text(), None);
+        let before = s2c5_ffi_counts(&app);
+        app.service_ghostty_search_at(deadline);
+        app.service_ghostty_search_at(
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+        );
+        assert_eq!(
+            s2c5_ffi_counts(&app),
+            before,
+            "exited search must not perform any scheduled FFI work"
+        );
+        // Re-enter starts empty again with no stale query/search work.
+        s2c5_enter_and_type(&mut app, "");
+        assert_eq!(app.tabs[0].search.query, "");
+        assert!(app.tabs[0].search.ghostty.next_turn.is_none());
+        assert!(app.tabs[0].search.ghostty.overlay.is_none());
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c5_ghostty_render_snapshot_discards_mismatch_stale_and_error() {
+        let (mut app, _tx) = s2c5_ghostty_search_app(80, 24, &s2c_lines(60));
+        app.pump_tab(0);
+        s2c5_enter_and_type(&mut app, "L5");
+        s2c5_drive_search_to_complete(&mut app);
+        let vp = app.frame_layout().term;
+        let gpu_vp = zet_gpu::renderer::Viewport {
+            x: vp.x,
+            y: vp.y,
+            cols: vp.cols,
+            rows: vp.rows,
+        };
+        assert!(app.ghostty_search_deadline().is_none());
+        let overlay = app
+            .ghostty_search_render_overlay(gpu_vp)
+            .expect("fresh matching overlay reaches the renderer");
+        assert_eq!(Some(&overlay), app.tabs[0].search.ghostty.overlay.as_ref());
+
+        // Viewport mismatch discards spans and schedules a paced refresh.
+        let wrong = zet_gpu::renderer::Viewport {
+            cols: gpu_vp.cols.saturating_add(1),
+            ..gpu_vp
+        };
+        assert!(app.ghostty_search_render_overlay(wrong).is_none());
+        assert!(app.tabs[0].search.ghostty.overlay.is_none());
+        assert!(app.tabs[0].search.ghostty.progress.is_none());
+        assert_eq!(
+            app.ghostty_search_deadline(),
+            app.tabs[0].search.ghostty.next_turn
+        );
+        assert!(app.ghostty_search_deadline().is_some());
+        s2c5_drive_search_to_complete(&mut app);
+        assert!(app.ghostty_search_render_overlay(gpu_vp).is_some());
+
+        // Authoritative frame dimension mismatch also discards overlays.
+        app.tabs[0].ghostty_frame.as_mut().unwrap().rows += 1;
+        assert!(app.ghostty_search_render_overlay(gpu_vp).is_none());
+        assert!(app.tabs[0].search.ghostty.overlay.is_none());
+        assert!(app.tabs[0].search.ghostty.next_turn.is_some());
+        app.pump_tab(0);
+        s2c5_drive_search_to_complete(&mut app);
+        assert!(app.ghostty_search_render_overlay(gpu_vp).is_some());
+
+        // Stale progress never reaches the renderer.
+        app.tabs[0].search.ghostty.progress.as_mut().unwrap().stale = true;
+        assert!(app.ghostty_search_render_overlay(gpu_vp).is_none());
+        assert!(app.tabs[0].search.ghostty.overlay.is_none());
+
+        // Adapter/engine errors discard overlays and render a content-free notice.
+        let (mut app, _tx) = s2c5_ghostty_search_app(80, 24, b"alpha\r\nalpha");
+        app.pump_tab(0);
+        s2c5_enter_and_type(&mut app, "alpha");
+        let deadline = app.tabs[0].search.ghostty.next_turn.unwrap();
+        s2c5_with_ghostty(&mut app, |ghostty| ghostty.fail_next_search_feed());
+        app.service_ghostty_search_at(deadline);
+        let vp = app.frame_layout().term;
+        let gpu_vp = zet_gpu::renderer::Viewport {
+            x: vp.x,
+            y: vp.y,
+            cols: vp.cols,
+            rows: vp.rows,
+        };
+        assert!(app.ghostty_search_render_overlay(gpu_vp).is_none());
+        assert_eq!(
+            app.ghostty_search_status_text().as_deref(),
+            Some("search: failed")
+        );
+        app.engine_error = Some("engine failed".to_string());
+        assert!(app.ghostty_search_render_overlay(gpu_vp).is_none());
+        assert!(app.tabs[0].search.ghostty.overlay.is_none());
+        assert!(app.ghostty_search_deadline().is_none());
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c5_ghostty_status_text_is_bounded_and_independent_of_observer_cursor() {
+        let (mut app, _tx) = s2c5_ghostty_search_app(80, 24, &s2c_lines(60));
+        app.pump_tab(0);
+        let observer_before = s2c_observer_snapshot(&app);
+        let ctrl_shift =
+            winit::keyboard::ModifiersState::CONTROL | winit::keyboard::ModifiersState::SHIFT;
+        app.handle_key_parts(
+            winit::keyboard::Key::Character("f".into()),
+            None,
+            true,
+            ctrl_shift,
+            None,
+        );
+        let long = "x".repeat(100);
+        app.handle_key_parts(
+            winit::keyboard::Key::Character("x".into()),
+            Some(&long),
+            true,
+            winit::keyboard::ModifiersState::empty(),
+            None,
+        );
+        let status = app.ghostty_search_status_text().unwrap();
+        assert_eq!(status, format!("search: {}... (searching)", "x".repeat(48)));
+        assert!(status.len() < 80, "status strip preview is bounded");
+        assert!(!status.contains(&long));
+        assert_eq!(s2c_observer_snapshot(&app), observer_before);
+        assert!(app.tabs[0].ghost.visible().is_none());
+        assert_eq!(
+            app.ghostty_search_deadline(),
+            app.tabs[0].search.ghostty.next_turn
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c5_ghostty_find_entry_and_query_edit_keep_observer_and_ghost_isolated() {
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let mut app = s2b_ghostty_mouse_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            None,
+            &s2c_lines(60),
+        );
+        app.pump_tab(0);
+        app.tabs[0].term.feed(b"\r\nOBSERVER_ONLY");
+        app.tabs[0].ghost.reset();
+        let frame_before = s2b_frame_rows(&app);
+        let observer_before = s2c_observer_snapshot(&app);
+        let ctrl_shift =
+            winit::keyboard::ModifiersState::CONTROL | winit::keyboard::ModifiersState::SHIFT;
+        app.handle_key_parts(
+            winit::keyboard::Key::Character("f".into()),
+            None,
+            true,
+            ctrl_shift,
+            None,
+        );
+        assert!(app.tabs[0].search.on, "Ctrl+Shift+F enters Ghostty find");
+        assert_eq!(app.tabs[0].search.query, "");
+        assert!(app.tabs[0].search.matches.is_empty());
+        assert!(
+            app.tabs[0].ghost.visible().is_none(),
+            "find status must never use the ghost notice"
+        );
+        for ch in ["L", "5", "9"] {
+            app.handle_key_parts(
+                winit::keyboard::Key::Character(ch.into()),
+                Some(ch),
+                true,
+                winit::keyboard::ModifiersState::empty(),
+                None,
+            );
+        }
+        assert_eq!(app.tabs[0].search.query, "L59");
+        assert!(
+            app.tabs[0].search.matches.is_empty(),
+            "observer search matches are never populated in Ghostty mode"
+        );
+        assert_eq!(
+            s2c_observer_snapshot(&app),
+            observer_before,
+            "find editing must not touch the passive observer"
+        );
+        assert_eq!(s2b_frame_rows(&app), frame_before);
+        app.handle_key_parts(
+            winit::keyboard::Key::Named(winit::keyboard::NamedKey::Backspace),
+            None,
+            true,
+            winit::keyboard::ModifiersState::empty(),
+            None,
+        );
+        assert_eq!(app.tabs[0].search.query, "L5");
+        app.handle_key_parts(
+            winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape),
+            None,
+            true,
+            winit::keyboard::ModifiersState::empty(),
+            None,
+        );
+        assert!(!app.tabs[0].search.on);
+        assert!(app.tabs[0].search.matches.is_empty());
+        assert!(app.tabs[0].ghost.visible().is_none());
+        assert_eq!(s2c_observer_snapshot(&app), observer_before);
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c2_ghostty_local_drag_forward_and_reverse_copy_same_selection() {
+        use winit::dpi::PhysicalPosition;
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let mut app = s2b_ghostty_mouse_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            None,
+            b"hello world\r\nsecond line",
+        );
+        let vp = app.frame_layout().term;
+        let x = |col: usize, frac: f64| -> f64 { (vp.x as f64 + col as f64 + frac) * cw as f64 };
+        let y = (vp.y as f64 + 0.5) * ch as f64;
+        let ctrl_shift =
+            winit::keyboard::ModifiersState::CONTROL | winit::keyboard::ModifiersState::SHIFT;
+        let copy = |app: &mut App| {
+            super::reset_test_clipboard(None);
+            app.handle_key_parts(
+                winit::keyboard::Key::Character("c".into()),
+                Some("c"),
+                true,
+                ctrl_shift,
+                None,
+            );
+            super::test_clipboard()
+        };
+
+        // Forward drag: cell 0 (click left of midpoint) to cell 4 (right).
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(0, 0.2), y));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(4, 0.8), y));
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        assert_eq!(
+            copy(&mut app),
+            Some("hello".to_string()),
+            "forward Ghostty drag must select and copy exact formatter text"
+        );
+
+        // Reverse drag: cell 4 (click right of midpoint) to cell 0 (left).
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(4, 0.8), y));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(0, 0.2), y));
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        assert_eq!(
+            copy(&mut app),
+            Some("hello".to_string()),
+            "reverse Ghostty drag must select the same text as forward"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c2_ghostty_click_without_drag_yields_no_copy() {
+        use winit::dpi::PhysicalPosition;
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let mut app = s2b_ghostty_mouse_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            None,
+            b"hello world\r\nsecond line",
+        );
+        let vp = app.frame_layout().term;
+        let x = |col: usize, frac: f64| -> f64 { (vp.x as f64 + col as f64 + frac) * cw as f64 };
+        let y = (vp.y as f64 + 0.5) * ch as f64;
+        super::reset_test_clipboard(Some("SENTINEL"));
+
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(0, 0.2), y));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        assert_eq!(
+            super::test_clipboard(),
+            Some("SENTINEL".to_string()),
+            "click without drag must not copy or alter clipboard"
+        );
+
+        // A completed drag still uses the existing select-to-copy gesture.
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(0, 0.2), y));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(4, 0.8), y));
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        assert_eq!(
+            super::test_clipboard(),
+            Some("hello".to_string()),
+            "completed Ghostty drag must copy the native selection on release"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c2_ghostty_boundary_click_clears_native_selection_without_copy() {
+        use winit::dpi::PhysicalPosition;
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let mut app = s2b_ghostty_mouse_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            None,
+            b"hello world\r\nsecond line",
+        );
+        let vp = app.frame_layout().term;
+        let x = |col: usize, frac: f64| -> f64 { (vp.x as f64 + col as f64 + frac) * cw as f64 };
+        let y = (vp.y as f64 + 0.5) * ch as f64;
+        let ctrl_shift =
+            winit::keyboard::ModifiersState::CONTROL | winit::keyboard::ModifiersState::SHIFT;
+        let copy = |app: &mut App| {
+            super::reset_test_clipboard(None);
+            app.handle_key_parts(
+                winit::keyboard::Key::Character("c".into()),
+                Some("c"),
+                true,
+                ctrl_shift,
+                None,
+            );
+            super::test_clipboard()
+        };
+        let select_hello = |app: &mut App| {
+            app.handle_cursor_moved_event(PhysicalPosition::new(x(0, 0.2), y));
+            app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+            app.handle_cursor_moved_event(PhysicalPosition::new(x(4, 0.8), y));
+            app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        };
+        let right_edge_x = (vp.x as f64 + vp.cols as f64) * cw as f64;
+        let bottom_edge_y = (vp.y as f64 + vp.rows as f64) * ch as f64;
+        for (label, edge_x, edge_y) in [
+            ("right", right_edge_x, y),
+            ("bottom", x(10, 0.5), bottom_edge_y),
+        ] {
+            select_hello(&mut app);
+            assert_eq!(
+                copy(&mut app),
+                Some("hello".to_string()),
+                "normal inside-viewport selection must copy before {label}-edge click"
+            );
+
+            super::reset_test_clipboard(Some("SENTINEL"));
+            app.handle_cursor_moved_event(PhysicalPosition::new(edge_x, edge_y));
+            app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+            assert!(
+                !app.tabs[0].selecting,
+                "{label}-edge press must not start a real selection gesture"
+            );
+            app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+            assert_eq!(
+                super::test_clipboard(),
+                Some("SENTINEL".to_string()),
+                "{label}-edge click must not copy the previous native selection"
+            );
+            assert_eq!(
+                copy(&mut app),
+                None,
+                "{label}-edge click must clear the previous native selection"
+            );
+        }
+
+        // An ordinary inside-viewport drag still selects and copies afterward.
+        select_hello(&mut app);
+        assert_eq!(
+            copy(&mut app),
+            Some("hello".to_string()),
+            "normal inside-viewport selection must still work after boundary clicks"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c2_ghostty_alt_screen_untracked_wheel_clears_selection_without_scroll() {
+        use winit::dpi::PhysicalPosition;
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let mut app = s2b_ghostty_mouse_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            None,
+            &s2c_lines(60),
+        );
+        app.pump_tab(0);
+        {
+            let tab = &mut app.tabs[0];
+            tab.engine
+                .feed(
+                    b"\x1b[?1049h\x1b[Hhello world\r\nsecond line",
+                    &mut tab.term,
+                )
+                .unwrap();
+        }
+        app.pump_tab(0);
+        assert!(
+            app.tabs[0].was_alt,
+            "fixture must be on the alternate screen"
+        );
+
+        let vp = app.frame_layout().term;
+        let x = |col: usize, frac: f64| -> f64 { (vp.x as f64 + col as f64 + frac) * cw as f64 };
+        let y = (vp.y as f64 + 0.5) * ch as f64;
+        let ctrl_shift =
+            winit::keyboard::ModifiersState::CONTROL | winit::keyboard::ModifiersState::SHIFT;
+        let copy = |app: &mut App| {
+            super::reset_test_clipboard(None);
+            app.handle_key_parts(
+                winit::keyboard::Key::Character("c".into()),
+                Some("c"),
+                true,
+                ctrl_shift,
+                None,
+            );
+            super::test_clipboard()
+        };
+
+        // Establish a native Ghostty selection on the alternate screen.
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(0, 0.2), y));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(4, 0.8), y));
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        assert_eq!(
+            copy(&mut app),
+            Some("hello".to_string()),
+            "alternate-screen drag must establish a copyable native selection"
+        );
+        assert!(
+            app.tabs[0]
+                .ghostty_frame
+                .as_ref()
+                .unwrap()
+                .cell(0, 0)
+                .unwrap()
+                .bg
+                .is_some(),
+            "fixture selection must be rendered before the wheel"
+        );
+
+        // Seed stale observer selection state too; wheel must clear both.
+        app.tabs[0].selection = Some(zet_gpu::selection::Selection::new((0, 0), (2, 0)));
+        app.tabs[0].selecting = true;
+        app.mouse_px = Some((x(10, 0.5), y));
+        let frame_before = s2b_frame_rows(&app);
+        let observer_before = s2c_observer_snapshot(&app);
+        super::reset_test_clipboard(Some("SENTINEL"));
+
+        // Tracking is off by default; this is a non-tracking alternate-screen wheel.
+        app.handle_mouse_wheel_event(MouseScrollDelta::LineDelta(0.0, 1.0));
+
+        assert_eq!(
+            s2b_frame_rows(&app),
+            frame_before,
+            "alternate-screen wheel must not scroll the Ghostty viewport"
+        );
+        assert_eq!(
+            s2c_observer_snapshot(&app),
+            observer_before,
+            "alternate-screen wheel must not scroll the observer/history"
+        );
+        assert_eq!(
+            super::test_clipboard(),
+            Some("SENTINEL".to_string()),
+            "alternate-screen wheel must not copy the previous selection"
+        );
+        assert_eq!(
+            copy(&mut app),
+            None,
+            "alternate-screen wheel must clear the native selection"
+        );
+        assert!(
+            app.tabs[0]
+                .ghostty_frame
+                .as_ref()
+                .unwrap()
+                .cell(0, 0)
+                .unwrap()
+                .bg
+                .is_none(),
+            "cleared selection highlight must not remain in the Ghostty frame"
+        );
+        assert!(!app.tabs[0].selecting, "wheel must clear selecting state");
+        assert!(
+            app.tabs[0].selection.is_none(),
+            "wheel must clear stale observer selection"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c2_ghostty_select_all_copies_scrollback_plus_active_screen() {
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let mut app = s2b_ghostty_mouse_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            None,
+            &s2c_lines(60),
+        );
+        app.pump_tab(0);
+        let expected = (0..60)
+            .map(|i| format!("L{i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        super::reset_test_clipboard(Some("SENTINEL"));
+        let ctrl_shift =
+            winit::keyboard::ModifiersState::CONTROL | winit::keyboard::ModifiersState::SHIFT;
+        app.handle_key_parts(
+            winit::keyboard::Key::Character("a".into()),
+            Some("a"),
+            true,
+            ctrl_shift,
+            None,
+        );
+        app.handle_key_parts(
+            winit::keyboard::Key::Character("c".into()),
+            Some("c"),
+            true,
+            ctrl_shift,
+            None,
+        );
+        assert_eq!(
+            super::test_clipboard(),
+            Some(expected),
+            "Ghostty select-all must select scrollback plus active screen via terminal APIs"
+        );
+        assert!(
+            app.tabs[0].selection.is_none(),
+            "observer selection must stay unused in Ghostty mode"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c2_ghostty_copy_matches_unwrapped_formatter_output_not_observer() {
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let line = format!("{}!", "0123456789".repeat(8));
+        assert_eq!(line.chars().count(), 81);
+        let mut app = s2b_ghostty_mouse_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            None,
+            line.as_bytes(),
+        );
+        // Deliberately diverge the passive observer with unrelated text.
+        app.tabs[0].term.feed(b"OBSERVER_ONLY");
+        app.pump_tab(0);
+
+        super::reset_test_clipboard(Some("SENTINEL"));
+        let ctrl_shift =
+            winit::keyboard::ModifiersState::CONTROL | winit::keyboard::ModifiersState::SHIFT;
+        app.handle_key_parts(
+            winit::keyboard::Key::Character("a".into()),
+            Some("a"),
+            true,
+            ctrl_shift,
+            None,
+        );
+        app.handle_key_parts(
+            winit::keyboard::Key::Character("c".into()),
+            Some("c"),
+            true,
+            ctrl_shift,
+            None,
+        );
+        let copied = super::test_clipboard().expect("Ghostty copy must write clipboard");
+        assert_eq!(
+            copied, line,
+            "copied bytes must equal the Ghostty plain formatter output with unwrap+trim"
+        );
+        assert!(
+            !copied.contains("OBSERVER"),
+            "copied output must never come from the zet-term observer"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c3_ghostty_local_drag_copies_wide_unicode_and_wrapped_text() {
+        use winit::dpi::PhysicalPosition;
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let ctrl_shift =
+            winit::keyboard::ModifiersState::CONTROL | winit::keyboard::ModifiersState::SHIFT;
+
+        // (1) Wide CJK + combining + emoji selection via the real drag path.
+        let wide = "A界e\u{0301}😀Z";
+        let mut app = s2b_ghostty_mouse_app(
+            16,
+            8,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            None,
+            wide.as_bytes(),
+        );
+        // Deliberately diverge the passive observer to prove isolation.
+        app.tabs[0].term.feed(b"OBSERVER_ONLY");
+        app.pump_tab(0);
+        let vp = app.frame_layout().term;
+        let x = |col: usize, frac: f64| -> f64 { (vp.x as f64 + col as f64 + frac) * cw as f64 };
+        let y = (vp.y as f64 + 0.5) * ch as f64;
+        let copy = |app: &mut App| {
+            super::reset_test_clipboard(None);
+            app.handle_key_parts(
+                winit::keyboard::Key::Character("c".into()),
+                Some("c"),
+                true,
+                ctrl_shift,
+                None,
+            );
+            super::test_clipboard()
+        };
+
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(0, 0.2), y));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(6, 0.8), y));
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        let copied = copy(&mut app).expect("wide/emoji/combining selection copy");
+        assert_eq!(copied, wide);
+        assert_eq!(copied.as_bytes(), wide.as_bytes());
+        assert!(!copied.contains("OBSERVER"));
+
+        // (3) Wide-glyph end-cell and reversed drag through the window path.
+        let mut app = s2b_ghostty_mouse_app(
+            16,
+            8,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            None,
+            "A界B".as_bytes(),
+        );
+        let vp = app.frame_layout().term;
+        let x = |col: usize, frac: f64| -> f64 { (vp.x as f64 + col as f64 + frac) * cw as f64 };
+        let y = (vp.y as f64 + 0.5) * ch as f64;
+        let copy = |app: &mut App| {
+            super::reset_test_clipboard(None);
+            app.handle_key_parts(
+                winit::keyboard::Key::Character("c".into()),
+                Some("c"),
+                true,
+                ctrl_shift,
+                None,
+            );
+            super::test_clipboard()
+        };
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(0, 0.2), y));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(2, 0.8), y));
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        assert_eq!(copy(&mut app), Some("A界".to_string()));
+
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(3, 0.8), y));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(2, 0.2), y));
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        assert_eq!(
+            copy(&mut app),
+            Some("界B".to_string()),
+            "reverse window drag ending on wide tail must include the glyph"
+        );
+
+        // (2) Soft wrap vs explicit newline through the window drag path.
+        let cols = app.frame_layout().term.cols as usize;
+        let wrapped_line = format!("{}end", "x".repeat(cols));
+        let mut wrapped = s2b_ghostty_mouse_app(
+            cols,
+            8,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            None,
+            wrapped_line.as_bytes(),
+        );
+        let vp = wrapped.frame_layout().term;
+        let x = |col: usize, frac: f64| -> f64 { (vp.x as f64 + col as f64 + frac) * cw as f64 };
+        let y = |row: usize| -> f64 { (vp.y as f64 + row as f64 + 0.5) * ch as f64 };
+        wrapped.handle_cursor_moved_event(PhysicalPosition::new(x(0, 0.2), y(0)));
+        wrapped.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        wrapped.handle_cursor_moved_event(PhysicalPosition::new(x(2, 0.8), y(1)));
+        wrapped.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        assert_eq!(
+            copy(&mut wrapped),
+            Some(wrapped_line.clone()),
+            "soft-wrapped selection must copy one unwrapped line"
+        );
+
+        let explicit_line = format!("{}\r\nend", "x".repeat(cols));
+        let explicit_expected = format!("{}\nend", "x".repeat(cols));
+        let mut explicit = s2b_ghostty_mouse_app(
+            cols,
+            8,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            None,
+            explicit_line.as_bytes(),
+        );
+        let vp = explicit.frame_layout().term;
+        let x = |col: usize, frac: f64| -> f64 { (vp.x as f64 + col as f64 + frac) * cw as f64 };
+        let y = |row: usize| -> f64 { (vp.y as f64 + row as f64 + 0.5) * ch as f64 };
+        explicit.handle_cursor_moved_event(PhysicalPosition::new(x(0, 0.2), y(0)));
+        explicit.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        explicit.handle_cursor_moved_event(PhysicalPosition::new(x(2, 0.8), y(1)));
+        explicit.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        assert_eq!(
+            copy(&mut explicit),
+            Some(explicit_expected),
+            "explicit newline selection must preserve the newline"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c2_ghostty_stale_observer_selection_cannot_render_or_copy() {
+        use winit::dpi::PhysicalPosition;
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let mut app = s2b_ghostty_mouse_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            None,
+            b"hello world\r\nsecond line",
+        );
+        app.tabs[0].term.feed(b"OBSERVER_TEXT\r\nOBSERVER_ROW");
+        app.pump_tab(0);
+        let vp = app.frame_layout().term;
+        let x = |col: usize, frac: f64| -> f64 { (vp.x as f64 + col as f64 + frac) * cw as f64 };
+        let y = (vp.y as f64 + 0.5) * ch as f64;
+
+        app.tabs[0].selection = Some(zet_gpu::selection::Selection::new((0, 0), (8, 0)));
+        app.pump_tab(0);
+        let frame = app.tabs[0].ghostty_frame.as_ref().expect("frame");
+        assert!(
+            frame.cell(0, 0).unwrap().bg.is_none(),
+            "stale observer selection must not render into the Ghostty frame"
+        );
+
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(0, 0.2), y));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(4, 0.8), y));
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        let frame = app.tabs[0].ghostty_frame.as_ref().expect("frame");
+        assert!(
+            frame.cell(0, 0).unwrap().bg.is_some() && frame.cell(4, 0).unwrap().bg.is_some(),
+            "native Ghostty selection must render selected cells"
+        );
+        assert!(
+            frame.cell(5, 0).unwrap().bg.is_none(),
+            "native selection must not extend into unselected cells"
+        );
+
+        // Stale observer state arriving later still cannot be copied.
+        app.tabs[0].selection = Some(zet_gpu::selection::Selection::new((0, 0), (8, 0)));
+        super::reset_test_clipboard(Some("SENTINEL"));
+        let ctrl_shift =
+            winit::keyboard::ModifiersState::CONTROL | winit::keyboard::ModifiersState::SHIFT;
+        app.handle_key_parts(
+            winit::keyboard::Key::Character("c".into()),
+            Some("c"),
+            true,
+            ctrl_shift,
+            None,
+        );
+        assert_eq!(
+            super::test_clipboard(),
+            Some("hello".to_string()),
+            "copy must use the native Ghostty selection, never observer state"
+        );
+        assert!(
+            app.tabs[0].selection.is_none(),
+            "stale observer selection must be dropped in Ghostty mode"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c2_ghostty_copy_ffi_or_formatter_failure_leaves_clipboard_untouched() {
+        use winit::dpi::PhysicalPosition;
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let mut app = s2b_ghostty_mouse_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            None,
+            b"hello world\r\nsecond line",
+        );
+        let vp = app.frame_layout().term;
+        let x = |col: usize, frac: f64| -> f64 { (vp.x as f64 + col as f64 + frac) * cw as f64 };
+        let y = (vp.y as f64 + 0.5) * ch as f64;
+
+        // Establish a known native selection with drag + auto-copy.
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(0, 0.2), y));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(4, 0.8), y));
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        super::reset_test_clipboard(Some("SENTINEL"));
+
+        // Formatter preflight failure must fail closed before clipboard write.
+        if let super::TerminalEngine::Ghostty(ghostty) = &app.tabs[0].engine {
+            ghostty.fail_next_formatter_format();
+        }
+        app.tabs[0].ghost.reset();
+        app.handle_key_parts(
+            winit::keyboard::Key::Character("c".into()),
+            Some("c"),
+            true,
+            winit::keyboard::ModifiersState::CONTROL | winit::keyboard::ModifiersState::SHIFT,
+            None,
+        );
+        assert_eq!(
+            super::test_clipboard(),
+            Some("SENTINEL".to_string()),
+            "formatter failure must not alter clipboard"
+        );
+        let notice = app.tabs[0].ghost.visible().unwrap_or("").to_string();
+        assert!(
+            notice.contains("copy failed") && !notice.contains("hello"),
+            "copy failure notice must be content-free: {notice:?}"
+        );
+
+        // Selection query FFI failure must fail closed likewise.
+        if let super::TerminalEngine::Ghostty(ghostty) = &app.tabs[0].engine {
+            ghostty.fail_next_selection_get();
+        }
+        app.tabs[0].ghost.reset();
+        app.handle_key_parts(
+            winit::keyboard::Key::Character("c".into()),
+            Some("c"),
+            true,
+            winit::keyboard::ModifiersState::CONTROL | winit::keyboard::ModifiersState::SHIFT,
+            None,
+        );
+        assert_eq!(
+            super::test_clipboard(),
+            Some("SENTINEL".to_string()),
+            "selection query failure must not alter clipboard"
+        );
+        let notice = app.tabs[0].ghost.visible().unwrap_or("").to_string();
+        assert!(
+            notice.contains("copy failed") && !notice.contains("hello"),
+            "FFI failure notice must be content-free: {notice:?}"
+        );
+
+        // Clipboard write failure keeps existing notice behavior.
+        super::fail_next_clipboard_write("denied");
+        app.tabs[0].ghost.reset();
+        app.handle_key_parts(
+            winit::keyboard::Key::Character("c".into()),
+            Some("c"),
+            true,
+            winit::keyboard::ModifiersState::CONTROL | winit::keyboard::ModifiersState::SHIFT,
+            None,
+        );
+        assert_eq!(
+            super::test_clipboard(),
+            Some("SENTINEL".to_string()),
+            "clipboard write failure must leave prior clipboard value"
+        );
+        let notice = app.tabs[0].ghost.visible().unwrap_or("").to_string();
+        assert!(
+            notice.contains("copy failed: denied") && !notice.contains("hello"),
+            "clipboard failure notice must be content-free: {notice:?}"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c_ghostty_tracked_wheel_keeps_exact_protocol_bytes_without_scrolling() {
+        use winit::dpi::PhysicalPosition;
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let (session, probe) = PtyProbe::spawn();
+        let mut app = s2b_ghostty_mouse_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            Some(session),
+            b"",
+        );
+        {
+            let tab = &mut app.tabs[0];
+            tab.engine.feed(&s2c_lines(60), &mut tab.term).unwrap();
+            tab.engine
+                .feed(b"\x1b[?1000h\x1b[?1006h", &mut tab.term)
+                .unwrap();
+        }
+        app.pump_tab(0);
+        let frame_before = s2b_frame_rows(&app);
+        let observer_before = s2c_observer_snapshot(&app);
+        app.mouse_px = Some((cw as f64 + 1.0, 2.0 * ch as f64 + 1.0));
+        app.handle_mouse_wheel_event(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+            0.0, 20.0,
+        )));
+        assert_eq!(s2b_frame_rows(&app), frame_before);
+        assert_eq!(s2c_observer_snapshot(&app), observer_before);
+        let mut session = app.tabs[0].session.take().unwrap();
+        let captured = probe.finish(&mut session);
+        assert_eq!(
+            captured,
+            b"\x1b[<64;2;3M".to_vec(),
+            "tracked wheel must keep the exact S2B report without scrolling"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c_legacy_zet_term_wheel_selection_and_search_remain_available() {
+        use winit::dpi::PhysicalPosition;
+        let mut app = make_test_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+        );
+        app.tabs[0].term.feed(&s2c_lines(60));
+        app.mouse_px = Some((1.0, 1.0));
+        app.handle_mouse_wheel_event(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+            0.0, 20.0,
+        )));
+        assert_eq!(app.tabs[0].term.view_offset(), 1);
+        app.handle_mouse_wheel_event(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+            0.0, -20.0,
+        )));
+        assert_eq!(app.tabs[0].term.view_offset(), 0);
+
+        let ctrl_shift =
+            winit::keyboard::ModifiersState::CONTROL | winit::keyboard::ModifiersState::SHIFT;
+        app.handle_key_parts(
+            winit::keyboard::Key::Character("a".into()),
+            None,
+            true,
+            ctrl_shift,
+            None,
+        );
+        assert!(
+            app.tabs[0].selection.is_some(),
+            "zet-term select-all remains"
+        );
+        app.handle_key_parts(
+            winit::keyboard::Key::Character("f".into()),
+            None,
+            true,
+            ctrl_shift,
+            None,
+        );
+        assert!(app.tabs[0].search.on, "zet-term search remains");
+        for ch in ["L", "5", "9"] {
+            app.handle_key_parts(
+                winit::keyboard::Key::Character(ch.into()),
+                Some(ch),
+                true,
+                winit::keyboard::ModifiersState::empty(),
+                None,
+            );
+        }
+        assert!(
+            !app.tabs[0].search.matches.is_empty(),
+            "zet-term search matches observer grid"
+        );
+    }
+
+    #[cfg(all(feature = "ghostty-vt", unix))]
+    #[test]
+    #[ignore = "spawned by s2b_ghostty_tui_pty_fixture"]
+    fn s2b_tui_fixture_child() {
+        use std::io::{Read, Write};
+        use std::os::unix::io::AsFd as _;
+        let stdin = std::io::stdin();
+        let fd = stdin.as_fd();
+        let orig = nix::sys::termios::tcgetattr(fd).unwrap();
+        let mut raw = orig.clone();
+        nix::sys::termios::cfmakeraw(&mut raw);
+        nix::sys::termios::tcsetattr(fd, nix::sys::termios::SetArg::TCSANOW, &raw).unwrap();
+        let result = std::panic::catch_unwind(|| {
+            let mut out = std::io::stdout().lock();
+            out.write_all(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[2J\x1b[HTUI_READY\r\n")
+                .unwrap();
+            out.flush().unwrap();
+            let mut input = std::io::stdin().lock();
+            let mut got = Vec::new();
+            let mut one = [0u8; 1];
+            while got.len() < 64 {
+                let n = input.read(&mut one).unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.push(one[0]);
+                if one[0] == b'M' || one[0] == b'm' {
+                    break;
+                }
+            }
+            let hex: String = got.iter().map(|b| format!("{b:02x}")).collect();
+            out.write_all(
+                format!("\x1b[?1006l\x1b[?1000l\x1b[?1049l\x1b[2J\x1b[HZET_TUI_ACK={hex}\r\n")
+                    .as_bytes(),
+            )
+            .unwrap();
+            out.flush().unwrap();
+            assert_eq!(
+                got, b"\x1b[<0;2;2M",
+                "fixture received unexpected mouse report: {hex}"
+            );
+        });
+        let _ = nix::sys::termios::tcsetattr(fd, nix::sys::termios::SetArg::TCSANOW, &orig);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[cfg(all(feature = "ghostty-vt", unix))]
+    #[test]
+    fn s2b_ghostty_tui_pty_fixture_negotiates_and_confirms_app_mouse_event() {
+        use std::io::Read;
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let exe = std::env::current_exe().unwrap();
+        let session = zet_pty::Session::spawn(
+            exe.to_str().unwrap(),
+            &[
+                "--ignored",
+                "s2b_tui_fixture_child",
+                "--nocapture",
+                "--test-threads=1",
+            ],
+            80,
+            24,
+        )
+        .unwrap();
+        let mut reader = session.clone_reader().unwrap();
+        let output = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let sink = Arc::clone(&output);
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let reader_thread = std::thread::spawn(move || {
+            let mut buf = [0u8; 256];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        sink.lock().unwrap().extend_from_slice(&buf[..n]);
+                        if tx.send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let mut app = s2b_ghostty_mouse_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            Some(session),
+            b"",
+        );
+        app.tabs[0].rx = Some(rx);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            app.pump_tab(0);
+            if s2b_frame_has(&app, "TUI_READY") {
+                break;
+            }
+            if Instant::now() >= deadline {
+                if let Some(mut s) = app.tabs[0].session.take() {
+                    s.shutdown();
+                }
+                let _ = reader_thread.join();
+                panic!(
+                    "TUI fixture did not negotiate ready screen: {:?}",
+                    String::from_utf8_lossy(&output.lock().unwrap())
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            app.tabs[0].was_alt,
+            "TUI fixture must activate the alternate screen"
+        );
+        assert!(
+            app.tabs[0].engine.mouse_tracking_active().unwrap(),
+            "TUI fixture must negotiate mouse tracking"
+        );
+        let negotiated = output.lock().unwrap().clone();
+        assert!(
+            negotiated
+                .windows(b"\x1b[?1000h\x1b[?1006h".len())
+                .any(|w| w == b"\x1b[?1000h\x1b[?1006h"),
+            "TUI fixture must emit real mouse-mode sequences"
+        );
+        app.mouse_px = Some((cw as f64 + 1.0, ch as f64 + 1.0));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        let expected_report = b"\x1b[<0;2;2M";
+        let expected_hex: String = expected_report.iter().map(|b| format!("{b:02x}")).collect();
+        let ack = format!("ZET_TUI_ACK={expected_hex}");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            app.pump_tab(0);
+            if s2b_frame_has(&app, &ack) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                if let Some(mut s) = app.tabs[0].session.take() {
+                    s.shutdown();
+                }
+                let _ = reader_thread.join();
+                panic!(
+                    "TUI fixture did not confirm mouse report {ack}: {:?}",
+                    String::from_utf8_lossy(&output.lock().unwrap())
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !app.tabs[0].engine.mouse_tracking_active().unwrap(),
+            "fixture answer disabled mouse tracking"
+        );
+        assert!(!app.tabs[0].was_alt, "fixture answer left alternate screen");
+        assert!(
+            output
+                .lock()
+                .unwrap()
+                .windows(ack.len())
+                .any(|w| w == ack.as_bytes()),
+            "fixture confirmed the exact app-routed report"
+        );
+        if let Some(mut session) = app.tabs[0].session.take() {
+            session.shutdown();
+        }
+        let _ = reader_thread.join();
+    }
 }
 
 #[test]
@@ -9558,7 +15042,14 @@ mod p2b_signature_tests {
                 query: String::new(),
                 matches: Vec::new(),
                 current: 0,
+                #[cfg(feature = "ghostty-vt")]
+                ghostty: super::GhosttySearchState::default(),
             },
+            engine: super::TerminalEngine::ZetTerm,
+            #[cfg(feature = "ghostty-vt")]
+            ghostty_frame: None,
+            #[cfg(feature = "ghostty-vt")]
+            ghostty_background: None,
         }
     }
 
@@ -9573,6 +15064,7 @@ mod p2b_signature_tests {
             hook: None,
             wake: None,
             mods: winit::keyboard::ModifiersState::empty(),
+            key_repeat: false,
             cols,
             rows,
             layout: crate::window::layout::LayoutMode::TerminalFocus.layout(),
@@ -9605,6 +15097,10 @@ mod p2b_signature_tests {
             startup_spec: None,
             known: zet_pty::KnownCommands::from_env(),
             mouse_px: None,
+            #[cfg(feature = "ghostty-vt")]
+            mouse_pressed: Vec::new(),
+            #[cfg(all(test, feature = "ghostty-vt"))]
+            test_cell_px: None,
             last_frame: std::time::Instant::now(),
             needs_draw: true,
             perf_t0: None,
@@ -9615,6 +15111,7 @@ mod p2b_signature_tests {
             pending_goal: None,
             welcome: super::welcome::WelcomeIdentity::new(false),
             mission: super::MissionState::default(),
+            engine_error: None,
         }
     }
 
@@ -9730,7 +15227,14 @@ mod p4a3_r3_acceptance {
                 query: String::new(),
                 matches: Vec::new(),
                 current: 0,
+                #[cfg(feature = "ghostty-vt")]
+                ghostty: super::GhosttySearchState::default(),
             },
+            engine: super::TerminalEngine::ZetTerm,
+            #[cfg(feature = "ghostty-vt")]
+            ghostty_frame: None,
+            #[cfg(feature = "ghostty-vt")]
+            ghostty_background: None,
         }
     }
 
@@ -9745,6 +15249,7 @@ mod p4a3_r3_acceptance {
             hook: None,
             wake: None,
             mods: winit::keyboard::ModifiersState::empty(),
+            key_repeat: false,
             cols,
             rows,
             layout: crate::window::layout::LayoutMode::MissionControl.layout(),
@@ -9775,6 +15280,10 @@ mod p4a3_r3_acceptance {
             startup_spec: None,
             known: zet_pty::KnownCommands::from_env(),
             mouse_px: None,
+            #[cfg(feature = "ghostty-vt")]
+            mouse_pressed: Vec::new(),
+            #[cfg(all(test, feature = "ghostty-vt"))]
+            test_cell_px: None,
             last_frame: std::time::Instant::now(),
             needs_draw: true,
             perf_t0: None,
@@ -9785,6 +15294,7 @@ mod p4a3_r3_acceptance {
             pending_goal: None,
             welcome: super::welcome::WelcomeIdentity::new(false),
             mission: super::MissionState::default(),
+            engine_error: None,
         }
     }
 
@@ -10919,5 +16429,99 @@ mod p4a3_r3_acceptance {
     fn mission_display_strips_control_sequences() {
         assert_eq!(App::mission_safe_text("a\u{001b}[31mb"), "a[31mb");
         assert_eq!(App::mission_safe_text("plain UTF-8 ✓"), "plain UTF-8 ✓");
+    }
+}
+
+#[cfg(all(test, feature = "ghostty-vt"))]
+mod s2a_window_tests {
+    use super::{apply_erase_character, encode_pty_key};
+    use crate::terminal_engine::{EngineKind, TerminalEngine};
+    use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, NativeKeyCode, PhysicalKey};
+
+    fn key(code: KeyCode) -> PhysicalKey {
+        PhysicalKey::Code(code)
+    }
+
+    #[test]
+    fn legacy_engine_keeps_translate_and_erase_substitution() {
+        let mut engine = TerminalEngine::init(EngineKind::ZetTerm).unwrap();
+        let empty = ModifiersState::empty();
+        let enter = encode_pty_key(
+            &mut engine,
+            &PhysicalKey::Unidentified(NativeKeyCode::Unidentified),
+            &Key::Named(NamedKey::Enter),
+            None,
+            true,
+            false,
+            &empty,
+        );
+        assert_eq!(enter, Some(b"\r".to_vec()));
+
+        let backspace = encode_pty_key(
+            &mut engine,
+            &key(KeyCode::Backspace),
+            &Key::Named(NamedKey::Backspace),
+            Some("\x7f"),
+            true,
+            false,
+            &empty,
+        );
+        assert_eq!(backspace, Some(vec![0x7f]));
+        let rewritten = apply_erase_character(engine.is_ghostty(), backspace.unwrap(), 0x08);
+        assert_eq!(rewritten, vec![0x08]);
+    }
+
+    #[test]
+    fn ghostty_bytes_survive_erase_rewrite_unchanged() {
+        let mut engine = TerminalEngine::init(EngineKind::Ghostty).unwrap();
+        let empty = ModifiersState::empty();
+        let backspace = encode_pty_key(
+            &mut engine,
+            &key(KeyCode::Backspace),
+            &Key::Character("x".into()),
+            None,
+            true,
+            false,
+            &empty,
+        );
+        assert_eq!(backspace, Some(vec![0x7f]));
+        let kept = apply_erase_character(engine.is_ghostty(), backspace.unwrap(), 0x08);
+        assert_eq!(kept, vec![0x7f], "Ghostty-encoded bytes are authoritative");
+    }
+
+    #[test]
+    fn ghostty_engine_never_uses_legacy_fallback_for_unknown_or_mapped_keys() {
+        let mut engine = TerminalEngine::init(EngineKind::Ghostty).unwrap();
+        let empty = ModifiersState::empty();
+        let unknown = PhysicalKey::Unidentified(NativeKeyCode::Unidentified);
+        let enter = Key::Named(NamedKey::Enter);
+        assert_eq!(
+            encode_pty_key(&mut engine, &unknown, &enter, None, true, false, &empty),
+            None,
+            "unknown physical Enter must not fall back to legacy carriage return"
+        );
+        assert_eq!(
+            zet_gpu::input::translate(&enter, None, true, &empty),
+            Some(b"\r".to_vec())
+        );
+
+        let f13 = encode_pty_key(
+            &mut engine,
+            &key(KeyCode::F13),
+            &Key::Character("a".into()),
+            None,
+            true,
+            false,
+            &empty,
+        );
+        assert_eq!(
+            f13,
+            Some(vec![0x1b, b'[', b'2', b'5', b'~']),
+            "physical F13 bytes come from Ghostty, not legacy translation"
+        );
+        assert_eq!(
+            zet_gpu::input::translate(&Key::Character("a".into()), None, true, &empty),
+            None
+        );
     }
 }

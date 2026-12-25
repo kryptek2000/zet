@@ -2,8 +2,9 @@
 // term -> quads -> atlas texture -> present. M0: per-frame vertex upload,
 // monochrome coverage tinted by cell color; LRU/persistent buffers later.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use winit::window::Window;
 
@@ -27,12 +28,126 @@ struct UiGlyphKey {
     family: crate::presentation::UiFontFamily,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct UiClusterKey {
+    cluster: Box<str>,
+    size_bits: u32,
+    line_height_bits: u32,
+    weight: u16,
+    family: crate::presentation::UiFontFamily,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct UiGlyph {
     slot: Option<Slot>,
     offset_x: i32,
     offset_y: i32,
     advance: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ClippedUiQuad {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    src_x: f32,
+    src_y: f32,
+    src_width: f32,
+    src_height: f32,
+}
+
+fn clip_ui_cluster_quad(
+    start_x: f32,
+    baseline: f32,
+    glyph: UiGlyph,
+    max_width: Option<u32>,
+) -> Option<ClippedUiQuad> {
+    let slot = glyph.slot?;
+    let rect_x = start_x + glyph.offset_x as f32;
+    let rect_y = baseline + glyph.offset_y as f32;
+    let rect_width = slot.w as f32;
+    let mut x = rect_x;
+    let mut width = rect_width;
+    let mut src_x = slot.x as f32;
+    let mut src_width = slot.w as f32;
+    if let Some(max_width) = max_width {
+        let clip_left = start_x;
+        let clip_right = start_x + max_width as f32;
+        let clipped_left = rect_x.max(clip_left);
+        let clipped_right = (rect_x + rect_width).min(clip_right);
+        if clipped_right <= clipped_left {
+            return None;
+        }
+        let trim_left = clipped_left - rect_x;
+        let trim_right = (rect_x + rect_width) - clipped_right;
+        x = clipped_left;
+        width = clipped_right - clipped_left;
+        src_x = slot.x as f32 + trim_left;
+        src_width = slot.w as f32 - trim_left - trim_right;
+        if width <= 0.0 || src_width <= 0.0 {
+            return None;
+        }
+    }
+    Some(ClippedUiQuad {
+        x,
+        y: rect_y,
+        width,
+        height: slot.h as f32,
+        src_x,
+        src_y: slot.y as f32,
+        src_width,
+        src_height: slot.h as f32,
+    })
+}
+
+fn ui_cluster_quad_vertices(quad: ClippedUiQuad, atlas_px: (u32, u32), ink: Rgba) -> [Vertex; 6] {
+    let c = [ink.r, ink.g, ink.b, ink.a];
+    let x0 = quad.x;
+    let y0 = quad.y;
+    let x1 = x0 + quad.width;
+    let y1 = y0 + quad.height;
+    let u0 = quad.src_x / atlas_px.0 as f32;
+    let v0 = quad.src_y / atlas_px.1 as f32;
+    let u1 = (quad.src_x + quad.src_width) / atlas_px.0 as f32;
+    let v1 = (quad.src_y + quad.src_height) / atlas_px.1 as f32;
+    let tl = Vertex {
+        pos: [x0, y0],
+        uv: [u0, v0],
+        color: c,
+    };
+    let tr = Vertex {
+        pos: [x1, y0],
+        uv: [u1, v0],
+        color: c,
+    };
+    let bl = Vertex {
+        pos: [x0, y1],
+        uv: [u0, v1],
+        color: c,
+    };
+    let br = Vertex {
+        pos: [x1, y1],
+        uv: [u1, v1],
+        color: c,
+    };
+    [tl, bl, br, tl, br, tr]
+}
+
+fn persist_ui_cluster_glyph(
+    cache: &mut HashMap<UiClusterKey, UiGlyph>,
+    key: UiClusterKey,
+    glyph: UiGlyph,
+) {
+    if glyph.slot.is_some() {
+        cache.insert(key, glyph);
+    }
+}
+
+fn persist_ui_glyph(cache: &mut HashMap<UiGlyphKey, UiGlyph>, key: UiGlyphKey, glyph: UiGlyph) {
+    if glyph.slot.is_some() {
+        cache.insert(key, glyph);
+    }
 }
 
 /// A small shelf allocator for variable-sized native chrome glyphs. The
@@ -63,28 +178,105 @@ impl UiAtlasPacker {
         self.row_height = 0;
     }
 
+    fn can_fit(&self, width: u32, height: u32) -> bool {
+        width > 0 && height > 0 && width <= self.width && height <= self.height
+    }
+
     fn alloc(&mut self, width: u32, height: u32) -> Option<Slot> {
-        if width == 0 || height == 0 || width > self.width || height > self.height {
+        if !self.can_fit(width, height) {
             return None;
         }
         let gap = 1;
-        if self.next_x.saturating_add(width) > self.width {
-            self.next_x = 0;
-            self.next_y = self.next_y.saturating_add(self.row_height + gap);
-            self.row_height = 0;
+        let mut next_x = self.next_x;
+        let mut next_y = self.next_y;
+        let mut row_height = self.row_height;
+        if next_x.saturating_add(width) > self.width {
+            next_x = 0;
+            next_y = next_y.saturating_add(row_height + gap);
+            row_height = 0;
         }
-        if self.next_y.saturating_add(height) > self.height {
+        if next_y.saturating_add(height) > self.height {
             return None;
         }
         let slot = Slot {
-            x: self.next_x,
-            y: self.next_y,
+            x: next_x,
+            y: next_y,
             w: width,
             h: height,
         };
-        self.next_x = self.next_x.saturating_add(width + gap);
-        self.row_height = self.row_height.max(height);
+        self.next_x = next_x.saturating_add(width + gap);
+        self.next_y = next_y;
+        self.row_height = row_height.max(height);
         Some(slot)
+    }
+}
+
+/// Bounded native UI atlas allocation cursor and glyph caches. The renderer
+/// owns the wgpu texture upload; keeping placement and cache state together
+/// lets rollover timing be exercised without a GPU.
+#[derive(Debug)]
+struct UiAtlasState {
+    packer: UiAtlasPacker,
+    glyphs: HashMap<UiGlyphKey, UiGlyph>,
+    clusters: HashMap<UiClusterKey, UiGlyph>,
+    reset_pending: bool,
+}
+
+impl UiAtlasState {
+    fn new(width: u32, height: u32) -> Self {
+        Self {
+            packer: UiAtlasPacker::new(width, height),
+            glyphs: HashMap::new(),
+            clusters: HashMap::new(),
+            reset_pending: false,
+        }
+    }
+
+    fn stage_raster(&mut self, raster: &crate::text::UiGlyphRaster) -> UiGlyph {
+        let slotless = UiGlyph {
+            slot: None,
+            offset_x: raster.offset_x,
+            offset_y: raster.offset_y,
+            advance: raster.advance,
+        };
+        if raster.pixels.is_empty() {
+            return slotless;
+        }
+        if !self.packer.can_fit(raster.width, raster.height) {
+            // Impossible raster (including zero dimensions): no atlas reset
+            // can ever make room, so fail closed without disturbing caches.
+            return slotless;
+        }
+        if self.reset_pending {
+            // Atlas rollover is deferred until the current frame has been
+            // submitted; until then no slot may be reset or reused.
+            return slotless;
+        }
+        match self.packer.alloc(raster.width, raster.height) {
+            Some(slot) => UiGlyph {
+                slot: Some(slot),
+                ..slotless
+            },
+            None => {
+                // True atlas exhaustion: schedule one rollover at the safe
+                // frame boundary so quads already staged for this composition
+                // keep referencing intact atlas slots.
+                self.reset_pending = true;
+                slotless
+            }
+        }
+    }
+
+    fn finish_frame(&mut self, ui_quads: &mut Vec<Vertex>) -> bool {
+        if !self.reset_pending {
+            return false;
+        }
+        self.reset_pending = false;
+        self.packer.reset();
+        self.glyphs.clear();
+        self.clusters.clear();
+        ui_quads.clear();
+        true
     }
 }
 
@@ -222,7 +414,523 @@ const SEARCH_CUR_RGBA: Rgba = Rgba {
     b: 0.08,
     a: 1.0,
 };
+/// Default Ghostty frame background: the ZET terminal theme surface (#080C14)
+/// decoded from sRGB bytes to linear light. Ghostty frames may carry a
+/// current OSC 11 background override through the additive background-
+/// parameterized draw path; this remains the fallback for callers that do not
+/// supply one. The renderer never sees FFI state.
+pub const GHOSTTY_DEFAULT_BG: Rgba = APERTURE_INSTRUMENT.terminal;
+const GHOSTTY_SELECTION_BG: Rgba = Rgba::from_hex(0x0E2333);
+const GHOSTTY_CURSOR_RGBA: Rgba = Rgba {
+    r: 0.8,
+    g: 0.8,
+    b: 0.8,
+    a: 1.0,
+};
 
+/// One inclusive, viewport-relative search highlight span. Coordinates are
+/// relative to the terminal viewport's top-left cell, never absolute rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewportSearchSpan {
+    pub row: u16,
+    pub start_col: u16,
+    pub end_col: u16,
+}
+
+/// Engine-neutral search highlights for one viewport: all visible matches plus
+/// the separately styled selected match. Both vectors are owned; callers must
+/// not pass raw terminal references.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ViewportSearchOverlay {
+    pub matches: Vec<ViewportSearchSpan>,
+    pub selected: Vec<ViewportSearchSpan>,
+}
+
+/// Fixed per-field bound mirroring the adapter's span cap. Oversized overlays
+/// are ignored rather than partially presenting misleading highlights.
+pub const MAX_SEARCH_OVERLAY_SPANS: usize = 65_536;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchMark {
+    Match,
+    Selected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SearchSegment {
+    start: u32,
+    end: u32,
+    mark: SearchMark,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct SearchRowPlan {
+    row: u32,
+    segments: Vec<SearchSegment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct SearchOverlayPlan {
+    rows: Vec<SearchRowPlan>,
+}
+
+type SearchRowRanges = (Vec<(u32, u32)>, Vec<(u32, u32)>);
+
+fn merge_ranges(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    ranges.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::new();
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1.saturating_add(1) {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+
+fn subtract_ranges(matches: &[(u32, u32)], selected: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    for &(ms, me) in matches {
+        let mut cursor = ms;
+        let mut consumed = false;
+        for &(ss, se) in selected {
+            if se < cursor {
+                continue;
+            }
+            if ss > me {
+                break;
+            }
+            if ss > cursor {
+                let end = ss.saturating_sub(1).min(me);
+                if cursor <= end {
+                    out.push((cursor, end));
+                }
+            }
+            if se >= me {
+                consumed = true;
+                break;
+            }
+            cursor = se.saturating_add(1);
+            if cursor > me {
+                consumed = true;
+                break;
+            }
+        }
+        if !consumed && cursor <= me {
+            out.push((cursor, me));
+        }
+    }
+    out
+}
+
+impl SearchOverlayPlan {
+    fn new(overlay: Option<&ViewportSearchOverlay>, vp: Viewport) -> Self {
+        let Some(overlay) = overlay else {
+            return Self::default();
+        };
+        if vp.cols == 0
+            || vp.rows == 0
+            || overlay.matches.len() > MAX_SEARCH_OVERLAY_SPANS
+            || overlay.selected.len() > MAX_SEARCH_OVERLAY_SPANS
+        {
+            return Self::default();
+        }
+        let max_col = vp.cols - 1;
+        let mut by_row: BTreeMap<u32, SearchRowRanges> = BTreeMap::new();
+        for (spans, selected) in [(&overlay.matches, false), (&overlay.selected, true)] {
+            for span in spans {
+                let row = u32::from(span.row);
+                if row >= vp.rows || span.start_col > span.end_col {
+                    continue;
+                }
+                let start = u32::from(span.start_col);
+                if start > max_col {
+                    continue;
+                }
+                let end = u32::from(span.end_col).min(max_col);
+                if start > end {
+                    continue;
+                }
+                let entry = by_row.entry(row).or_default();
+                if selected {
+                    entry.1.push((start, end));
+                } else {
+                    entry.0.push((start, end));
+                }
+            }
+        }
+        let mut rows = Vec::with_capacity(by_row.len());
+        for (row, (matches, selected)) in by_row {
+            let selected = merge_ranges(selected);
+            let matches = subtract_ranges(&merge_ranges(matches), &selected);
+            let mut segments = Vec::with_capacity(matches.len() + selected.len());
+            for (start, end) in selected {
+                segments.push(SearchSegment {
+                    start,
+                    end,
+                    mark: SearchMark::Selected,
+                });
+            }
+            for (start, end) in matches {
+                segments.push(SearchSegment {
+                    start,
+                    end,
+                    mark: SearchMark::Match,
+                });
+            }
+            segments.sort_by_key(|segment| segment.start);
+            rows.push(SearchRowPlan { row, segments });
+        }
+        Self { rows }
+    }
+
+    fn mark_at(&self, row: u32, col: u32) -> Option<SearchMark> {
+        let idx = self
+            .rows
+            .binary_search_by_key(&row, |row_plan| row_plan.row)
+            .ok()?;
+        let segments = &self.rows[idx].segments;
+        let pos = segments.partition_point(|segment| segment.start <= col);
+        if pos == 0 {
+            return None;
+        }
+        let segment = segments[pos - 1];
+        (col <= segment.end).then_some(segment.mark)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GhosttyCellLayers {
+    fill: Option<Rgba>,
+    ink: Rgba,
+    draw_glyph: bool,
+}
+
+fn ghostty_fill_ink(
+    fg: Rgba,
+    bg: Option<Rgba>,
+    inverse: bool,
+    selected: bool,
+    cursor_here: bool,
+    mark: Option<SearchMark>,
+    default_bg: Rgba,
+) -> (Option<Rgba>, Rgba) {
+    if cursor_here {
+        return (Some(GHOSTTY_CURSOR_RGBA), default_bg);
+    }
+    // Native user selection sits above search highlights.
+    if selected {
+        return (Some(bg.unwrap_or(GHOSTTY_SELECTION_BG)), fg);
+    }
+    if let Some(mark) = mark {
+        let fill = match mark {
+            SearchMark::Match => SEARCH_RGBA,
+            SearchMark::Selected => SEARCH_CUR_RGBA,
+        };
+        return (Some(fill), Rgba::WHITE);
+    }
+    let fill = if inverse { Some(fg) } else { bg };
+    let ink = if inverse {
+        bg.unwrap_or(default_bg)
+    } else {
+        fg
+    };
+    (fill, ink)
+}
+
+fn ghostty_cell_layers(
+    cell: &GhosttyCell,
+    cursor_here: bool,
+    mark: Option<SearchMark>,
+    default_bg: Rgba,
+) -> GhosttyCellLayers {
+    let (fill, ink) = ghostty_fill_ink(
+        cell.fg,
+        cell.bg,
+        cell.inverse,
+        cell.selected,
+        cursor_here,
+        mark,
+        default_bg,
+    );
+    GhosttyCellLayers {
+        fill,
+        ink,
+        draw_glyph: cell.ch != ' ',
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GhosttyRichCellPlan {
+    fill: Option<Rgba>,
+    ink: Rgba,
+    glyph_width: Option<u32>,
+}
+
+fn ghostty_rich_glyph_width(
+    cell: &GhosttyRichCell,
+    col: usize,
+    visible_cols: usize,
+) -> Option<u32> {
+    let plain_space =
+        cell.grapheme.len() == 1 && cell.grapheme.codepoints().next() == Some(' ' as u32);
+    if col >= visible_cols || plain_space || cell.grapheme.is_empty() {
+        return None;
+    }
+    match cell.wide {
+        GhosttyCellWide::Narrow => Some(1),
+        GhosttyCellWide::Wide => Some(if visible_cols.saturating_sub(col) >= 2 {
+            2
+        } else {
+            1
+        }),
+        GhosttyCellWide::SpacerTail | GhosttyCellWide::SpacerHead => None,
+    }
+}
+
+fn ghostty_rich_cell_plan(
+    cell: &GhosttyRichCell,
+    col: usize,
+    visible_cols: usize,
+    cursor_here: bool,
+    mark: Option<SearchMark>,
+    default_bg: Rgba,
+) -> GhosttyRichCellPlan {
+    let (fill, ink) = ghostty_fill_ink(
+        cell.fg,
+        cell.bg,
+        cell.inverse,
+        cell.selected,
+        cursor_here,
+        mark,
+        default_bg,
+    );
+    GhosttyRichCellPlan {
+        fill,
+        ink,
+        glyph_width: ghostty_rich_glyph_width(cell, col, visible_cols),
+    }
+}
+
+/// Bottom-visible-row status strip geometry: anchored to the terminal
+/// viewport, clipped to both the viewport and the window cell grid.
+pub fn search_status_viewport(
+    vp: Viewport,
+    window_cols: u32,
+    window_rows: u32,
+) -> Option<Viewport> {
+    let clipped = clip_viewport_to_window(vp, window_cols, window_rows)?;
+    let last_row = clipped.rows.checked_sub(1)?;
+    let y = clipped.y.checked_add(last_row)?;
+    Some(Viewport {
+        x: clipped.x,
+        y,
+        cols: clipped.cols,
+        rows: 1,
+    })
+}
+
+impl Renderer {
+    pub fn draw_ghostty_frame(&mut self, frame: &GhosttyFrame, vp: Viewport) {
+        self.draw_ghostty_frame_with_search(frame, vp, None);
+    }
+
+    /// Compose one authoritative Ghostty frame with optional engine-neutral
+    /// search highlights. Highlights are clipped to the viewport/window, keep
+    /// glyphs readable, and stay below the native selection and cursor.
+    pub fn draw_ghostty_frame_with_search(
+        &mut self,
+        frame: &GhosttyFrame,
+        vp: Viewport,
+        search: Option<&ViewportSearchOverlay>,
+    ) {
+        self.draw_ghostty_frame_with_search_and_background(frame, vp, search, GHOSTTY_DEFAULT_BG);
+    }
+
+    /// Compose one authoritative Ghostty frame using its current background
+    /// (for example an OSC 11 override) for viewport fill, cursor ink and
+    /// inverse-cell ink. Search and native-selection precedence, cursor
+    /// precedence and viewport/window clipping are unchanged.
+    pub fn draw_ghostty_frame_with_search_and_background(
+        &mut self,
+        frame: &GhosttyFrame,
+        vp: Viewport,
+        search: Option<&ViewportSearchOverlay>,
+        background: Rgba,
+    ) {
+        self.quads.clear();
+        self.ui_quads.clear();
+        let (window_cols, window_rows) = self.window_cell_dimensions();
+        let Some((draw_vp, background_fill)) =
+            ghostty_background_fill_plan(vp, window_cols, window_rows, background)
+        else {
+            return;
+        };
+        let (cw, ch) = self.cell_px();
+        let plan = SearchOverlayPlan::new(search, draw_vp);
+        // Background fill.
+        if let Some(slot) = self.bg_slot {
+            for (cx, cy) in viewport_fill_iter(draw_vp) {
+                self.quads.extend(cell_quad(
+                    cx,
+                    cy,
+                    cw as f32,
+                    ch as f32,
+                    (slot.x, slot.y),
+                    self.atlas_size,
+                    background_fill,
+                ));
+            }
+        }
+        let cursor_visible = frame.cursor_visible
+            && frame.cursor_in_bounds()
+            && frame.cursor_x < draw_vp.cols as usize
+            && frame.cursor_y < draw_vp.rows as usize;
+        let max_y = frame.rows.min(draw_vp.rows as usize);
+        let max_x = frame.cols.min(draw_vp.cols as usize);
+        for y in 0..max_y {
+            for x in 0..max_x {
+                // A frame must describe its own buffer; a short one draws
+                // nothing rather than indexing out of range.
+                let Some(cell) = frame.cell(x, y) else {
+                    continue;
+                };
+                let Some((cx, cy)) = viewport_cell_origin(draw_vp, x as u32, y as u32) else {
+                    continue;
+                };
+                let cursor_here = cursor_visible && x == frame.cursor_x && y == frame.cursor_y;
+                let mark = plan.mark_at(y as u32, x as u32);
+                let layers = ghostty_cell_layers(cell, cursor_here, mark, background);
+                if let Some(fill) = layers.fill {
+                    if let Some(slot) = self.bg_slot {
+                        self.quads.extend(cell_quad(
+                            cx,
+                            cy,
+                            cw as f32,
+                            ch as f32,
+                            (slot.x, slot.y),
+                            self.atlas_size,
+                            fill,
+                        ));
+                    }
+                }
+                if layers.draw_glyph {
+                    self.draw_text_row(
+                        draw_vp,
+                        y as u32,
+                        x as u32,
+                        &cell.ch.to_string(),
+                        layers.ink,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Compose one authoritative Ghostty rich frame with optional
+    /// engine-neutral search highlights. Every physical cell keeps its fills,
+    /// highlights and cursor; wide leads draw one cluster in a two-cell
+    /// region and spacer head/tail cells never draw a glyph.
+    pub fn draw_ghostty_rich_frame_with_search_and_background(
+        &mut self,
+        frame: &GhosttyRichFrame,
+        vp: Viewport,
+        search: Option<&ViewportSearchOverlay>,
+        background: Rgba,
+    ) {
+        self.quads.clear();
+        self.ui_quads.clear();
+        let (window_cols, window_rows) = self.window_cell_dimensions();
+        let Some((draw_vp, background_fill)) =
+            ghostty_background_fill_plan(vp, window_cols, window_rows, background)
+        else {
+            return;
+        };
+        let (cw, ch) = self.cell_px();
+        let plan = SearchOverlayPlan::new(search, draw_vp);
+        if let Some(slot) = self.bg_slot {
+            for (cx, cy) in viewport_fill_iter(draw_vp) {
+                self.quads.extend(cell_quad(
+                    cx,
+                    cy,
+                    cw as f32,
+                    ch as f32,
+                    (slot.x, slot.y),
+                    self.atlas_size,
+                    background_fill,
+                ));
+            }
+        }
+        let cursor_visible = frame.cursor_visible
+            && frame.cursor_in_bounds()
+            && frame.cursor_x < draw_vp.cols as usize
+            && frame.cursor_y < draw_vp.rows as usize;
+        let max_y = frame.rows.min(draw_vp.rows as usize);
+        let max_x = frame.cols.min(draw_vp.cols as usize);
+        for y in 0..max_y {
+            for x in 0..max_x {
+                let Some(cell) = frame.cell(x, y) else {
+                    continue;
+                };
+                let Some((cx, cy)) = viewport_cell_origin(draw_vp, x as u32, y as u32) else {
+                    continue;
+                };
+                let cursor_here = cursor_visible && x == frame.cursor_x && y == frame.cursor_y;
+                let mark = plan.mark_at(y as u32, x as u32);
+                let cell_plan = ghostty_rich_cell_plan(
+                    cell,
+                    x,
+                    draw_vp.cols as usize,
+                    cursor_here,
+                    mark,
+                    background,
+                );
+                if let Some(fill) = cell_plan.fill {
+                    if let Some(slot) = self.bg_slot {
+                        self.quads.extend(cell_quad(
+                            cx,
+                            cy,
+                            cw as f32,
+                            ch as f32,
+                            (slot.x, slot.y),
+                            self.atlas_size,
+                            fill,
+                        ));
+                    }
+                }
+                if let Some(width_cells) = cell_plan.glyph_width {
+                    let text = cell.grapheme.to_string();
+                    self.draw_text_row_cluster_width(
+                        draw_vp,
+                        y as u32,
+                        x as u32,
+                        &text,
+                        cell_plan.ink,
+                        width_cells,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Bounded status strip anchored to the terminal viewport's visible bottom
+    /// row. It is clipped to the viewport and window and never uses terminal
+    /// cells or observer cursor geometry.
+    pub fn draw_search_status(&mut self, vp: Viewport, text: &str) {
+        let (window_cols, window_rows) = self.window_cell_dimensions();
+        let Some(status_vp) = search_status_viewport(vp, window_cols, window_rows) else {
+            return;
+        };
+        if !viewport_fill_allowed(status_vp.cols, status_vp.rows) {
+            return;
+        }
+        self.draw_fill(status_vp, PANEL_BG);
+        self.draw_text_row(status_vp, 0, 0, text, PANEL_TEXT);
+    }
+}
 /// Map a terminal cell color to linear display RGB.
 /// M0 palette: classic 16 ANSI colors picked as sRGB display values and
 /// converted to linear (the swapchain is an sRGB format); Rgb passes
@@ -316,8 +1024,7 @@ pub struct Renderer {
     quads: Vec<Vertex>,
     ui_atlas_tex: wgpu::Texture,
     ui_atlas_size: (u32, u32),
-    ui_atlas_alloc: UiAtlasPacker,
-    ui_glyphs: HashMap<UiGlyphKey, UiGlyph>,
+    ui_atlas: UiAtlasState,
     ui_quads: Vec<Vertex>,
 }
 
@@ -563,8 +1270,7 @@ impl Renderer {
             quads: Vec::new(),
             ui_atlas_tex,
             ui_atlas_size: (UI_ATLAS_WIDTH, UI_ATLAS_HEIGHT),
-            ui_atlas_alloc: UiAtlasPacker::new(UI_ATLAS_WIDTH, UI_ATLAS_HEIGHT),
-            ui_glyphs: HashMap::new(),
+            ui_atlas: UiAtlasState::new(UI_ATLAS_WIDTH, UI_ATLAS_HEIGHT),
             ui_quads: Vec::new(),
         };
         renderer.write_uniform(size.width.max(1), size.height.max(1));
@@ -703,7 +1409,7 @@ impl Renderer {
             weight: style.weight,
             family: style.family,
         };
-        if let Some(&glyph) = self.ui_glyphs.get(&key) {
+        if let Some(&glyph) = self.ui_atlas.glyphs.get(&key) {
             return glyph;
         }
 
@@ -714,42 +1420,68 @@ impl Renderer {
             style.weight,
             style.family,
         );
-        let glyph = if raster.pixels.is_empty() {
-            UiGlyph {
-                slot: None,
-                offset_x: raster.offset_x,
-                offset_y: raster.offset_y,
-                advance: raster.advance,
-            }
-        } else {
-            let mut slot = self.ui_atlas_alloc.alloc(raster.width, raster.height);
-            if slot.is_none() {
-                // UI text is regenerated on demand. Resetting this bounded
-                // atlas is preferable to growing frame memory without limit;
-                // cached quads are rebuilt on the next redraw.
-                self.ui_atlas_alloc.reset();
-                self.ui_glyphs.clear();
-                slot = self.ui_atlas_alloc.alloc(raster.width, raster.height);
-            }
-            if let Some(slot) = slot {
-                self.write_ui_glyph(slot, &raster);
-                UiGlyph {
-                    slot: Some(slot),
-                    offset_x: raster.offset_x,
-                    offset_y: raster.offset_y,
-                    advance: raster.advance,
-                }
-            } else {
-                UiGlyph {
-                    slot: None,
-                    offset_x: raster.offset_x,
-                    offset_y: raster.offset_y,
-                    advance: raster.advance,
-                }
-            }
-        };
-        self.ui_glyphs.insert(key, glyph);
+        let glyph = self.stage_ui_raster(&raster);
+        persist_ui_glyph(&mut self.ui_atlas.glyphs, key, glyph);
         glyph
+    }
+
+    fn stage_ui_raster(&mut self, raster: &crate::text::UiGlyphRaster) -> UiGlyph {
+        let glyph = self.ui_atlas.stage_raster(raster);
+        if let Some(slot) = glyph.slot {
+            self.write_ui_glyph(slot, raster);
+        }
+        glyph
+    }
+
+    fn ui_cluster_glyph(&mut self, cluster: &str, style: UiTextStyle) -> UiGlyph {
+        let key = UiClusterKey {
+            cluster: cluster.into(),
+            size_bits: style.size_px.to_bits(),
+            line_height_bits: style.line_height_px.to_bits(),
+            weight: style.weight,
+            family: style.family,
+        };
+        if let Some(&glyph) = self.ui_atlas.clusters.get(&key) {
+            return glyph;
+        }
+
+        let raster = self.shaper.rasterize_ui_cluster(
+            cluster,
+            style.size_px,
+            style.line_height_px,
+            style.weight,
+            style.family,
+        );
+        let glyph = self.stage_ui_raster(&raster);
+        persist_ui_cluster_glyph(&mut self.ui_atlas.clusters, key, glyph);
+        glyph
+    }
+
+    /// Stage one shaped UI grapheme cluster at pixel coordinates as a single
+    /// composite mask quad. Rich Ghostty rendering uses this instead of the
+    /// scalar-character UI path so combining marks and multi-glyph sequences
+    /// keep their single shaping run.
+    fn draw_ui_cluster_px(
+        &mut self,
+        x: f32,
+        baseline: f32,
+        cluster: &str,
+        style: UiTextStyle,
+        ink: Rgba,
+        max_width: Option<u32>,
+    ) -> u32 {
+        let mut pen_x = x;
+        let start_x = x;
+        if max_width.is_some_and(|width| pen_x - start_x >= width as f32) {
+            return 0;
+        }
+        let glyph = self.ui_cluster_glyph(cluster, style);
+        if let Some(quad) = clip_ui_cluster_quad(start_x, baseline, glyph, max_width) {
+            self.ui_quads
+                .extend(ui_cluster_quad_vertices(quad, self.ui_atlas_size, ink));
+        }
+        pen_x += glyph.advance.max(0.0) + style.tracking_px;
+        (pen_x - start_x).max(0.0).round() as u32
     }
 
     /// Stage native application text at pixel coordinates. This is a separate
@@ -1182,15 +1914,23 @@ impl Renderer {
     /// consume one column in `viewport_text_cells`, but never reach
     /// `slot_for`, so a multi-line string stays on one row with gaps.
     pub fn draw_text_row(&mut self, vp: Viewport, row: u32, col: u32, text: &str, ink: Rgba) {
+        self.draw_text_row_width(vp, row, col, text, ink, u32::MAX);
+    }
+
+    fn text_row_draw_geometry(
+        &self,
+        vp: Viewport,
+        row: u32,
+        col: u32,
+        max_cells: u32,
+    ) -> Option<(f32, f32, u32)> {
         if row >= vp.rows || col >= vp.cols {
-            return;
+            return None;
         }
         let (window_cols, window_rows) = self.window_cell_dimensions();
-        let Some(clipped) = clip_viewport_to_window(vp, window_cols, window_rows) else {
-            return;
-        };
-        if row >= clipped.rows || col >= clipped.cols {
-            return;
+        let clipped = clip_viewport_to_window(vp, window_cols, window_rows)?;
+        if row >= clipped.rows || col >= clipped.cols || max_cells == 0 {
+            return None;
         }
         let style = crate::presentation::UI_BODY;
         let x = (clipped.x + col) as f32 * self.cell_w;
@@ -1198,8 +1938,46 @@ impl Renderer {
         let baseline = row_top
             + ((self.cell_h - style.line_height_px).max(0.0) * 0.5)
             + style.baseline_offset();
-        let max_width = clipped.cols.saturating_sub(col) * self.cell_w as u32;
+        let max_width = clipped
+            .cols
+            .saturating_sub(col)
+            .min(max_cells)
+            .saturating_mul(self.cell_w as u32);
+        Some((x, baseline, max_width))
+    }
+
+    fn draw_text_row_width(
+        &mut self,
+        vp: Viewport,
+        row: u32,
+        col: u32,
+        text: &str,
+        ink: Rgba,
+        max_cells: u32,
+    ) {
+        let Some((x, baseline, max_width)) = self.text_row_draw_geometry(vp, row, col, max_cells)
+        else {
+            return;
+        };
+        let style = crate::presentation::UI_BODY;
         self.draw_ui_text_px(x, baseline, text, style, ink, Some(max_width));
+    }
+
+    fn draw_text_row_cluster_width(
+        &mut self,
+        vp: Viewport,
+        row: u32,
+        col: u32,
+        cluster: &str,
+        ink: Rgba,
+        max_cells: u32,
+    ) {
+        let Some((x, baseline, max_width)) = self.text_row_draw_geometry(vp, row, col, max_cells)
+        else {
+            return;
+        };
+        let style = crate::presentation::UI_BODY;
+        self.draw_ui_cluster_px(x, baseline, cluster, style, ink, Some(max_width));
     }
 
     /// A one-cell-wide vertical rule spanning rows `[y0, y1)` at column
@@ -1884,6 +2662,7 @@ impl Renderer {
         }
         self.queue.submit(Some(encoder.finish()));
         self.queue.present(frame);
+        self.ui_atlas.finish_frame(&mut self.ui_quads);
     }
 }
 
@@ -1969,6 +2748,22 @@ pub fn viewport_fill_allowed(cols: u32, rows: u32) -> bool {
     (cols as usize)
         .checked_mul(rows as usize)
         .is_some_and(|area| area <= MAX_RENDERABLE_VIEWPORT_CELLS)
+}
+
+/// Pure plan for a Ghostty frame's viewport background fill: clip to the
+/// drawable window cell grid, reject empty/oversized cells, and carry the
+/// supplied current background through unchanged.
+fn ghostty_background_fill_plan(
+    vp: Viewport,
+    window_cols: u32,
+    window_rows: u32,
+    background: Rgba,
+) -> Option<(Viewport, Rgba)> {
+    let clipped = clip_viewport_to_window(vp, window_cols, window_rows)?;
+    if !viewport_fill_allowed(clipped.cols, clipped.rows) {
+        return None;
+    }
+    Some((clipped, background))
 }
 
 /// Pure geometry helper for `draw_fill`: every cell covered by `vp`,
@@ -2125,6 +2920,19 @@ mod viewport_tests {
         assert!(first.x + first.w <= second.x);
         assert!(second.x + second.w <= 10);
         assert!(third.y + third.h <= 10);
+    }
+
+    #[test]
+    fn ui_atlas_packer_failed_allocation_preserves_shelf_cursor() {
+        let mut packer = UiAtlasPacker::new(10, 10);
+        let first = packer.alloc(6, 4).expect("first slot");
+        assert_eq!((first.x, first.y), (0, 0));
+        // This wrap would leave a partial next shelf but cannot fit height.
+        assert!(packer.alloc(6, 7).is_none());
+        // A failed allocation must not move the cursor or discard the row.
+        assert_eq!((packer.next_x, packer.next_y, packer.row_height), (7, 0, 4));
+        let second = packer.alloc(3, 4).expect("same shelf still has room");
+        assert_eq!((second.x, second.y), (7, 0));
     }
 
     #[test]
@@ -2594,5 +3402,1330 @@ mod viewport_tests {
             let ratio = contrast(ink, bg);
             assert!(ratio >= 3.0, "{name} marker contrast {ratio:.2} < 3.0");
         }
+    }
+}
+
+#[cfg(test)]
+mod ui_cluster_tests {
+    use super::{clip_ui_cluster_quad, persist_ui_cluster_glyph, UiClusterKey, UiGlyph};
+    use crate::atlas::Slot;
+    use crate::presentation::UiFontFamily;
+    use std::collections::HashMap;
+
+    fn cluster_key(cluster: &str) -> UiClusterKey {
+        UiClusterKey {
+            cluster: cluster.into(),
+            size_bits: 15.5f32.to_bits(),
+            line_height_bits: 20.0f32.to_bits(),
+            weight: 400,
+            family: UiFontFamily::Monospace,
+        }
+    }
+
+    fn glyph(slot: Option<Slot>, offset_x: i32, offset_y: i32, advance: f32) -> UiGlyph {
+        UiGlyph {
+            slot,
+            offset_x,
+            offset_y,
+            advance,
+        }
+    }
+
+    #[test]
+    fn ui_cluster_raster_clips_left_and_right_extents_to_one_and_two_cell_spans() {
+        let cell_w = 10.0f32;
+        let pen_x = 100.0f32;
+        let baseline = 50.0f32;
+        let overlong = glyph(
+            Some(Slot {
+                x: 40,
+                y: 8,
+                w: 30,
+                h: 12,
+            }),
+            -6,
+            -2,
+            20.0,
+        );
+
+        for span_cells in [1u32, 2u32] {
+            let max_width = span_cells * cell_w as u32;
+            let span_left = pen_x;
+            let span_right = pen_x + max_width as f32;
+            let quad = clip_ui_cluster_quad(pen_x, baseline, overlong, Some(max_width))
+                .expect("overlong cluster still intersects its span");
+            assert!(
+                quad.x >= span_left,
+                "{span_cells}-cell span left extent {} < {span_left}",
+                quad.x
+            );
+            assert!(
+                quad.x + quad.width <= span_right,
+                "{span_cells}-cell span right extent {} > {span_right}",
+                quad.x + quad.width
+            );
+            assert_eq!(quad.x, span_left);
+            assert_eq!(quad.x + quad.width, span_right);
+            assert_eq!(quad.width, max_width as f32);
+            assert_eq!(quad.src_x, 46.0);
+            assert_eq!(quad.src_width, max_width as f32);
+            assert_eq!(quad.y, 48.0);
+            assert_eq!(quad.height, 12.0);
+            assert_eq!(quad.src_y, 8.0);
+            assert_eq!(quad.src_height, 12.0);
+        }
+    }
+
+    #[test]
+    fn ui_cluster_clip_trims_positive_right_bearing_and_rejects_outside_spans() {
+        let pen_x = 100.0f32;
+        let baseline = 50.0f32;
+        let shifted = glyph(
+            Some(Slot {
+                x: 40,
+                y: 8,
+                w: 30,
+                h: 12,
+            }),
+            4,
+            0,
+            20.0,
+        );
+        for span_cells in [1u32, 2u32] {
+            let max_width = span_cells * 10;
+            let span_right = pen_x + max_width as f32;
+            let quad = clip_ui_cluster_quad(pen_x, baseline, shifted, Some(max_width))
+                .expect("right-overflowing cluster remains visible");
+            assert_eq!(quad.x, 104.0);
+            assert_eq!(quad.x + quad.width, span_right);
+            assert_eq!(quad.width, span_right - 104.0);
+            assert_eq!(quad.src_x, 40.0);
+            assert_eq!(quad.src_width, span_right - 104.0);
+        }
+
+        let unclipped = clip_ui_cluster_quad(pen_x, baseline, shifted, None)
+            .expect("unbounded cluster draws full raster");
+        assert_eq!(unclipped.x, 104.0);
+        assert_eq!(unclipped.width, 30.0);
+        assert_eq!(unclipped.src_x, 40.0);
+        assert_eq!(unclipped.src_width, 30.0);
+
+        let outside = glyph(
+            Some(Slot {
+                x: 0,
+                y: 0,
+                w: 4,
+                h: 4,
+            }),
+            10,
+            0,
+            4.0,
+        );
+        assert!(clip_ui_cluster_quad(pen_x, baseline, outside, Some(5)).is_none());
+    }
+
+    #[test]
+    fn slotless_ui_cluster_results_never_accumulate_in_persistent_cache() {
+        let mut cache: HashMap<UiClusterKey, UiGlyph> = HashMap::new();
+        let failed = glyph(None, -2, 1, 4.0);
+        for index in 0..32 {
+            persist_ui_cluster_glyph(&mut cache, cluster_key(&format!("failed-{index}")), failed);
+        }
+        assert!(
+            cache.is_empty(),
+            "slotless clusters must not enter the persistent cache"
+        );
+
+        let kept_key = cluster_key("kept");
+        let kept = glyph(
+            Some(Slot {
+                x: 12,
+                y: 34,
+                w: 8,
+                h: 9,
+            }),
+            -1,
+            2,
+            7.5,
+        );
+        persist_ui_cluster_glyph(&mut cache, kept_key.clone(), kept);
+        persist_ui_cluster_glyph(&mut cache, cluster_key("still-failed"), failed);
+        assert_eq!(cache.len(), 1);
+        let entry = cache.get(&kept_key).expect("successful cluster cached");
+        assert_eq!(entry.slot, kept.slot);
+        assert_eq!(entry.offset_x, kept.offset_x);
+        assert_eq!(entry.offset_y, kept.offset_y);
+        assert_eq!(entry.advance, kept.advance);
+
+        cache.clear();
+        assert!(cache.is_empty(), "atlas reset clears the cluster cache");
+        persist_ui_cluster_glyph(&mut cache, kept_key.clone(), kept);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.get(&kept_key).unwrap().slot, kept.slot);
+    }
+}
+
+#[cfg(test)]
+mod ui_atlas_rollover_tests {
+    use super::{
+        clip_ui_cluster_quad, persist_ui_glyph, ui_cluster_quad_vertices, UiAtlasState, UiGlyphKey,
+    };
+    use crate::presentation::UiFontFamily;
+    use crate::quad::{Rgba, Vertex};
+    use crate::text::UiGlyphRaster;
+
+    fn glyph_key(character: char) -> UiGlyphKey {
+        UiGlyphKey {
+            character,
+            size_bits: 15.5f32.to_bits(),
+            line_height_bits: 20.0f32.to_bits(),
+            weight: 400,
+            family: UiFontFamily::Monospace,
+        }
+    }
+
+    fn raster(width: u32, height: u32) -> UiGlyphRaster {
+        let pixels = vec![255u8; (width as usize).max(1) * (height as usize).max(1) * 4];
+        UiGlyphRaster {
+            pixels,
+            width,
+            height,
+            offset_x: -1,
+            offset_y: -2,
+            advance: 8.0,
+        }
+    }
+
+    #[test]
+    fn ui_atlas_exhaustion_defers_rollover_until_after_submitted_frame() {
+        let mut atlas = UiAtlasState::new(10, 10);
+        let key_a = glyph_key('A');
+        let staged_a = atlas.stage_raster(&raster(6, 4));
+        let slot_a = staged_a.slot.expect("first valid glyph gets an atlas slot");
+        assert_eq!((slot_a.x, slot_a.y), (0, 0));
+        atlas.glyphs.insert(key_a, staged_a);
+
+        // Earlier UI quads in the current composition reference `slot_a`.
+        let quad = clip_ui_cluster_quad(10.0, 30.0, staged_a, None)
+            .expect("valid glyph produces a UI quad");
+        let mut ui_quads: Vec<Vertex> =
+            ui_cluster_quad_vertices(quad, (10, 10), Rgba::WHITE).to_vec();
+        assert_eq!(ui_quads.len(), 6);
+
+        // Mid-composition exhaustion: this raster fits a fresh atlas, but not
+        // the remaining space after `slot_a`. Current-frame references must
+        // stay intact and no replacement allocation may reuse their slots.
+        let exhausted = atlas.stage_raster(&raster(6, 7));
+        assert!(
+            exhausted.slot.is_none(),
+            "exhaustion must not reset the atlas or reuse a live slot"
+        );
+        assert_eq!(atlas.glyphs.get(&key_a).and_then(|g| g.slot), Some(slot_a));
+        assert_eq!(atlas.glyphs.len(), 1);
+        assert_eq!(ui_quads.len(), 6);
+
+        // Further staging before the frame boundary remains deferred.
+        assert!(atlas.stage_raster(&raster(6, 7)).slot.is_none());
+        assert_eq!(atlas.glyphs.get(&key_a).and_then(|g| g.slot), Some(slot_a));
+        assert_eq!(ui_quads.len(), 6);
+
+        // The submitted frame is the safe boundary: apply the pending reset
+        // and drop stale quads so they can never replay against the new atlas.
+        assert!(
+            atlas.finish_frame(&mut ui_quads),
+            "exhaustion schedules rollover for the submitted-frame boundary"
+        );
+        assert!(
+            ui_quads.is_empty(),
+            "stale UI quads must be discarded with the atlas reset"
+        );
+        assert!(atlas.glyphs.is_empty(), "rollover clears glyph cache");
+        assert!(atlas.clusters.is_empty(), "rollover clears cluster cache");
+
+        // Next frame rebuilds safely from the fresh atlas.
+        let rebuilt = atlas.stage_raster(&raster(6, 7));
+        let rebuilt_slot = rebuilt
+            .slot
+            .expect("previously exhausted raster allocates after deferred reset");
+        assert_eq!((rebuilt_slot.x, rebuilt_slot.y), (0, 0));
+        atlas.glyphs.insert(glyph_key('B'), rebuilt);
+        let rebuilt_quad = clip_ui_cluster_quad(10.0, 30.0, rebuilt, None)
+            .expect("rebuilt glyph produces a UI quad");
+        let mut next_quads: Vec<Vertex> =
+            ui_cluster_quad_vertices(rebuilt_quad, (10, 10), Rgba::WHITE).to_vec();
+        assert!(!atlas.finish_frame(&mut next_quads));
+        assert_eq!(next_quads.len(), 6);
+        assert!(atlas.glyphs.contains_key(&glyph_key('B')));
+    }
+
+    #[test]
+    fn slotless_scalar_ui_glyph_results_never_accumulate_in_persistent_cache() {
+        let mut atlas = UiAtlasState::new(10, 10);
+        let empty_raster = UiGlyphRaster {
+            pixels: Vec::new(),
+            width: 4,
+            height: 4,
+            offset_x: 3,
+            offset_y: -4,
+            advance: 9.5,
+        };
+        for failed_raster in [&empty_raster, &raster(11, 1), &raster(0, 4)] {
+            for index in 0..32 {
+                let staged = atlas.stage_raster(failed_raster);
+                assert!(
+                    staged.slot.is_none(),
+                    "empty and impossible rasters must remain slotless"
+                );
+                assert_eq!(staged.offset_x, failed_raster.offset_x);
+                assert_eq!(staged.offset_y, failed_raster.offset_y);
+                assert_eq!(staged.advance, failed_raster.advance);
+                let key = glyph_key(char::from_u32(0xE000 + index).unwrap());
+                persist_ui_glyph(&mut atlas.glyphs, key, staged);
+            }
+            assert!(
+                atlas.glyphs.is_empty(),
+                "slotless scalar glyphs must not enter the persistent cache"
+            );
+        }
+
+        let kept_key = glyph_key('K');
+        let kept = atlas.stage_raster(&raster(6, 4));
+        let kept_slot = kept.slot.expect("valid scalar glyph gets an atlas slot");
+        persist_ui_glyph(&mut atlas.glyphs, kept_key, kept);
+        assert_eq!(atlas.glyphs.len(), 1);
+        let entry = atlas
+            .glyphs
+            .get(&kept_key)
+            .expect("slot-backed scalar glyph is cached");
+        assert_eq!(entry.slot, Some(kept_slot));
+        assert_eq!(entry.offset_x, kept.offset_x);
+        assert_eq!(entry.offset_y, kept.offset_y);
+        assert_eq!(entry.advance, kept.advance);
+
+        let exhausted = atlas.stage_raster(&raster(6, 7));
+        assert!(
+            exhausted.slot.is_none(),
+            "exhaustion returns a slotless scalar glyph"
+        );
+        persist_ui_glyph(&mut atlas.glyphs, glyph_key('X'), exhausted);
+        assert_eq!(
+            atlas.glyphs.len(),
+            1,
+            "pending-rollover scalar glyph must not enter the cache"
+        );
+        assert!(atlas.glyphs.contains_key(&kept_key));
+
+        let deferred = atlas.stage_raster(&raster(2, 2));
+        assert!(
+            deferred.slot.is_none(),
+            "rollover remains deferred until the submitted-frame boundary"
+        );
+        persist_ui_glyph(&mut atlas.glyphs, glyph_key('Y'), deferred);
+        assert_eq!(
+            atlas.glyphs.len(),
+            1,
+            "deferred-rollover scalar glyph must not enter the cache"
+        );
+        assert!(atlas.glyphs.contains_key(&kept_key));
+    }
+
+    #[test]
+    fn oversized_ui_raster_never_schedules_atlas_exhaustion() {
+        let mut atlas = UiAtlasState::new(10, 10);
+        let key_a = glyph_key('A');
+        let staged_a = atlas.stage_raster(&raster(6, 4));
+        let slot_a = staged_a.slot.expect("valid glyph gets an atlas slot");
+        atlas.glyphs.insert(key_a, staged_a);
+        let quad = clip_ui_cluster_quad(10.0, 30.0, staged_a, None).unwrap();
+        let mut ui_quads: Vec<Vertex> =
+            ui_cluster_quad_vertices(quad, (10, 10), Rgba::WHITE).to_vec();
+
+        // Oversized and zero-dimension rasters can never fit any reset, so
+        // they must fail closed without clearing caches or scheduling reset.
+        for (width, height) in [(11, 1), (1, 11), (0, 4), (4, 0)] {
+            assert!(atlas.stage_raster(&raster(width, height)).slot.is_none());
+            assert_eq!(atlas.glyphs.get(&key_a).and_then(|g| g.slot), Some(slot_a));
+            assert_eq!(ui_quads.len(), 6);
+            assert!(
+                !atlas.finish_frame(&mut ui_quads),
+                "impossible raster {width}x{height} must not request reset"
+            );
+            assert_eq!(ui_quads.len(), 6);
+        }
+
+        // The existing atlas still packs valid glyphs without reset/reuse.
+        let next = atlas.stage_raster(&raster(3, 4));
+        let next_slot = next.slot.expect("atlas retains remaining capacity");
+        assert_ne!(next_slot, slot_a);
+        assert_eq!((next_slot.x, next_slot.y), (7, 0));
+    }
+}
+
+/// Maximum grapheme codepoints accepted from the pinned Ghostty cell API.
+/// The library's page storage caps a stored cluster at 64 codepoints; the
+/// renderer refuses anything larger instead of truncating or allocating it.
+pub const MAX_GHOSTTY_GRAPHEME_CODEPOINTS: usize = 64;
+
+/// One physical cell's full Ghostty grapheme cluster.
+///
+/// The base scalar stays inline so ordinary one-codepoint cells do not
+/// allocate. Extra combining codepoints are stored as an exact bounded slice
+/// only when the cell actually carries a multi-codepoint cluster.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GhosttyGrapheme {
+    base: u32,
+    extra: Box<[u32]>,
+}
+
+impl GhosttyGrapheme {
+    /// Build a cluster from ordered codepoints. Returns `None` above the
+    /// fixed adapter cap so callers fail closed rather than truncating.
+    pub fn from_codepoints(codepoints: &[u32]) -> Option<Self> {
+        if codepoints.len() > MAX_GHOSTTY_GRAPHEME_CODEPOINTS {
+            return None;
+        }
+        let Some((&base, extra)) = codepoints.split_first() else {
+            return Some(Self::default());
+        };
+        Some(Self {
+            base,
+            extra: extra.into(),
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        usize::from(self.base != 0) + self.extra.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.base == 0 && self.extra.is_empty()
+    }
+
+    pub fn codepoints(&self) -> impl Iterator<Item = u32> + '_ {
+        (self.base != 0)
+            .then_some(self.base)
+            .into_iter()
+            .chain(self.extra.iter().copied())
+    }
+}
+
+impl fmt::Display for GhosttyGrapheme {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for codepoint in self.codepoints() {
+            if let Some(ch) = char::from_u32(codepoint) {
+                f.write_char(ch)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GhosttyCellWide {
+    Narrow,
+    Wide,
+    SpacerTail,
+    SpacerHead,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GhosttyCell {
+    pub ch: char,
+    pub fg: Rgba,
+    pub bg: Option<Rgba>,
+    pub bold: bool,
+    pub inverse: bool,
+    /// Engine-neutral native-selection marker. Search highlights compose
+    /// below a selected cell without exposing any FFI selection handle.
+    pub selected: bool,
+}
+
+/// One physical Ghostty cell with its full grapheme cluster and width tag.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GhosttyRichCell {
+    pub ch: char,
+    pub grapheme: GhosttyGrapheme,
+    pub wide: GhosttyCellWide,
+    pub fg: Rgba,
+    pub bg: Option<Rgba>,
+    pub bold: bool,
+    pub inverse: bool,
+    pub selected: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct GhosttyRichFrame {
+    pub cols: usize,
+    pub rows: usize,
+    pub cells: Vec<GhosttyRichCell>,
+    pub cursor_x: usize,
+    pub cursor_y: usize,
+    pub cursor_visible: bool,
+}
+
+impl GhosttyRichFrame {
+    /// Bounds-checked physical-cell accessor for the rich frame.
+    pub fn cell(&self, x: usize, y: usize) -> Option<&GhosttyRichCell> {
+        if x >= self.cols || y >= self.rows {
+            return None;
+        }
+        self.cells.get(y.checked_mul(self.cols)?.checked_add(x)?)
+    }
+
+    pub fn cursor_in_bounds(&self) -> bool {
+        self.cursor_x < self.cols && self.cursor_y < self.rows
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GhosttyFrame {
+    pub cols: usize,
+    pub rows: usize,
+    pub cells: Vec<GhosttyCell>,
+    pub cursor_x: usize,
+    pub cursor_y: usize,
+    pub cursor_visible: bool,
+}
+
+impl GhosttyFrame {
+    /// Bounds-checked cell accessor.
+    ///
+    /// A frame whose cell buffer is shorter than its declared grid yields
+    /// `None` instead of indexing past the buffer.
+    pub fn cell(&self, x: usize, y: usize) -> Option<&GhosttyCell> {
+        if x >= self.cols || y >= self.rows {
+            return None;
+        }
+        self.cells.get(y.checked_mul(self.cols)?.checked_add(x)?)
+    }
+
+    /// Whether the cursor sits inside the frame's own grid.
+    pub fn cursor_in_bounds(&self) -> bool {
+        self.cursor_x < self.cols && self.cursor_y < self.rows
+    }
+}
+
+#[cfg(test)]
+mod ghostty_frame_tests {
+    use super::{GhosttyCell, GhosttyFrame, GhosttyGrapheme, MAX_GHOSTTY_GRAPHEME_CODEPOINTS};
+    use crate::quad::Rgba;
+
+    fn cell(ch: char) -> GhosttyCell {
+        GhosttyCell {
+            ch,
+            fg: Rgba::rgb(1.0, 1.0, 1.0),
+            bg: None,
+            bold: false,
+            inverse: false,
+            selected: false,
+        }
+    }
+
+    fn frame(cols: usize, rows: usize) -> GhosttyFrame {
+        GhosttyFrame {
+            cols,
+            rows,
+            cells: vec![cell(' '); cols * rows],
+            cursor_x: 0,
+            cursor_y: 0,
+            cursor_visible: true,
+        }
+    }
+
+    #[test]
+    fn cells_are_addressed_row_major() {
+        let mut f = frame(3, 2);
+        f.cells[4] = cell('x');
+        assert_eq!(f.cell(1, 1).unwrap().ch, 'x');
+        assert_eq!(f.cell(0, 0).unwrap().ch, ' ');
+    }
+
+    #[test]
+    fn cells_outside_the_grid_are_none() {
+        let f = frame(3, 2);
+        assert!(f.cell(3, 0).is_none());
+        assert!(f.cell(0, 2).is_none());
+        assert!(f.cell(usize::MAX, 0).is_none());
+    }
+
+    #[test]
+    fn a_short_buffer_never_indexes_out_of_range() {
+        let mut f = frame(4, 4);
+        f.cells.truncate(5);
+        assert!(f.cell(0, 0).is_some());
+        assert!(f.cell(0, 1).is_some());
+        assert!(f.cell(1, 1).is_none());
+        assert!(f.cell(3, 3).is_none());
+    }
+
+    #[test]
+    fn cursor_bounds_are_checked_against_the_frame() {
+        let mut f = frame(4, 2);
+        assert!(f.cursor_in_bounds());
+        f.cursor_x = 3;
+        f.cursor_y = 1;
+        assert!(f.cursor_in_bounds());
+        f.cursor_x = 4;
+        assert!(!f.cursor_in_bounds());
+        f.cursor_x = 0;
+        f.cursor_y = 2;
+        assert!(!f.cursor_in_bounds());
+    }
+
+    #[test]
+    fn ghostty_grapheme_keeps_full_cluster_with_bounded_capacity() {
+        assert_eq!(MAX_GHOSTTY_GRAPHEME_CODEPOINTS, 64);
+        let combined = GhosttyGrapheme::from_codepoints(&[b'e' as u32, 0x301]).unwrap();
+        assert_eq!(combined.len(), 2);
+        assert_eq!(
+            combined.codepoints().collect::<Vec<_>>(),
+            vec![b'e' as u32, 0x301]
+        );
+        assert_eq!(combined.to_string(), "e\u{301}");
+
+        let full = vec![0x61; MAX_GHOSTTY_GRAPHEME_CODEPOINTS];
+        let full = GhosttyGrapheme::from_codepoints(&full).unwrap();
+        assert_eq!(full.len(), MAX_GHOSTTY_GRAPHEME_CODEPOINTS);
+
+        let above = vec![0x61; MAX_GHOSTTY_GRAPHEME_CODEPOINTS + 1];
+        assert!(
+            GhosttyGrapheme::from_codepoints(&above).is_none(),
+            "oversized clusters must be refused instead of truncated"
+        );
+
+        let empty = GhosttyGrapheme::from_codepoints(&[]).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(empty.to_string(), "");
+    }
+}
+
+#[cfg(test)]
+mod ghostty_rich_frame_tests {
+    use super::{
+        ghostty_rich_cell_plan, ghostty_rich_glyph_width, GhosttyCellWide, GhosttyGrapheme,
+        GhosttyRichCell, GhosttyRichFrame, SearchMark, GHOSTTY_CURSOR_RGBA, GHOSTTY_SELECTION_BG,
+        SEARCH_CUR_RGBA, SEARCH_RGBA,
+    };
+    use crate::quad::Rgba;
+
+    fn rich_cell(
+        ch: char,
+        codepoints: &[u32],
+        wide: GhosttyCellWide,
+        fg: Rgba,
+        bg: Option<Rgba>,
+        inverse: bool,
+        selected: bool,
+    ) -> GhosttyRichCell {
+        GhosttyRichCell {
+            ch,
+            grapheme: GhosttyGrapheme::from_codepoints(codepoints).unwrap(),
+            wide,
+            fg,
+            bg,
+            bold: false,
+            inverse,
+            selected,
+        }
+    }
+
+    #[test]
+    fn ghostty_rich_frame_addresses_physical_cells_with_bounds_checks() {
+        let blank = rich_cell(
+            ' ',
+            &[],
+            GhosttyCellWide::Narrow,
+            Rgba::WHITE,
+            None,
+            false,
+            false,
+        );
+        let mut frame = GhosttyRichFrame {
+            cols: 3,
+            rows: 2,
+            cells: vec![blank; 6],
+            cursor_x: 0,
+            cursor_y: 0,
+            cursor_visible: true,
+        };
+        frame.cells[4] = rich_cell(
+            'x',
+            &[b'x' as u32],
+            GhosttyCellWide::Narrow,
+            Rgba::WHITE,
+            None,
+            false,
+            false,
+        );
+        assert_eq!(frame.cell(1, 1).unwrap().ch, 'x');
+        assert_eq!(frame.cell(0, 0).unwrap().ch, ' ');
+        assert!(frame.cell(3, 0).is_none());
+        assert!(frame.cell(0, 2).is_none());
+        assert!(frame.cell(usize::MAX, 0).is_none());
+        frame.cells.truncate(5);
+        assert!(frame.cell(2, 1).is_none());
+        assert!(frame.cell(1, 0).is_some());
+        assert!(frame.cursor_in_bounds());
+        frame.cursor_x = 3;
+        assert!(!frame.cursor_in_bounds());
+    }
+
+    #[test]
+    fn ghostty_rich_glyph_regions_draw_wide_leads_once_and_never_spacers() {
+        let fg = Rgba::rgb(0.85, 0.85, 0.85);
+        let wide = rich_cell(
+            '界',
+            &[0x754c],
+            GhosttyCellWide::Wide,
+            fg,
+            None,
+            false,
+            false,
+        );
+        assert_eq!(ghostty_rich_glyph_width(&wide, 2, 6), Some(2));
+        assert_eq!(
+            ghostty_rich_glyph_width(&wide, 5, 6),
+            Some(1),
+            "a wide lead at the right edge is clipped to its visible cell"
+        );
+        assert_eq!(ghostty_rich_glyph_width(&wide, 6, 6), None);
+
+        for wide_kind in [GhosttyCellWide::SpacerTail, GhosttyCellWide::SpacerHead] {
+            let spacer = rich_cell(' ', &[], wide_kind, fg, None, false, false);
+            assert_eq!(
+                ghostty_rich_glyph_width(&spacer, 3, 6),
+                None,
+                "spacer cells must never duplicate a glyph"
+            );
+        }
+
+        let combined = rich_cell(
+            'e',
+            &[b'e' as u32, 0x301],
+            GhosttyCellWide::Narrow,
+            fg,
+            None,
+            false,
+            false,
+        );
+        assert_eq!(ghostty_rich_glyph_width(&combined, 0, 6), Some(1));
+
+        let blank = rich_cell(' ', &[], GhosttyCellWide::Narrow, fg, None, false, false);
+        assert_eq!(ghostty_rich_glyph_width(&blank, 0, 6), None);
+        let space = rich_cell(
+            ' ',
+            &[b' ' as u32],
+            GhosttyCellWide::Narrow,
+            fg,
+            None,
+            false,
+            false,
+        );
+        assert_eq!(ghostty_rich_glyph_width(&space, 0, 6), None);
+
+        let space_with_combining_mark = rich_cell(
+            ' ',
+            &[b' ' as u32, 0x301],
+            GhosttyCellWide::Narrow,
+            fg,
+            None,
+            false,
+            false,
+        );
+        assert_eq!(
+            ghostty_rich_glyph_width(&space_with_combining_mark, 0, 6),
+            Some(1),
+            "a space-based grapheme with a combining mark must be shaped"
+        );
+    }
+
+    #[test]
+    fn ghostty_rich_cell_fills_and_overlays_stay_physical_and_ordered() {
+        let fg = Rgba::from_hex(0x112233);
+        let bg = Rgba::from_hex(0x445566);
+        let default_bg = Rgba::from_hex(0x080C14);
+
+        let lead = rich_cell(
+            '界',
+            &[0x754c],
+            GhosttyCellWide::Wide,
+            fg,
+            Some(bg),
+            false,
+            false,
+        );
+        let normal = ghostty_rich_cell_plan(&lead, 2, 6, false, None, default_bg);
+        assert_eq!(normal.fill, Some(bg));
+        assert_eq!(normal.ink, fg);
+        assert_eq!(normal.glyph_width, Some(2));
+
+        let search =
+            ghostty_rich_cell_plan(&lead, 2, 6, false, Some(SearchMark::Match), default_bg);
+        assert_eq!(search.fill, Some(SEARCH_RGBA));
+        assert_eq!(search.ink, Rgba::WHITE);
+        assert_eq!(search.glyph_width, Some(2));
+
+        let selected_lead = rich_cell(
+            '界',
+            &[0x754c],
+            GhosttyCellWide::Wide,
+            fg,
+            Some(bg),
+            false,
+            true,
+        );
+        let selection = ghostty_rich_cell_plan(
+            &selected_lead,
+            2,
+            6,
+            false,
+            Some(SearchMark::Selected),
+            default_bg,
+        );
+        assert_eq!(selection.fill, Some(bg));
+        assert_eq!(selection.ink, fg);
+        assert_eq!(selection.glyph_width, Some(2));
+
+        let tail = rich_cell(
+            ' ',
+            &[],
+            GhosttyCellWide::SpacerTail,
+            fg,
+            Some(bg),
+            false,
+            true,
+        );
+        let tail_selected =
+            ghostty_rich_cell_plan(&tail, 3, 6, false, Some(SearchMark::Selected), default_bg);
+        assert_eq!(tail_selected.fill, Some(bg));
+        assert_eq!(tail_selected.ink, fg);
+        assert_eq!(tail_selected.glyph_width, None);
+
+        let tail_cursor =
+            ghostty_rich_cell_plan(&tail, 3, 6, true, Some(SearchMark::Selected), default_bg);
+        assert_eq!(tail_cursor.fill, Some(GHOSTTY_CURSOR_RGBA));
+        assert_eq!(tail_cursor.ink, default_bg);
+        assert_eq!(tail_cursor.glyph_width, None);
+
+        let tail_selection_default =
+            rich_cell(' ', &[], GhosttyCellWide::SpacerTail, fg, None, false, true);
+        let tail_default_selection = ghostty_rich_cell_plan(
+            &tail_selection_default,
+            3,
+            6,
+            false,
+            Some(SearchMark::Selected),
+            default_bg,
+        );
+        assert_eq!(tail_default_selection.fill, Some(GHOSTTY_SELECTION_BG));
+        assert_eq!(tail_default_selection.ink, fg);
+        assert_eq!(tail_default_selection.glyph_width, None);
+
+        let head = rich_cell(
+            ' ',
+            &[],
+            GhosttyCellWide::SpacerHead,
+            fg,
+            Some(bg),
+            false,
+            false,
+        );
+        let head_search =
+            ghostty_rich_cell_plan(&head, 3, 6, false, Some(SearchMark::Match), default_bg);
+        assert_eq!(head_search.fill, Some(SEARCH_RGBA));
+        assert_eq!(head_search.ink, Rgba::WHITE);
+        assert_eq!(head_search.glyph_width, None);
+
+        let current =
+            ghostty_rich_cell_plan(&lead, 2, 6, false, Some(SearchMark::Selected), default_bg);
+        assert_eq!(current.fill, Some(SEARCH_CUR_RGBA));
+        assert_eq!(current.ink, Rgba::WHITE);
+
+        let inverse = rich_cell(
+            'v',
+            &[b'v' as u32],
+            GhosttyCellWide::Narrow,
+            fg,
+            Some(bg),
+            true,
+            false,
+        );
+        let inverse = ghostty_rich_cell_plan(&inverse, 0, 6, false, None, default_bg);
+        assert_eq!(inverse.fill, Some(fg));
+        assert_eq!(inverse.ink, bg);
+        assert_eq!(inverse.glyph_width, Some(1));
+    }
+}
+
+#[cfg(test)]
+mod search_overlay_tests {
+    use super::*;
+    use crate::quad::Rgba;
+
+    fn span(row: u16, start_col: u16, end_col: u16) -> ViewportSearchSpan {
+        ViewportSearchSpan {
+            row,
+            start_col,
+            end_col,
+        }
+    }
+
+    fn overlay(
+        matches: Vec<ViewportSearchSpan>,
+        selected: Vec<ViewportSearchSpan>,
+    ) -> ViewportSearchOverlay {
+        ViewportSearchOverlay { matches, selected }
+    }
+
+    fn cell(ch: char, fg: Rgba, bg: Option<Rgba>) -> GhosttyCell {
+        GhosttyCell {
+            ch,
+            fg,
+            bg,
+            bold: false,
+            inverse: false,
+            selected: false,
+        }
+    }
+
+    #[test]
+    fn default_background_is_the_theme_srgb_linear_color() {
+        assert_eq!(GHOSTTY_DEFAULT_BG, Rgba::from_hex(0x080C14));
+    }
+
+    #[test]
+    fn search_overlay_plan_clips_spans_to_viewport_and_preserves_inclusive_edges() {
+        let vp = Viewport {
+            x: 24,
+            y: 3,
+            cols: 6,
+            rows: 3,
+        };
+        let ov = overlay(
+            vec![
+                span(0, 2, 4),
+                span(1, 0, 5),
+                span(2, 4, 99), // right edge clips to 5
+                span(2, 6, 6),  // completely outside viewport columns
+                span(3, 0, 0),  // outside viewport rows
+                span(1, 4, 2),  // invalid reversed span is ignored
+            ],
+            vec![span(2, 5, 5)],
+        );
+        let plan = SearchOverlayPlan::new(Some(&ov), vp);
+        assert_eq!(plan.mark_at(0, 0), None);
+        assert_eq!(plan.mark_at(0, 1), None);
+        assert_eq!(plan.mark_at(0, 2), Some(SearchMark::Match));
+        assert_eq!(plan.mark_at(0, 4), Some(SearchMark::Match));
+        assert_eq!(plan.mark_at(0, 5), None);
+        assert_eq!(plan.mark_at(1, 0), Some(SearchMark::Match));
+        assert_eq!(plan.mark_at(1, 5), Some(SearchMark::Match));
+        assert_eq!(plan.mark_at(2, 2), None);
+        assert_eq!(plan.mark_at(2, 4), Some(SearchMark::Match));
+        assert_eq!(plan.mark_at(2, 5), Some(SearchMark::Selected));
+        assert_eq!(plan.mark_at(3, 0), None);
+
+        // Nonzero viewport origin is applied exactly once when emitting cells.
+        assert_eq!(viewport_cell_origin(vp, 2, 0), Some((26, 3)));
+        assert_eq!(viewport_cell_origin(vp, 5, 2), Some((29, 5)));
+    }
+
+    #[test]
+    fn search_overlay_plan_gives_the_selected_match_precedence_and_handles_wrapped_rows() {
+        let vp = Viewport {
+            x: 12,
+            y: 1,
+            cols: 8,
+            rows: 3,
+        };
+        let ov = overlay(
+            vec![
+                span(0, 0, 7),
+                span(1, 1, 4),
+                span(1, 1, 4), // duplicate range merges
+            ],
+            vec![span(0, 3, 5), span(1, 2, 2)],
+        );
+        let plan = SearchOverlayPlan::new(Some(&ov), vp);
+        assert_eq!(plan.mark_at(0, 0), Some(SearchMark::Match));
+        assert_eq!(plan.mark_at(0, 2), Some(SearchMark::Match));
+        assert_eq!(plan.mark_at(0, 3), Some(SearchMark::Selected));
+        assert_eq!(plan.mark_at(0, 5), Some(SearchMark::Selected));
+        assert_eq!(plan.mark_at(0, 6), Some(SearchMark::Match));
+        assert_eq!(plan.mark_at(1, 0), None);
+        assert_eq!(plan.mark_at(1, 1), Some(SearchMark::Match));
+        assert_eq!(plan.mark_at(1, 2), Some(SearchMark::Selected));
+        assert_eq!(plan.mark_at(1, 4), Some(SearchMark::Match));
+        assert_eq!(plan.mark_at(2, 0), None);
+    }
+
+    #[test]
+    fn search_overlay_plan_rejects_oversized_and_near_overflow_inputs_safely() {
+        let vp = Viewport {
+            x: u32::MAX - 1,
+            y: u32::MAX - 1,
+            cols: 3,
+            rows: 2,
+        };
+        let mut too_many = Vec::with_capacity(MAX_SEARCH_OVERLAY_SPANS + 1);
+        for i in 0..=MAX_SEARCH_OVERLAY_SPANS {
+            too_many.push(span((i % 2) as u16, 0, 0));
+        }
+        let rejected = overlay(too_many, Vec::new());
+        let plan = SearchOverlayPlan::new(Some(&rejected), vp);
+        assert_eq!(plan.mark_at(0, 0), None);
+        assert_eq!(plan.mark_at(1, 0), None);
+
+        let ov = overlay(vec![span(0, 1, 2), span(1, 0, u16::MAX)], Vec::new());
+        let plan = SearchOverlayPlan::new(Some(&ov), vp);
+        assert_eq!(plan.mark_at(0, 0), None);
+        assert_eq!(plan.mark_at(0, 1), Some(SearchMark::Match));
+        assert_eq!(plan.mark_at(0, 2), Some(SearchMark::Match));
+        assert_eq!(plan.mark_at(1, 0), Some(SearchMark::Match));
+        assert_eq!(plan.mark_at(1, 2), Some(SearchMark::Match));
+        assert_eq!(viewport_cell_origin(vp, 2, 0), None);
+        assert_eq!(
+            viewport_cell_origin(vp, 1, 0),
+            Some((u32::MAX, u32::MAX - 1))
+        );
+
+        let zero = SearchOverlayPlan::new(
+            Some(&overlay(vec![span(0, 0, 0)], Vec::new())),
+            Viewport {
+                x: 0,
+                y: 0,
+                cols: 0,
+                rows: 4,
+            },
+        );
+        assert_eq!(zero.mark_at(0, 0), None);
+    }
+
+    #[test]
+    fn search_overlay_plan_handles_a_dense_viewport_deterministically() {
+        let vp = Viewport {
+            x: 30,
+            y: 4,
+            cols: 1000,
+            rows: 1000,
+        };
+        let mut matches = Vec::new();
+        let mut selected = Vec::new();
+        for row in (0..1000u16).step_by(7) {
+            for col in (0..1000u16).step_by(120) {
+                matches.push(span(row, col, col + 9));
+            }
+        }
+        selected.push(span(500, 600, 609));
+        let ov = overlay(matches, selected);
+        let plan = SearchOverlayPlan::new(Some(&ov), vp);
+        assert_eq!(plan.mark_at(0, 0), Some(SearchMark::Match));
+        assert_eq!(plan.mark_at(0, 9), Some(SearchMark::Match));
+        assert_eq!(plan.mark_at(0, 10), None);
+        assert_eq!(plan.mark_at(500, 600), Some(SearchMark::Selected));
+        assert_eq!(plan.mark_at(500, 609), Some(SearchMark::Selected));
+        assert_eq!(plan.mark_at(500, 610), None);
+        assert_eq!(plan.mark_at(994, 960), Some(SearchMark::Match));
+        assert_eq!(plan.mark_at(994, 969), Some(SearchMark::Match));
+        assert_eq!(plan.mark_at(994, 970), None);
+        assert_eq!(plan.mark_at(999, 999), None);
+    }
+
+    #[test]
+    fn cell_layers_keep_glyphs_cursor_and_selection_above_search() {
+        let default_bg = GHOSTTY_DEFAULT_BG;
+        let fg = Rgba::rgb(0.85, 0.85, 0.85);
+        let normal = cell('x', fg, None);
+
+        let matched = ghostty_cell_layers(&normal, false, Some(SearchMark::Match), default_bg);
+        assert_eq!(matched.fill, Some(SEARCH_RGBA));
+        assert_eq!(matched.ink, Rgba::WHITE);
+        assert!(matched.draw_glyph, "search fill must not hide the glyph");
+
+        let current = ghostty_cell_layers(&normal, false, Some(SearchMark::Selected), default_bg);
+        assert_eq!(current.fill, Some(SEARCH_CUR_RGBA));
+        assert_eq!(current.ink, Rgba::WHITE);
+        assert!(current.draw_glyph);
+
+        let cursored = ghostty_cell_layers(&normal, true, Some(SearchMark::Selected), default_bg);
+        assert_eq!(cursored.fill, Some(Rgba::rgb(0.8, 0.8, 0.8)));
+        assert_eq!(cursored.ink, default_bg);
+        assert!(cursored.draw_glyph, "cursor must keep its cell readable");
+
+        let selection_bg = Rgba::from_hex(0x0E2333);
+        let selected_cell = GhosttyCell {
+            ch: 'q',
+            fg: Rgba::WHITE,
+            bg: Some(selection_bg),
+            bold: false,
+            inverse: false,
+            selected: true,
+        };
+        let selected_layers = ghostty_cell_layers(
+            &selected_cell,
+            false,
+            Some(SearchMark::Selected),
+            default_bg,
+        );
+        assert_eq!(selected_layers.fill, Some(selection_bg));
+        assert_eq!(selected_layers.ink, Rgba::WHITE);
+        assert!(
+            selected_layers.fill != Some(SEARCH_CUR_RGBA),
+            "native selection must win over the current search match"
+        );
+        assert!(selected_layers.draw_glyph);
+
+        let selected_without_bg = GhosttyCell {
+            bg: None,
+            ..selected_cell
+        };
+        let marker_layers = ghostty_cell_layers(
+            &selected_without_bg,
+            false,
+            Some(SearchMark::Match),
+            default_bg,
+        );
+        assert_eq!(marker_layers.fill, Some(Rgba::from_hex(0x0E2333)));
+        assert_eq!(marker_layers.ink, Rgba::WHITE);
+
+        let inverse = GhosttyCell {
+            ch: 'v',
+            fg,
+            bg: None,
+            bold: false,
+            inverse: true,
+            selected: false,
+        };
+        let inverse_layers = ghostty_cell_layers(&inverse, false, None, default_bg);
+        assert_eq!(inverse_layers.fill, Some(fg));
+        assert_eq!(inverse_layers.ink, default_bg);
+        assert!(inverse_layers.draw_glyph);
+
+        let blank = cell(' ', fg, None);
+        assert!(
+            !ghostty_cell_layers(&blank, false, Some(SearchMark::Match), default_bg).draw_glyph
+        );
+    }
+
+    #[test]
+    fn renderer_converts_ghostty_srgb8_background_bytes_to_linear_exactly() {
+        let expected = Rgba {
+            r: 0.00242822,
+            g: 0.00367651,
+            b: 0.00699541,
+            a: 1.0,
+        };
+        assert_eq!(Rgba::from_srgb8(0x08, 0x0c, 0x14), expected);
+        assert_eq!(GHOSTTY_DEFAULT_BG, expected);
+        assert_eq!(GHOSTTY_DEFAULT_BG, APERTURE_INSTRUMENT.terminal);
+        assert_eq!(GHOSTTY_DEFAULT_BG, Rgba::from_hex(0x080C14));
+        assert_ne!(GHOSTTY_DEFAULT_BG, Rgba::rgb(0.05, 0.05, 0.08));
+    }
+
+    #[test]
+    fn ghostty_background_fill_uses_supplied_background_and_preserves_clipping() {
+        let background = Rgba::from_hex(0x112233);
+        assert_ne!(background, GHOSTTY_DEFAULT_BG);
+        let vp = Viewport {
+            x: 24,
+            y: 3,
+            cols: 40,
+            rows: 20,
+        };
+        assert_eq!(
+            ghostty_background_fill_plan(vp, 80, 24, background),
+            Some((vp, background))
+        );
+        let clipped = ghostty_background_fill_plan(
+            Viewport {
+                x: 5,
+                y: 3,
+                cols: 20,
+                rows: 10,
+            },
+            10,
+            5,
+            background,
+        );
+        assert_eq!(
+            clipped,
+            Some((
+                Viewport {
+                    x: 5,
+                    y: 3,
+                    cols: 5,
+                    rows: 2,
+                },
+                background
+            ))
+        );
+        assert_eq!(ghostty_background_fill_plan(vp, 24, 24, background), None);
+        assert_eq!(
+            ghostty_background_fill_plan(
+                Viewport {
+                    x: 0,
+                    y: 0,
+                    cols: 0,
+                    rows: 4,
+                },
+                80,
+                24,
+                background
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn cell_layers_use_supplied_background_for_cursor_and_inverse_ink() {
+        let background_a = Rgba::from_hex(0x112233);
+        let background_b = Rgba::from_hex(0x445566);
+        let fg = Rgba::rgb(0.85, 0.85, 0.85);
+        let normal = cell('x', fg, None);
+        let inverse = GhosttyCell {
+            ch: 'v',
+            fg,
+            bg: None,
+            bold: false,
+            inverse: true,
+            selected: false,
+        };
+        for background in [background_a, background_b] {
+            let cursor = ghostty_cell_layers(&normal, true, None, background);
+            assert_eq!(cursor.fill, Some(Rgba::rgb(0.8, 0.8, 0.8)));
+            assert_eq!(cursor.ink, background);
+
+            let inverse_layers = ghostty_cell_layers(&inverse, false, None, background);
+            assert_eq!(inverse_layers.fill, Some(fg));
+            assert_eq!(inverse_layers.ink, background);
+
+            // Search and native selection keep precedence with any supplied
+            // frame background; only cursor/inverse default ink follows it.
+            let search = ghostty_cell_layers(&normal, false, Some(SearchMark::Match), background);
+            assert_eq!(search.fill, Some(SEARCH_RGBA));
+            assert_eq!(search.ink, Rgba::WHITE);
+
+            let selected = GhosttyCell {
+                ch: 'q',
+                fg: Rgba::WHITE,
+                bg: Some(GHOSTTY_SELECTION_BG),
+                bold: false,
+                inverse: false,
+                selected: true,
+            };
+            let selection =
+                ghostty_cell_layers(&selected, false, Some(SearchMark::Selected), background);
+            assert_eq!(selection.fill, Some(GHOSTTY_SELECTION_BG));
+            assert_eq!(selection.ink, Rgba::WHITE);
+
+            let cursored_selection =
+                ghostty_cell_layers(&selected, true, Some(SearchMark::Selected), background);
+            assert_eq!(cursored_selection.fill, Some(GHOSTTY_CURSOR_RGBA));
+            assert_eq!(cursored_selection.ink, background);
+        }
+    }
+
+    #[test]
+    fn inverse_cell_uses_explicit_background_as_ink_without_changing_precedence() {
+        let default_bg = Rgba::from_hex(0x080C14);
+        let fg = Rgba::from_hex(0x123456);
+        let explicit_bg = Rgba::from_hex(0x654321);
+
+        let inverse_with_bg = GhosttyCell {
+            ch: 'i',
+            fg,
+            bg: Some(explicit_bg),
+            bold: false,
+            inverse: true,
+            selected: false,
+        };
+        let layers = ghostty_cell_layers(&inverse_with_bg, false, None, default_bg);
+        assert_eq!(layers.fill, Some(fg));
+        assert_eq!(
+            layers.ink, explicit_bg,
+            "SGR inverse ink must use the explicit cell background"
+        );
+
+        let inverse_without_bg = GhosttyCell {
+            bg: None,
+            ..inverse_with_bg
+        };
+        let layers = ghostty_cell_layers(&inverse_without_bg, false, None, default_bg);
+        assert_eq!(layers.fill, Some(fg));
+        assert_eq!(
+            layers.ink, default_bg,
+            "absent cell background falls back to the frame background"
+        );
+
+        // Cursor > native selection > search remain above inverse; selection
+        // is not composed as SGR inverse.
+        let cursor =
+            ghostty_cell_layers(&inverse_with_bg, true, Some(SearchMark::Match), default_bg);
+        assert_eq!(cursor.fill, Some(GHOSTTY_CURSOR_RGBA));
+        assert_eq!(cursor.ink, default_bg);
+        assert!(cursor.draw_glyph);
+
+        let selected = GhosttyCell {
+            selected: true,
+            ..inverse_with_bg
+        };
+        let selection =
+            ghostty_cell_layers(&selected, false, Some(SearchMark::Selected), default_bg);
+        assert_eq!(selection.fill, Some(explicit_bg));
+        assert_eq!(selection.ink, fg);
+        assert_ne!(
+            selection.fill,
+            Some(fg),
+            "selection is not composed as SGR inverse"
+        );
+
+        let search =
+            ghostty_cell_layers(&inverse_with_bg, false, Some(SearchMark::Match), default_bg);
+        assert_eq!(search.fill, Some(SEARCH_RGBA));
+        assert_eq!(search.ink, Rgba::WHITE);
+    }
+
+    #[test]
+    fn search_status_viewport_anchors_to_the_bottom_visible_row_and_clips() {
+        let vp = Viewport {
+            x: 24,
+            y: 2,
+            cols: 20,
+            rows: 10,
+        };
+        assert_eq!(
+            search_status_viewport(vp, 80, 24),
+            Some(Viewport {
+                x: 24,
+                y: 11,
+                cols: 20,
+                rows: 1,
+            })
+        );
+        // Window clipping trims the viewport and anchors to the visible bottom row.
+        assert_eq!(
+            search_status_viewport(vp, 35, 8),
+            Some(Viewport {
+                x: 24,
+                y: 7,
+                cols: 11,
+                rows: 1,
+            })
+        );
+        assert_eq!(search_status_viewport(vp, 24, 24), None);
+        assert_eq!(search_status_viewport(vp, 80, 2), None);
+        assert_eq!(
+            search_status_viewport(
+                Viewport {
+                    x: 0,
+                    y: 0,
+                    cols: 5,
+                    rows: 0,
+                },
+                80,
+                24
+            ),
+            None
+        );
     }
 }
