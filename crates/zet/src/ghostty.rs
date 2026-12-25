@@ -3594,7 +3594,27 @@ impl GhosttyTerminal {
                 if x >= cols || y >= rows {
                     return Err(GhosttyError::CursorOutOfBounds { x, y, cols, rows });
                 }
-                (x as usize, y as usize, cursor.visible)
+                let mut cursor_x = x as usize;
+                let cursor_y = y as usize;
+                // Normalize a validated wide-tail cursor to its lead cell using
+                // the same decoded frame cells. An invalid/orphan pair is left
+                // untouched so the renderer can fail safe.
+                if cursor.wide_tail && x > 0 {
+                    let lead = (x - 1) as usize;
+                    let cols_usize = cols as usize;
+                    let row_base = cursor_y.saturating_mul(cols_usize);
+                    if let (Some(lead_cell), Some(tail_cell)) = (
+                        frame_cells.get(row_base.saturating_add(lead)),
+                        frame_cells.get(row_base.saturating_add(x as usize)),
+                    ) {
+                        if lead_cell.wide == GhosttyCellWide::Wide
+                            && tail_cell.wide == GhosttyCellWide::SpacerTail
+                        {
+                            cursor_x = lead;
+                        }
+                    }
+                }
+                (cursor_x, cursor_y, cursor.visible)
             } else {
                 (0, 0, false)
             };
@@ -5128,6 +5148,18 @@ mod tests {
         );
         assert_eq!(hidden_background, background);
         assert_eq!(hidden_shape, GhosttyCursorShape::Underline);
+    }
+
+    #[test]
+    fn rich_snapshot_normalizes_wide_tail_cursor_to_lead() {
+        let mut term = GhosttyTerminal::new(8, 3).unwrap();
+        term.feed("中".as_bytes());
+        term.feed(b"\x1b[D");
+        let frame = term.frame_rich_snapshot_with_background().unwrap().0;
+        assert_eq!(frame.cursor_x, 0);
+        assert!(frame.cursor_visible);
+        assert_eq!(frame.cell(0, 0).unwrap().wide, GhosttyCellWide::Wide);
+        assert_eq!(frame.cell(1, 0).unwrap().wide, GhosttyCellWide::SpacerTail);
     }
 
     #[test]

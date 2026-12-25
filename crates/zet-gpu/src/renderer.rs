@@ -898,23 +898,98 @@ fn ghostty_cursor_overlay_plan(
         return None;
     }
     let cell = frame.cell(frame.cursor_x, frame.cursor_y)?;
-    let cursor_x = u32::try_from(frame.cursor_x).ok()?;
+    // Orphan wide pieces have no complete partner: fail safe instead of
+    // drawing over a spacer or an incomplete wide lead.
+    let has_wide_partner = if cell.wide == GhosttyCellWide::SpacerTail {
+        frame.cursor_x > 0
+            && frame
+                .cell(frame.cursor_x - 1, frame.cursor_y)
+                .map(|partner| partner.wide == GhosttyCellWide::Wide)
+                .unwrap_or(false)
+    } else if cell.wide == GhosttyCellWide::Wide {
+        frame.cursor_x + 1 < frame.cols
+            && frame
+                .cell(frame.cursor_x + 1, frame.cursor_y)
+                .map(|partner| partner.wide == GhosttyCellWide::SpacerTail)
+                .unwrap_or(false)
+    } else {
+        true
+    };
+    if !has_wide_partner
+        && (cell.wide == GhosttyCellWide::Wide || cell.wide == GhosttyCellWide::SpacerTail)
+    {
+        return None;
+    }
+    // Infer a validated two-cell wide cursor from the existing frame. A lead
+    // cell is `Wide` with a `SpacerTail` partner; a tail cursor is the same
+    // pair viewed from its second cell. Malformed or orphan pairs stay on the
+    // safe non-wide path.
+    let (lead_x, wide) = if cell.wide == GhosttyCellWide::Wide
+        && frame.cursor_x + 1 < frame.cols
+        && frame
+            .cell(frame.cursor_x + 1, frame.cursor_y)
+            .map(|partner| partner.wide == GhosttyCellWide::SpacerTail)
+            .unwrap_or(false)
+    {
+        (frame.cursor_x, true)
+    } else if cell.wide == GhosttyCellWide::SpacerTail
+        && frame.cursor_x > 0
+        && frame
+            .cell(frame.cursor_x - 1, frame.cursor_y)
+            .map(|partner| partner.wide == GhosttyCellWide::Wide)
+            .unwrap_or(false)
+    {
+        (frame.cursor_x - 1, true)
+    } else {
+        (frame.cursor_x, false)
+    };
+
+    if wide {
+        if lead_x + 1 >= frame.cols {
+            return None;
+        }
+        if frame
+            .cell(lead_x, frame.cursor_y)
+            .map(|lead| lead.wide != GhosttyCellWide::Wide)
+            .unwrap_or(true)
+        {
+            return None;
+        }
+        if frame
+            .cell(lead_x + 1, frame.cursor_y)
+            .map(|tail| tail.wide != GhosttyCellWide::SpacerTail)
+            .unwrap_or(true)
+        {
+            return None;
+        }
+        if lead_x + 2 > frame.cols || lead_x + 2 > draw_vp.cols as usize {
+            return None;
+        }
+    }
+
+    if lead_x >= draw_vp.cols as usize || frame.cursor_y >= draw_vp.rows as usize {
+        return None;
+    }
+    let cursor_x = u32::try_from(lead_x).ok()?;
     let cursor_y = u32::try_from(frame.cursor_y).ok()?;
     let (cx, cy) = viewport_cell_origin(draw_vp, cursor_x, cursor_y)?;
     let cell_w = cell_px.0 as f32;
     let cell_h = cell_px.1 as f32;
     let left = cx as f32 * cell_w;
     let top = cy as f32 * cell_h;
-    // Wide-character cursor behavior stays on the existing solid block path;
-    // wide-tail shape is deliberately deferred.
-    let block = shape == GhosttyCursorShape::Block || cell.wide != GhosttyCellWide::Narrow;
+    let span_w = if wide { cell_w * 2.0 } else { cell_w };
+    let block = if wide {
+        shape == GhosttyCursorShape::Block
+    } else {
+        shape == GhosttyCursorShape::Block || cell.wide != GhosttyCellWide::Narrow
+    };
     let overlays = if block {
         GhosttyCursorRects::EMPTY
     } else {
-        ghostty_cursor_stroke_rects(left, top, cell_w, cell_h, shape)
+        ghostty_cursor_stroke_rects(left, top, span_w, cell_h, shape)
     };
     Some(GhosttyCursorOverlayPlan {
-        cursor_x: frame.cursor_x,
+        cursor_x: lead_x,
         cursor_y: frame.cursor_y,
         block,
         overlays,
@@ -1119,9 +1194,22 @@ impl Renderer {
                 let Some((cx, cy)) = viewport_cell_origin(draw_vp, x as u32, y as u32) else {
                     continue;
                 };
-                let block_cursor_here = cursor_plan
-                    .as_ref()
-                    .is_some_and(|plan| plan.block && plan.cursor_x == x && plan.cursor_y == y);
+                let cursor_wide = cursor_plan.as_ref().is_some_and(|plan| {
+                    plan.cursor_x + 1 < frame.cols
+                        && frame
+                            .cell(plan.cursor_x, plan.cursor_y)
+                            .map(|lead| lead.wide == GhosttyCellWide::Wide)
+                            .unwrap_or(false)
+                        && frame
+                            .cell(plan.cursor_x + 1, plan.cursor_y)
+                            .map(|tail| tail.wide == GhosttyCellWide::SpacerTail)
+                            .unwrap_or(false)
+                });
+                let block_cursor_here = cursor_plan.as_ref().is_some_and(|plan| {
+                    plan.block
+                        && plan.cursor_y == y
+                        && (x == plan.cursor_x || (cursor_wide && x == plan.cursor_x + 1))
+                });
                 let mark = plan.mark_at(y as u32, x as u32);
                 let cell_plan = ghostty_rich_cell_plan(
                     cell,
@@ -4886,6 +4974,331 @@ mod ghostty_rich_frame_tests {
     }
 
     #[test]
+    fn red_wide_cursor_spans_two_cells() {
+        let base = 6;
+        let mut cells = vec![
+            rich_cell(
+                'a',
+                &[b'a' as u32],
+                GhosttyCellWide::Narrow,
+                Rgba::rgb(0.8, 0.8, 0.8),
+                None,
+                false,
+                false
+            );
+            18
+        ];
+        cells[base + 2] = rich_cell(
+            'W',
+            &[b'W' as u32],
+            GhosttyCellWide::Wide,
+            Rgba::rgb(0.8, 0.8, 0.8),
+            None,
+            false,
+            false,
+        );
+        cells[base + 3] = rich_cell(
+            ' ',
+            &[],
+            GhosttyCellWide::SpacerTail,
+            Rgba::rgb(0.8, 0.8, 0.8),
+            None,
+            false,
+            false,
+        );
+
+        for cursor_x in [2usize, 3usize] {
+            let frame = GhosttyRichFrame {
+                cols: 6,
+                rows: 3,
+                cells: cells.clone(),
+                cursor_x,
+                cursor_y: 1,
+                cursor_visible: true,
+            };
+            let plan =
+                ghostty_cursor_overlay_plan(&frame, vp(), (8, 16), GhosttyCursorShape::Underline)
+                    .expect("wide cursor plan");
+            assert!(
+                !plan.overlays.as_slice().is_empty(),
+                "wide cursor must draw an underline across its span"
+            );
+            assert_eq!(plan.overlays.as_slice()[0].width, 16.0);
+        }
+    }
+
+    fn wide_pair_frame(lead_x: usize, cursor_x: usize) -> GhosttyRichFrame {
+        let base = 6;
+        let mut cells = vec![
+            rich_cell(
+                'a',
+                &[b'a' as u32],
+                GhosttyCellWide::Narrow,
+                Rgba::rgb(0.8, 0.8, 0.8),
+                None,
+                false,
+                false
+            );
+            18
+        ];
+        cells[base + lead_x] = rich_cell(
+            'W',
+            &[b'W' as u32],
+            GhosttyCellWide::Wide,
+            Rgba::rgb(0.8, 0.8, 0.8),
+            None,
+            false,
+            false,
+        );
+        cells[base + lead_x + 1] = rich_cell(
+            ' ',
+            &[],
+            GhosttyCellWide::SpacerTail,
+            Rgba::rgb(0.8, 0.8, 0.8),
+            None,
+            false,
+            false,
+        );
+        GhosttyRichFrame {
+            cols: 6,
+            rows: 3,
+            cells,
+            cursor_x,
+            cursor_y: 1,
+            cursor_visible: true,
+        }
+    }
+
+    #[test]
+    fn ghostty_cursor_overlay_plan_wide_lead_four_shapes() {
+        let frame = wide_pair_frame(2, 2);
+        let left = 12.0 * 8.0;
+        let top = 5.0 * 16.0;
+        let span_w = 16.0;
+        let ch = 16.0;
+        for shape in [
+            GhosttyCursorShape::Block,
+            GhosttyCursorShape::Bar,
+            GhosttyCursorShape::Underline,
+            GhosttyCursorShape::HollowBlock,
+        ] {
+            let plan = ghostty_cursor_overlay_plan(&frame, vp(), (8, 16), shape).unwrap();
+            assert_eq!(plan.cursor_x, 2);
+            if shape == GhosttyCursorShape::Block {
+                assert!(plan.block);
+                assert!(plan.overlays.as_slice().is_empty());
+            } else {
+                assert!(!plan.block);
+                assert!(!plan.overlays.as_slice().is_empty());
+                for rect in plan.overlays.as_slice() {
+                    assert!(rect.x >= left && rect.x + rect.width <= left + span_w + 0.001);
+                    assert!(rect.y >= top && rect.y + rect.height <= top + ch + 0.001);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ghostty_cursor_overlay_plan_wide_tail_four_shapes() {
+        let frame = wide_pair_frame(2, 3);
+        let left = 12.0 * 8.0;
+        let top = 5.0 * 16.0;
+        let span_w = 16.0;
+        let ch = 16.0;
+        for shape in [
+            GhosttyCursorShape::Block,
+            GhosttyCursorShape::Bar,
+            GhosttyCursorShape::Underline,
+            GhosttyCursorShape::HollowBlock,
+        ] {
+            let plan = ghostty_cursor_overlay_plan(&frame, vp(), (8, 16), shape).unwrap();
+            assert_eq!(plan.cursor_x, 2);
+            if shape == GhosttyCursorShape::Block {
+                assert!(plan.block);
+                assert!(plan.overlays.as_slice().is_empty());
+            } else {
+                assert!(!plan.block);
+                assert!(!plan.overlays.as_slice().is_empty());
+                for rect in plan.overlays.as_slice() {
+                    assert!(rect.x >= left && rect.x + rect.width <= left + span_w + 0.001);
+                    assert!(rect.y >= top && rect.y + rect.height <= top + ch + 0.001);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ghostty_cursor_overlay_plan_malformed_tail_fails_safe() {
+        // orphan tail without wide partner
+        let base = 6;
+        let mut cells = vec![
+            rich_cell(
+                'a',
+                &[b'a' as u32],
+                GhosttyCellWide::Narrow,
+                Rgba::rgb(0.8, 0.8, 0.8),
+                None,
+                false,
+                false
+            );
+            18
+        ];
+        cells[base + 3] = rich_cell(
+            ' ',
+            &[],
+            GhosttyCellWide::SpacerTail,
+            Rgba::rgb(0.8, 0.8, 0.8),
+            None,
+            false,
+            false,
+        );
+        let frame = GhosttyRichFrame {
+            cols: 6,
+            rows: 3,
+            cells,
+            cursor_x: 3,
+            cursor_y: 1,
+            cursor_visible: true,
+        };
+        assert!(
+            ghostty_cursor_overlay_plan(&frame, vp(), (8, 16), GhosttyCursorShape::Underline)
+                .is_none()
+        );
+
+        // wide lead without spacer tail
+        let mut cells = vec![
+            rich_cell(
+                'a',
+                &[b'a' as u32],
+                GhosttyCellWide::Narrow,
+                Rgba::rgb(0.8, 0.8, 0.8),
+                None,
+                false,
+                false
+            );
+            18
+        ];
+        cells[base + 2] = rich_cell(
+            'W',
+            &[b'W' as u32],
+            GhosttyCellWide::Wide,
+            Rgba::rgb(0.8, 0.8, 0.8),
+            None,
+            false,
+            false,
+        );
+        let frame = GhosttyRichFrame {
+            cols: 6,
+            rows: 3,
+            cells,
+            cursor_x: 2,
+            cursor_y: 1,
+            cursor_visible: true,
+        };
+        assert!(
+            ghostty_cursor_overlay_plan(&frame, vp(), (8, 16), GhosttyCursorShape::Underline)
+                .is_none()
+        );
+
+        // column-zero orphan tail cannot underflow
+        let base = 6;
+        let mut cells = vec![
+            rich_cell(
+                'a',
+                &[b'a' as u32],
+                GhosttyCellWide::Narrow,
+                Rgba::rgb(0.8, 0.8, 0.8),
+                None,
+                false,
+                false
+            );
+            18
+        ];
+        cells[base] = rich_cell(
+            ' ',
+            &[],
+            GhosttyCellWide::SpacerTail,
+            Rgba::rgb(0.8, 0.8, 0.8),
+            None,
+            false,
+            false,
+        );
+        let frame = GhosttyRichFrame {
+            cols: 6,
+            rows: 3,
+            cells,
+            cursor_x: 0,
+            cursor_y: 1,
+            cursor_visible: true,
+        };
+        assert!(
+            ghostty_cursor_overlay_plan(&frame, vp(), (8, 16), GhosttyCursorShape::Underline)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn ghostty_cursor_overlay_plan_clipping_last_cell_wide() {
+        let frame = wide_pair_frame(4, 4);
+        let plan =
+            ghostty_cursor_overlay_plan(&frame, vp(), (8, 16), GhosttyCursorShape::Underline)
+                .unwrap();
+        assert_eq!(plan.overlays.as_slice()[0].width, 16.0);
+
+        // viewport clipped so the tail cell is not visible
+        let clipped_vp = Viewport {
+            x: 10,
+            y: 4,
+            cols: 5,
+            rows: 3,
+        };
+        assert!(ghostty_cursor_overlay_plan(
+            &wide_pair_frame(4, 4),
+            clipped_vp,
+            (8, 16),
+            GhosttyCursorShape::Underline
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn ghostty_cursor_overlay_plan_hidden_and_missing() {
+        let mut frame = wide_pair_frame(2, 2);
+        frame.cursor_visible = false;
+        assert!(
+            ghostty_cursor_overlay_plan(&frame, vp(), (8, 16), GhosttyCursorShape::Bar).is_none()
+        );
+
+        frame.cursor_visible = true;
+        frame.cursor_x = 99;
+        assert!(
+            ghostty_cursor_overlay_plan(&frame, vp(), (8, 16), GhosttyCursorShape::Bar).is_none()
+        );
+
+        let short_frame = GhosttyRichFrame {
+            cols: 6,
+            rows: 3,
+            cells: Vec::new(),
+            cursor_x: 2,
+            cursor_y: 1,
+            cursor_visible: true,
+        };
+        assert!(
+            ghostty_cursor_overlay_plan(&short_frame, vp(), (8, 16), GhosttyCursorShape::Bar)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn ghostty_cursor_overlay_plan_preserves_search_selection_layers() {
+        let frame = cursor_plan_frame(2, 1, GhosttyCellWide::Narrow);
+        let plan =
+            ghostty_cursor_overlay_plan(&frame, vp(), (8, 16), GhosttyCursorShape::Bar).unwrap();
+        assert!(!plan.block);
+        assert_eq!(plan.overlays.as_slice().len(), 1);
+    }
+
+    #[test]
     fn ghostty_cursor_overlay_plan_matches_all_pinned_shapes() {
         let frame = cursor_plan_frame(2, 1, GhosttyCellWide::Narrow);
         let left = 96.0;
@@ -5268,23 +5681,6 @@ mod ghostty_rich_frame_tests {
                 ghostty_rich_cell_plan(&normal, 2, 6, true, Some(SearchMark::Selected), default_bg);
             assert_eq!(block_plan.fill, Some(GHOSTTY_CURSOR_RGBA));
             assert_eq!(block_plan.ink, default_bg);
-        }
-
-        for wide in [
-            GhosttyCellWide::Wide,
-            GhosttyCellWide::SpacerTail,
-            GhosttyCellWide::SpacerHead,
-        ] {
-            let wide_frame = cursor_plan_frame(2, 1, wide);
-            let plan = ghostty_cursor_overlay_plan(
-                &wide_frame,
-                vp(),
-                (8, 16),
-                GhosttyCursorShape::Underline,
-            )
-            .expect("wide cursor keeps block behavior");
-            assert!(plan.block, "wide cursor must keep the solid block fallback");
-            assert!(plan.overlays.as_slice().is_empty());
         }
     }
 
