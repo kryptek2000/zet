@@ -115,6 +115,8 @@ struct Tab {
     ghostty_frame: Option<zet_gpu::renderer::GhosttyRichFrame>,
     #[cfg(feature = "ghostty-vt")]
     ghostty_background: Option<zet_gpu::quad::Rgba>,
+    #[cfg(feature = "ghostty-vt")]
+    ghostty_cursor_shape: zet_gpu::renderer::GhosttyCursorShape,
 }
 
 /// Scrollback find state (per tab): the query, absolute-row matches,
@@ -306,6 +308,8 @@ impl Tab {
             ghostty_frame: None,
             #[cfg(feature = "ghostty-vt")]
             ghostty_background: None,
+            #[cfg(feature = "ghostty-vt")]
+            ghostty_cursor_shape: zet_gpu::renderer::GhosttyCursorShape::Block,
         })
     }
 }
@@ -996,7 +1000,7 @@ impl App {
                 let tab = &mut self.tabs[i];
                 let extraction_start =
                     perf_stage::enabled_timestamp(capture_extraction, std::time::Instant::now);
-                let frame_result = tab.engine.frame_rich_with_background();
+                let frame_result = tab.engine.frame_rich_snapshot_with_background();
                 let elapsed_us = extraction_start.map(|started| started.elapsed().as_micros());
                 (frame_result, elapsed_us)
             };
@@ -1008,10 +1012,12 @@ impl App {
                 };
                 (elapsed_us, outcome)
             });
-            let (frame, background, frame_error) = match frame_result {
-                Ok(Some((frame, background))) => (Some(frame), Some(background), None),
-                Ok(None) => (None, None, None),
-                Err(e) => (None, None, Some(e.to_string())),
+            let (frame, background, cursor_shape, frame_error) = match frame_result {
+                Ok(Some((frame, background, cursor_shape))) => {
+                    (Some(frame), Some(background), Some(cursor_shape), None)
+                }
+                Ok(None) => (None, None, None, None),
+                Err(e) => (None, None, None, Some(e.to_string())),
             };
             if let Some((elapsed_us, outcome)) = extraction_record {
                 eprintln!(
@@ -1023,9 +1029,11 @@ impl App {
             {
                 self.tabs[i].ghostty_frame = frame;
                 self.tabs[i].ghostty_background = background;
+                self.tabs[i].ghostty_cursor_shape =
+                    cursor_shape.unwrap_or(zet_gpu::renderer::GhosttyCursorShape::Block);
             }
             #[cfg(not(feature = "ghostty-vt"))]
-            let _ = (frame, background);
+            let _ = (frame, background, cursor_shape);
             if let Some(err) = frame_error {
                 self.engine_error.get_or_insert(err);
             }
@@ -7509,16 +7517,20 @@ impl App {
         if self.engine_error.is_some() {
             return;
         }
-        let (frame, background, frame_error) = {
+        let (frame, background, cursor_shape, frame_error) = {
             let tab = &mut self.tabs[self.active];
-            match tab.engine.frame_rich_with_background() {
-                Ok(Some((frame, background))) => (Some(frame), Some(background), None),
-                Ok(None) => (None, None, None),
-                Err(e) => (None, None, Some(e.to_string())),
+            match tab.engine.frame_rich_snapshot_with_background() {
+                Ok(Some((frame, background, cursor_shape))) => {
+                    (Some(frame), Some(background), Some(cursor_shape), None)
+                }
+                Ok(None) => (None, None, None, None),
+                Err(e) => (None, None, None, Some(e.to_string())),
             }
         };
         self.tabs[self.active].ghostty_frame = frame;
         self.tabs[self.active].ghostty_background = background;
+        self.tabs[self.active].ghostty_cursor_shape =
+            cursor_shape.unwrap_or(zet_gpu::renderer::GhosttyCursorShape::Block);
         if let Some(err) = frame_error {
             self.engine_error.get_or_insert(err);
         }
@@ -8256,11 +8268,13 @@ impl ApplicationHandler for App {
                                     let background = self.tabs[self.active]
                                         .ghostty_background
                                         .unwrap_or(zet_gpu::renderer::GHOSTTY_DEFAULT_BG);
-                                    r.draw_ghostty_rich_frame_with_search_and_background(
+                                    let cursor_shape = self.tabs[self.active].ghostty_cursor_shape;
+                                    r.draw_ghostty_rich_frame_with_search_background_and_cursor_shape(
                                         frame,
                                         gpu_vp,
                                         ghostty_search_overlay.as_ref(),
                                         background,
+                                        cursor_shape,
                                     );
                                 }
                                 None => r.draw_fill(gpu_vp, zet_gpu::renderer::RAIL_BG),
@@ -8849,6 +8863,8 @@ mod layout_fit_tests {
             ghostty_frame: None,
             #[cfg(feature = "ghostty-vt")]
             ghostty_background: None,
+            #[cfg(feature = "ghostty-vt")]
+            ghostty_cursor_shape: zet_gpu::renderer::GhosttyCursorShape::Block,
         }
     }
 
@@ -13285,6 +13301,42 @@ mod layout_fit_tests {
 
     #[cfg(feature = "ghostty-vt")]
     #[test]
+    fn ghostty_cursor_shape_tracks_snapshot_and_resets_to_block_on_error() {
+        use zet_gpu::renderer::GhosttyCursorShape;
+
+        let (mut app, _tx) = s2c5_ghostty_search_app(8, 3, b"alpha");
+        app.pump_tab(0);
+        assert_eq!(app.tabs[0].ghostty_cursor_shape, GhosttyCursorShape::Block);
+
+        s2c5_with_ghostty(&mut app, |ghostty| ghostty.feed(b"\x1b[4 q"));
+        app.pump_tab(0);
+        assert_eq!(
+            app.tabs[0].ghostty_cursor_shape,
+            GhosttyCursorShape::Underline,
+            "window sidecar must transport the DECSCUSR shape from the snapshot"
+        );
+
+        s2c5_with_ghostty(&mut app, |ghostty| ghostty.feed(b"\x1b[5 q"));
+        app.refresh_active_ghostty_frame();
+        assert_eq!(
+            app.tabs[0].ghostty_cursor_shape,
+            GhosttyCursorShape::Bar,
+            "explicit frame refresh must update the shape sidecar too"
+        );
+
+        s2c5_with_ghostty(&mut app, |ghostty| ghostty.fail_next_terminal_background());
+        app.pump_tab(0);
+        assert!(app.engine_error.is_some());
+        assert!(app.tabs[0].ghostty_frame.is_none());
+        assert_eq!(
+            app.tabs[0].ghostty_cursor_shape,
+            GhosttyCursorShape::Block,
+            "a failed snapshot must not leave a stale shape sidecar"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
     fn ghostty_rich_grapheme_limit_failure_clears_window_state() {
         let (mut app, _tx) = s2c5_ghostty_search_app(80, 24, b"alpha");
         app.pump_tab(0);
@@ -15137,6 +15189,8 @@ mod p2b_signature_tests {
             ghostty_frame: None,
             #[cfg(feature = "ghostty-vt")]
             ghostty_background: None,
+            #[cfg(feature = "ghostty-vt")]
+            ghostty_cursor_shape: zet_gpu::renderer::GhosttyCursorShape::Block,
         }
     }
 
@@ -15322,6 +15376,8 @@ mod p4a3_r3_acceptance {
             ghostty_frame: None,
             #[cfg(feature = "ghostty-vt")]
             ghostty_background: None,
+            #[cfg(feature = "ghostty-vt")]
+            ghostty_cursor_shape: zet_gpu::renderer::GhosttyCursorShape::Block,
         }
     }
 

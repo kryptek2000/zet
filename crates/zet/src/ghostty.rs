@@ -40,6 +40,7 @@ use std::ffi::c_void;
 use std::fmt;
 
 use zet_gpu::quad::Rgba;
+use zet_gpu::renderer::GhosttyCursorShape;
 pub type GhosttyCell = zet_gpu::renderer::GhosttyCell;
 pub type GhosttyFrame = zet_gpu::renderer::GhosttyFrame;
 pub type GhosttyCellWide = zet_gpu::renderer::GhosttyCellWide;
@@ -107,6 +108,17 @@ const FORMATTER_FORMAT_PLAIN: i32 = 0;
 // `GhosttyTerminalScrollViewportTag` (`terminal.h`): DELTA = 2.
 // A negative delta moves up into scrollback; positive moves down toward live.
 const GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA: i32 = 2;
+
+// `GhosttyCursorStyle` (`types.h`): BAR = 0, BLOCK = 1, UNDERLINE = 2,
+// BLOCK_HOLLOW = 3. `visual_style` is the C enum value itself; mapping is a
+// safe integer match with solid block as the fallback for unknown values.
+const GHOSTTY_CURSOR_STYLE_BAR: i32 = 0;
+const GHOSTTY_CURSOR_STYLE_BLOCK: i32 = 1;
+const GHOSTTY_CURSOR_STYLE_UNDERLINE: i32 = 2;
+const GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW: i32 = 3;
+// `GhosttyTerminalOption`: DEFAULT_CURSOR_STYLE = 23 (terminal.h).
+#[cfg(test)]
+const TERMINAL_OPT_DEFAULT_CURSOR_STYLE: i32 = 23;
 
 // `GhosttySearchStatus` (`search.h`): RUNNING=0, FEED_REQUIRED=1, COMPLETE=2.
 const SEARCH_STATUS_RUNNING: i32 = 0;
@@ -820,8 +832,7 @@ struct GhosttyRenderStateCursor {
     visible: bool,
     blinking: bool,
     password_input: bool,
-    /// Decoded by the library; ZET draws a block cursor regardless.
-    #[allow(dead_code)]
+    /// Pinned `GhosttyCursorStyle` from the same render-state cursor snapshot.
     visual_style: i32,
 }
 
@@ -1630,6 +1641,18 @@ pub struct GhosttyTerminal {
     fail_row_cell_bg_color: std::cell::Cell<bool>,
     #[cfg(test)]
     fail_row_cell_graphemes_out_of_space: std::cell::Cell<bool>,
+}
+
+/// Map the pinned `GhosttyCursorStyle` integer to the renderer shape. Unknown
+/// values fall back to the existing solid block cursor.
+fn cursor_shape_from_ghostty(visual_style: i32) -> GhosttyCursorShape {
+    match visual_style {
+        GHOSTTY_CURSOR_STYLE_BAR => GhosttyCursorShape::Bar,
+        GHOSTTY_CURSOR_STYLE_BLOCK => GhosttyCursorShape::Block,
+        GHOSTTY_CURSOR_STYLE_UNDERLINE => GhosttyCursorShape::Underline,
+        GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW => GhosttyCursorShape::HollowBlock,
+        _ => GhosttyCursorShape::Block,
+    }
 }
 
 impl GhosttyTerminal {
@@ -3482,11 +3505,21 @@ impl GhosttyTerminal {
     /// unchanged; this separate path is used only by experimental Ghostty
     /// rendering.
     pub fn frame_rich_with_background(&mut self) -> Result<(GhosttyRichFrame, Rgba), GhosttyError> {
+        let (frame, background, _shape) = self.frame_rich_snapshot_with_background()?;
+        Ok((frame, background))
+    }
+
+    /// Additive rich snapshot carrying the cursor shape from the same
+    /// render-state update as the frame and background. The legacy
+    /// [`Self::frame_rich_with_background`] wrapper remains block-default.
+    pub fn frame_rich_snapshot_with_background(
+        &mut self,
+    ) -> Result<(GhosttyRichFrame, Rgba, GhosttyCursorShape), GhosttyError> {
         let theme_background = theme_background_rgb();
         let mut background =
             Rgba::from_srgb8(theme_background.r, theme_background.g, theme_background.b);
-        let frame = self.frame_rich_internal(&mut background)?;
-        Ok((frame, background))
+        let (frame, cursor_shape) = self.frame_rich_internal(&mut background)?;
+        Ok((frame, background, cursor_shape))
     }
 
     /// Build a rich frame with the same resolved-color defaults and cursor
@@ -3495,7 +3528,7 @@ impl GhosttyTerminal {
     fn frame_rich_internal(
         &mut self,
         background_out: &mut Rgba,
-    ) -> Result<GhosttyRichFrame, GhosttyError> {
+    ) -> Result<(GhosttyRichFrame, GhosttyCursorShape), GhosttyError> {
         unsafe {
             check_result(
                 "ghostty_render_state_update",
@@ -3555,6 +3588,7 @@ impl GhosttyTerminal {
             ghostty_render_state_row_cells_free(cells);
             filled?;
 
+            let cursor_shape = cursor_shape_from_ghostty(cursor.visual_style);
             let (cursor_x, cursor_y, cursor_visible) = if cursor.viewport_has_value {
                 let (x, y) = (cursor.viewport_x, cursor.viewport_y);
                 if x >= cols || y >= rows {
@@ -3565,14 +3599,17 @@ impl GhosttyTerminal {
                 (0, 0, false)
             };
 
-            Ok(GhosttyRichFrame {
-                cols: cols as usize,
-                rows: rows as usize,
-                cells: frame_cells,
-                cursor_x,
-                cursor_y,
-                cursor_visible,
-            })
+            Ok((
+                GhosttyRichFrame {
+                    cols: cols as usize,
+                    rows: rows as usize,
+                    cells: frame_cells,
+                    cursor_x,
+                    cursor_y,
+                    cursor_visible,
+                },
+                cursor_shape,
+            ))
         }
     }
 
@@ -4965,6 +5002,145 @@ mod tests {
             !selected.inverse,
             "native selection is never composed as SGR inverse"
         );
+    }
+
+    #[test]
+    fn cursor_shape_mapping_follows_pinned_header_enum_and_unknown_falls_back() {
+        assert_eq!(
+            cursor_shape_from_ghostty(GHOSTTY_CURSOR_STYLE_BAR),
+            GhosttyCursorShape::Bar
+        );
+        assert_eq!(
+            cursor_shape_from_ghostty(GHOSTTY_CURSOR_STYLE_BLOCK),
+            GhosttyCursorShape::Block
+        );
+        assert_eq!(
+            cursor_shape_from_ghostty(GHOSTTY_CURSOR_STYLE_UNDERLINE),
+            GhosttyCursorShape::Underline
+        );
+        assert_eq!(
+            cursor_shape_from_ghostty(GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW),
+            GhosttyCursorShape::HollowBlock
+        );
+        for unknown in [-1, 4, 7, 99, i32::MIN, i32::MAX] {
+            assert_eq!(
+                cursor_shape_from_ghostty(unknown),
+                GhosttyCursorShape::Block,
+                "unknown GhosttyCursorStyle {unknown} must keep the solid block fallback"
+            );
+        }
+    }
+
+    #[test]
+    fn rich_snapshot_transports_pinned_decscusr_shapes_with_default_reset() {
+        let mut term = GhosttyTerminal::new(8, 3).unwrap();
+        assert_eq!(
+            term.frame_rich_snapshot_with_background().unwrap().2,
+            GhosttyCursorShape::Block,
+            "pinned default cursor style is block"
+        );
+
+        let cases = [
+            (b"\x1b[1 q".as_slice(), GhosttyCursorShape::Block),
+            (b"\x1b[2 q".as_slice(), GhosttyCursorShape::Block),
+            (b"\x1b[3 q".as_slice(), GhosttyCursorShape::Underline),
+            (b"\x1b[4 q".as_slice(), GhosttyCursorShape::Underline),
+            (b"\x1b[5 q".as_slice(), GhosttyCursorShape::Bar),
+            (b"\x1b[6 q".as_slice(), GhosttyCursorShape::Bar),
+        ];
+        for (bytes, expected) in cases {
+            term.feed(bytes);
+            let shape = term.frame_rich_snapshot_with_background().unwrap().2;
+            assert_eq!(
+                shape,
+                expected,
+                "DECSCUSR {:?} mapped incorrectly",
+                String::from_utf8_lossy(bytes)
+            );
+        }
+
+        term.feed(b"\x1b[0 q");
+        assert_eq!(
+            term.frame_rich_snapshot_with_background().unwrap().2,
+            GhosttyCursorShape::Block,
+            "DECSCUSR 0 restores the pinned default block style"
+        );
+        term.feed(b"\x1b[4 q");
+        assert_eq!(
+            term.frame_rich_snapshot_with_background().unwrap().2,
+            GhosttyCursorShape::Underline
+        );
+        term.feed(b"\x1b[ q");
+        assert_eq!(
+            term.frame_rich_snapshot_with_background().unwrap().2,
+            GhosttyCursorShape::Block,
+            "parameterless DECSCUSR reset restores the pinned default block style"
+        );
+    }
+
+    #[test]
+    fn hollow_default_cursor_style_is_reported_and_reset_restores_it() {
+        let mut term = GhosttyTerminal::new(8, 3).unwrap();
+        let hollow: i32 = GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW;
+        let result = unsafe {
+            ghostty_terminal_set(
+                term.term,
+                TERMINAL_OPT_DEFAULT_CURSOR_STYLE,
+                &hollow as *const i32 as *const c_void,
+            )
+        };
+        assert_eq!(result, RESULT_SUCCESS);
+        assert_eq!(
+            term.frame_rich_snapshot_with_background().unwrap().2,
+            GhosttyCursorShape::HollowBlock
+        );
+
+        term.feed(b"\x1b[2 q");
+        assert_eq!(
+            term.frame_rich_snapshot_with_background().unwrap().2,
+            GhosttyCursorShape::Block
+        );
+        term.feed(b"\x1b[0 q");
+        assert_eq!(
+            term.frame_rich_snapshot_with_background().unwrap().2,
+            GhosttyCursorShape::HollowBlock,
+            "DECSCUSR reset restores the configured hollow default"
+        );
+    }
+
+    #[test]
+    fn rich_snapshot_shape_frame_and_background_share_one_snapshot_with_hidden_cursor() {
+        let mut term = GhosttyTerminal::new(8, 3).unwrap();
+        term.feed(b"\x1b]11;rgb:11/22/33\x1b\\\x1b[4 qHi");
+        let (frame, background, shape) = term.frame_rich_snapshot_with_background().unwrap();
+        assert_eq!(background, Rgba::from_hex(0x112233));
+        assert_eq!(shape, GhosttyCursorShape::Underline);
+        assert_eq!(frame.cell(0, 0).unwrap().ch, 'H');
+        assert_eq!(frame.cell(1, 0).unwrap().ch, 'i');
+        assert!(frame.cursor_visible);
+
+        term.feed(b"\x1b[?25l");
+        let (hidden, hidden_background, hidden_shape) =
+            term.frame_rich_snapshot_with_background().unwrap();
+        assert!(
+            !hidden.cursor_visible,
+            "hidden cursor state must stay hidden"
+        );
+        assert_eq!(hidden_background, background);
+        assert_eq!(hidden_shape, GhosttyCursorShape::Underline);
+    }
+
+    #[test]
+    fn rich_snapshot_scrolled_no_viewport_cursor_stays_hidden_and_keeps_shape() {
+        let mut term = GhosttyTerminal::new(4, 2).unwrap();
+        term.feed(b"\x1b[4 qa\r\nb\r\nc\r\nd\r\ne\r\nf");
+        term.scroll_viewport(-4).unwrap();
+        let (frame, _background, shape) = term.frame_rich_snapshot_with_background().unwrap();
+        assert!(
+            !frame.cursor_visible,
+            "cursor outside the scrolled viewport must stay hidden"
+        );
+        assert_eq!(shape, GhosttyCursorShape::Underline);
     }
 
     #[test]
