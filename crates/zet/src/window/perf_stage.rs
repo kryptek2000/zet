@@ -20,6 +20,35 @@ impl StageOutcome {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ExtractionOutcome {
+    Ok,
+    MissingFrame,
+    EngineError,
+}
+
+impl ExtractionOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::MissingFrame => "missing_frame",
+            Self::EngineError => "engine_error",
+        }
+    }
+}
+
+pub(super) fn format_extraction_record(
+    tab_index: usize,
+    engine: &'static str,
+    outcome: ExtractionOutcome,
+    elapsed_us: u128,
+) -> String {
+    format!(
+        "perf: extract tab_index={tab_index} engine={engine} outcome={} elapsed_us={elapsed_us}",
+        outcome.as_str()
+    )
+}
+
 pub(super) fn classify_outcome(
     engine_error: bool,
     ghostty: bool,

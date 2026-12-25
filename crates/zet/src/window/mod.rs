@@ -990,14 +990,34 @@ impl App {
         // clears the frame so stale pixels are never presented; there is no
         // legacy fallback.
         if self.engine_error.is_none() {
-            let (frame, background, frame_error) = {
+            let capture_extraction = self.perf_t0.is_some() && self.tabs[i].engine.is_ghostty();
+            let (frame_result, extraction_elapsed_us) = {
                 let tab = &mut self.tabs[i];
-                match tab.engine.frame_rich_with_background() {
-                    Ok(Some((frame, background))) => (Some(frame), Some(background), None),
-                    Ok(None) => (None, None, None),
-                    Err(e) => (None, None, Some(e.to_string())),
-                }
+                let extraction_start =
+                    perf_stage::enabled_timestamp(capture_extraction, std::time::Instant::now);
+                let frame_result = tab.engine.frame_rich_with_background();
+                let elapsed_us = extraction_start.map(|started| started.elapsed().as_micros());
+                (frame_result, elapsed_us)
             };
+            let extraction_record = extraction_elapsed_us.map(|elapsed_us| {
+                let outcome = match &frame_result {
+                    Ok(Some(_)) => perf_stage::ExtractionOutcome::Ok,
+                    Ok(None) => perf_stage::ExtractionOutcome::MissingFrame,
+                    Err(_) => perf_stage::ExtractionOutcome::EngineError,
+                };
+                (elapsed_us, outcome)
+            });
+            let (frame, background, frame_error) = match frame_result {
+                Ok(Some((frame, background))) => (Some(frame), Some(background), None),
+                Ok(None) => (None, None, None),
+                Err(e) => (None, None, Some(e.to_string())),
+            };
+            if let Some((elapsed_us, outcome)) = extraction_record {
+                eprintln!(
+                    "{}",
+                    perf_stage::format_extraction_record(i, "ghostty", outcome, elapsed_us)
+                );
+            }
             #[cfg(feature = "ghostty-vt")]
             {
                 self.tabs[i].ghostty_frame = frame;
