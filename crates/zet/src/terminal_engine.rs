@@ -15,7 +15,7 @@
 //! | Primary-screen wheel scrolling | `zet-term` scrollback | Ghostty `ghostty_terminal_scroll_viewport` |
 //! | Recorder / shell state | `zet-term` | `zet-term`, as a passive observer |
 //! | Selection and clipboard copy | `zet-term` grid selection | Ghostty terminal-owned selection via pinned selection gesture/formatter APIs; observer selection/copy text is never used or presented |
-//! | Search, search highlights | `zet-term` | temporarily unavailable (observer-backed search is never used or presented) |
+//! | Search, search highlights | `zet-term` | UI still temporarily unavailable: observer-backed search is never used or presented; a private S2C4 Ghostty search adapter exists but is not wired to UI |
 //!
 //! In `ghostty` mode the `zet-term` grid still receives every chunk because
 //! the command recorder and shell-state machine read OSC 133 markers and row
@@ -35,7 +35,9 @@ use zet_gpu::renderer::GhosttyFrame;
 use zet_term::Terminal;
 
 #[cfg(feature = "ghostty-vt")]
-use crate::ghostty::{GhosttyError, GhosttyTerminal};
+use crate::ghostty::{
+    GhosttyError, GhosttyTerminal, SearchMatchSpans, SearchProgress, SearchSnapshot, SearchStatus,
+};
 
 /// Environment variable that selects the tab's live terminal engine.
 pub const ENGINE_ENV: &str = "ZET_TERMINAL_ENGINE";
@@ -438,6 +440,89 @@ impl TerminalEngine {
                 .frame()
                 .map(Some)
                 .map_err(|e: GhosttyError| EngineError::Runtime(e.to_string())),
+        }
+    }
+}
+
+/// S2C4 adapter-only search forwarding. The window keeps its Ghostty-mode
+/// suppression until a separately approved UI slice; these wrappers only make
+/// the private Ghostty search adapter reachable through the engine for
+/// ownership tests and that later wiring. Default `zet-term` behavior is
+/// unchanged (no Ghostty search is created or consulted).
+#[cfg(feature = "ghostty-vt")]
+#[allow(dead_code)]
+impl TerminalEngine {
+    pub(crate) fn search_set_needle(&mut self, needle: &str) -> Result<(), GhosttyError> {
+        match self {
+            TerminalEngine::ZetTerm => Ok(()),
+            TerminalEngine::Ghostty(ghostty) => ghostty.search_set_needle(needle),
+        }
+    }
+
+    pub(crate) fn search_feed(&mut self) -> Result<Option<SearchStatus>, GhosttyError> {
+        match self {
+            TerminalEngine::ZetTerm => Ok(None),
+            TerminalEngine::Ghostty(ghostty) => ghostty.search_feed().map(Some),
+        }
+    }
+
+    pub(crate) fn search_tick(&mut self) -> Result<Option<SearchStatus>, GhosttyError> {
+        match self {
+            TerminalEngine::ZetTerm => Ok(None),
+            TerminalEngine::Ghostty(ghostty) => ghostty.search_tick().map(Some),
+        }
+    }
+
+    pub(crate) fn search_step(
+        &mut self,
+        budget: usize,
+    ) -> Result<Option<SearchProgress>, GhosttyError> {
+        match self {
+            TerminalEngine::ZetTerm => Ok(None),
+            TerminalEngine::Ghostty(ghostty) => ghostty.search_step(budget).map(Some),
+        }
+    }
+
+    pub(crate) fn search_progress(&mut self) -> Result<Option<SearchProgress>, GhosttyError> {
+        match self {
+            TerminalEngine::ZetTerm => Ok(None),
+            TerminalEngine::Ghostty(ghostty) => ghostty.search_progress().map(Some),
+        }
+    }
+
+    pub(crate) fn search_select_next(&mut self) -> Result<Option<usize>, GhosttyError> {
+        match self {
+            TerminalEngine::ZetTerm => Ok(None),
+            TerminalEngine::Ghostty(ghostty) => ghostty.search_select_next(),
+        }
+    }
+
+    pub(crate) fn search_select_prev(&mut self) -> Result<Option<usize>, GhosttyError> {
+        match self {
+            TerminalEngine::ZetTerm => Ok(None),
+            TerminalEngine::Ghostty(ghostty) => ghostty.search_select_prev(),
+        }
+    }
+
+    pub(crate) fn search_selected_span(
+        &mut self,
+        cols: u16,
+        rows: u16,
+    ) -> Result<SearchSnapshot<Option<SearchMatchSpans>>, GhosttyError> {
+        match self {
+            TerminalEngine::ZetTerm => Ok(SearchSnapshot::Stale),
+            TerminalEngine::Ghostty(ghostty) => ghostty.search_selected_span(cols, rows),
+        }
+    }
+
+    pub(crate) fn search_viewport_spans(
+        &mut self,
+        cols: u16,
+        rows: u16,
+    ) -> Result<SearchSnapshot<Vec<SearchMatchSpans>>, GhosttyError> {
+        match self {
+            TerminalEngine::ZetTerm => Ok(SearchSnapshot::Stale),
+            TerminalEngine::Ghostty(ghostty) => ghostty.search_viewport_spans(cols, rows),
         }
     }
 }
@@ -965,5 +1050,60 @@ mod tests {
             Some(expected)
         );
         assert!(engine.mouse_state(&observer).is_some());
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn ghostty_engine_search_adapter_ownership_and_default_boundary() {
+        use crate::ghostty::{SearchSnapshot, SearchStatus};
+
+        let mut legacy = TerminalEngine::init(EngineKind::ZetTerm).unwrap();
+        assert!(legacy.search_progress().unwrap().is_none());
+        legacy.search_set_needle("alpha").unwrap();
+        assert!(legacy.search_feed().unwrap().is_none());
+        assert!(legacy.search_tick().unwrap().is_none());
+        assert!(legacy.search_step(4).unwrap().is_none());
+        assert!(legacy.search_select_next().unwrap().is_none());
+        assert!(legacy.search_select_prev().unwrap().is_none());
+        assert_eq!(
+            legacy.search_selected_span(80, 24).unwrap(),
+            SearchSnapshot::Stale
+        );
+        assert_eq!(
+            legacy.search_viewport_spans(80, 24).unwrap(),
+            SearchSnapshot::Stale
+        );
+
+        let mut engine = init_ghostty_with(|| GhosttyTerminal::new(20, 4)).unwrap();
+        let mut observer = Terminal::new(20, 4);
+        engine
+            .feed(b"alpha one\r\nalpha two", &mut observer)
+            .unwrap();
+        engine.search_set_needle("alpha").unwrap();
+        let progress = engine.search_step(8).unwrap().expect("Ghostty search");
+        assert_eq!(progress.status, SearchStatus::Complete);
+        assert_eq!(progress.total_matches, 2);
+        assert!(!progress.stale);
+
+        assert_eq!(engine.search_feed().unwrap(), Some(SearchStatus::Complete));
+        assert_eq!(engine.search_tick().unwrap(), Some(SearchStatus::Complete));
+        assert_eq!(engine.search_select_next().unwrap(), Some(0));
+        assert!(matches!(
+            engine.search_selected_span(20, 4).unwrap(),
+            SearchSnapshot::Fresh(Some(_))
+        ));
+        assert!(matches!(
+            engine.search_viewport_spans(20, 4).unwrap(),
+            SearchSnapshot::Fresh(_)
+        ));
+
+        engine.feed(b"\r\nalpha three", &mut observer).unwrap();
+        let stale = engine.search_progress().unwrap().expect("Ghostty progress");
+        assert!(stale.stale);
+        assert_eq!(
+            engine.search_selected_span(20, 4).unwrap(),
+            SearchSnapshot::Stale
+        );
+        assert_eq!(engine.search_select_prev().unwrap(), Some(0));
     }
 }

@@ -286,6 +286,49 @@ wrapped rows without changing the S2C2 copy path:
   unchanged. Search, search highlights and drag auto-scroll remain unavailable
   in Ghostty mode.
 
+## Ghostty-native search adapter (S2C4, private slice)
+
+The first S2C4 slice adds only a private, feature-gated Ghostty search
+adapter. Ghostty-mode search entry, search highlights and renderer overlays
+remain **suppressed**; no window/GPU behavior or user-facing find UI changes.
+A later, separately approved slice must schedule this adapter and validate
+viewport highlighting/layering before enabling UI.
+
+- One search handle is created lazily per `GhosttyTerminal`, owned through an
+  RAII guard, and freed before the terminal it borrows (including partial
+  construction and every error/unwind path). Search handles, raw selections
+  and raw grid references never escape the module.
+- Set/clear needle copies bytes into the pinned API; queries are capped at
+  16 KiB in UTF-8 bytes before handle creation or FFI calls. Oversized input
+  returns `InputLimitExceeded` and is never forwarded. A successful changed
+  query invalidates prior progress/spans before status readback, so an error
+  reading status cannot make old snapshots appear fresh. Matching is byte-exact
+  except ASCII case-insensitivity (no Unicode folding promise). Re-setting the
+  identical needle preserves results as the header specifies.
+- Progress steps use only bounded `ghostty_search_feed` and
+  `ghostty_search_tick` calls with a fixed per-turn budget; the blocking
+  `ghostty_search_run` is never used. `GHOSTTY_SEARCH_STATUS_COMPLETE` means
+  caught up **as of the last feed**, not permanently; incomplete status/counts
+  are reported as progress, never as proof of no matches.
+- Terminal mutations (output feed, resize, viewport scroll/navigation) advance
+  an adapter epoch; old search progress is marked stale and cached search
+  snapshots are refused as `Stale` until a fresh feed/selection. Counts are
+  scoped to the active screen and primary results are retained/restored on
+  screen return without combining screens.
+- Navigation uses `ghostty_search_select_next` (newer→older, wraps) and
+  `ghostty_search_select_prev` (older→newer, wraps); it never sets or clears
+  the terminal-owned user selection or clipboard used by copy. Because the
+  pinned API may scroll after selecting, each successful navigation performs
+  one bounded post-navigation feed to refresh page-scoped viewport matches
+  against the new viewport; a failed refresh leaves snapshots stale.
+- Viewport matches are preflighted with a bounded entry cap and checked
+  entry-to-byte multiplication, allocated fallibly, retried only within a
+  fixed `OUT_OF_SPACE` attempt bound, and converted immediately to owned
+  clipped viewport row spans using `SCREEN` coordinates against the actual
+  viewport origin. Page-scoped matches outside the viewport are skipped;
+  multi-row matches crossing the viewport retain their visible cells. Selected
+  matches use the same owned snapshot conversion and stale checks.
+
 ## Building the experimental engine
 
 There is **no default Ghostty dependency and no default library path**.
@@ -312,11 +355,12 @@ Pinned reference used for this slice:
 ## Known limitations (unchanged by F1)
 
 - Selection and clipboard copy are Ghostty-native (terminal-owned selection +
-  bounded plain/unwrapped/trimmed formatter). Search, search highlights and
+  bounded plain/unwrapped/trimmed formatter). Search UI, search highlights and
   drag auto-scroll remain unavailable in Ghostty mode (observer-backed state is
-  never presented or used). Non-tracking primary-screen scrollback navigation
-  uses the authoritative Ghostty viewport; `zet-term` keeps its grid selection,
-  copy, search and scrollback behavior.
+  never presented or used); the private S2C4 search adapter exists behind the
+  feature but is not wired to any UI. Non-tracking primary-screen scrollback
+  navigation uses the authoritative Ghostty viewport; `zet-term` keeps its grid
+  selection, copy, search and scrollback behavior.
 - Palette is the adapter's approximation, not Ghostty's configured theme.
 - Wide-character tails/graphemes are drawn one cell at a time.
 - Cell geometry passed to the library for pixel math is the fixed 8×16
@@ -335,9 +379,11 @@ Pinned reference used for this slice:
   and clipboard failure fail-closed notices, exact-cap/over-cap bounded copy,
   exact UTF-8 wide-CJK/emoji/combining copy, inclusive wide-glyph end cells and
   reverse drags, soft-wrap unwrap versus explicit newlines, wide wrap-boundary
-  and scrolled-viewport selections,
-  a self-contained headless PTY TUI fixture, and real-PTY exact-stream-to-EOF
-  checks.
+  and scrolled-viewport selections, private S2C4 search adapter lifecycle,
+  bounded feed/tick progress, navigation/wrap, screen restore, owned-span
+  clipping, bounded allocation/error seams and snapshot invalidation against
+  the pinned library, a self-contained headless PTY TUI fixture, and real-PTY
+  exact-stream-to-EOF checks.
 
 None of these is production-migration evidence. The engine stays opt-in and
 experimental until a separate, audited slice says otherwise.

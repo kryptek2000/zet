@@ -21,10 +21,13 @@
 //! the pinned plain/unwrapped/trimmed formatter with a fixed 16 MiB
 //! preflight cap. Gesture events are serialized with terminal mutation by the
 //! adapter's `&mut self` API and never retain snapshot grid references across
-//! mutating calls. Search remains an observer-only feature until a later
-//! Ghostty-native slice; Ghostty mode withholds it rather than presenting
-//! observer data as Ghostty state. Viewport scrolling is authoritative here
-//! via `ghostty_terminal_scroll_viewport`.
+//! mutating calls. A private, lazily-owned Ghostty-native search adapter exists
+//! behind this feature (S2C4), with bounded feed/tick steps, counts,
+//! navigation, stale-snapshot/epoch checks and owned clipped viewport spans.
+//! Search UI and renderer highlights remain suppressed until a separately
+//! approved integration slice; observer-backed search is never presented as
+//! Ghostty state. Viewport scrolling is authoritative here via
+//! `ghostty_terminal_scroll_viewport`.
 //!
 //! Query responses (device status reports, mode reports, and the rest) are
 //! delivered through the header's `GHOSTTY_TERMINAL_OPT_WRITE_PTY` callback
@@ -86,6 +89,46 @@ const FORMATTER_FORMAT_PLAIN: i32 = 0;
 // `GhosttyTerminalScrollViewportTag` (`terminal.h`): DELTA = 2.
 // A negative delta moves up into scrollback; positive moves down toward live.
 const GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA: i32 = 2;
+
+// `GhosttySearchStatus` (`search.h`): RUNNING=0, FEED_REQUIRED=1, COMPLETE=2.
+const SEARCH_STATUS_RUNNING: i32 = 0;
+const SEARCH_STATUS_FEED_REQUIRED: i32 = 1;
+const SEARCH_STATUS_COMPLETE: i32 = 2;
+// `GhosttySearchScroll` (`search.h`): IF_NEEDED=0, NONE=1.
+#[allow(dead_code)]
+const SEARCH_SCROLL_IF_NEEDED: i32 = 0;
+#[allow(dead_code)]
+const SEARCH_SCROLL_NONE: i32 = 1;
+// `GhosttySearchData` (`search.h`).
+const SEARCH_DATA_STATUS: i32 = 1;
+#[allow(dead_code)]
+const SEARCH_DATA_NEEDLE: i32 = 2;
+const SEARCH_DATA_TOTAL_MATCHES: i32 = 3;
+const SEARCH_DATA_SELECTED_INDEX: i32 = 4;
+const SEARCH_DATA_SELECTED_MATCH: i32 = 5;
+#[allow(dead_code)]
+const SEARCH_DATA_MATCHES: i32 = 6;
+const SEARCH_DATA_VIEWPORT_MATCHES: i32 = 7;
+#[allow(dead_code)]
+const SEARCH_DATA_SELECT_SCROLL: i32 = 8;
+// `GhosttySearchOption` (`search.h`): NEEDLE=1, SELECT_SCROLL=4.
+const SEARCH_OPT_NEEDLE: i32 = 1;
+#[allow(dead_code)]
+const SEARCH_OPT_SELECT_SCROLL: i32 = 4;
+// `GhosttyPointTag` (`point.h`): SCREEN=2 includes scrollback.
+const GHOSTTY_POINT_TAG_SCREEN: i32 = 2;
+
+/// Fixed cap for a user-supplied search needle before Ghostty copies it or
+/// allocates search state proportional to it.
+const MAX_SEARCH_NEEDLE_BYTES: usize = 16 * 1024;
+/// Fixed cap for one viewport-match transfer from Ghostty. The header exposes
+/// only a caller-sized `GhosttySelectionBuffer`; this bounds preflight
+/// allocation and refuses larger lists explicitly.
+const MAX_SEARCH_VIEWPORT_MATCHES: usize = 65_536;
+/// Fixed cap for total clipped row spans produced from one match list.
+const MAX_SEARCH_HIGHLIGHT_SPANS: usize = 65_536;
+/// Fixed attempt bound for `OUT_OF_SPACE` buffer growth races.
+const MAX_SEARCH_BUFFER_ATTEMPTS: usize = 3;
 
 // `GhosttyTerminalData`: ACTIVE_SCREEN=6, MOUSE_TRACKING=11.
 const TERMINAL_DATA_ACTIVE_SCREEN: i32 = 6;
@@ -674,6 +717,15 @@ impl GhosttySelection {
     }
 }
 
+/// `GhosttySelectionBuffer` from `selection.h`: caller-sized selection array.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct GhosttySelectionBuffer {
+    ptr: *mut GhosttySelection,
+    cap: usize,
+    len: usize,
+}
+
 /// `GhosttySurfacePosition` from `types.h`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -755,6 +807,8 @@ const _: () = {
     assert!(std::mem::align_of::<GhosttyPoint>() == 8);
     assert!(std::mem::size_of::<GhosttySelection>() == 40);
     assert!(std::mem::align_of::<GhosttySelection>() == 8);
+    assert!(std::mem::size_of::<GhosttySelectionBuffer>() == 24);
+    assert!(std::mem::align_of::<GhosttySelectionBuffer>() == 8);
     assert!(std::mem::size_of::<GhosttySurfacePosition>() == 16);
     assert!(std::mem::align_of::<GhosttySurfacePosition>() == 8);
     assert!(std::mem::size_of::<GhosttySelectionGestureGeometry>() == 16);
@@ -925,6 +979,32 @@ extern "C" {
         point: GhosttyPoint,
         out_ref: *mut GhosttyGridRef,
     ) -> GhosttyResult;
+    fn ghostty_terminal_point_from_grid_ref(
+        terminal: GhosttyTerminalHandle,
+        grid_ref: *const GhosttyGridRef,
+        tag: i32,
+        out: *mut GhosttyPointCoordinate,
+    ) -> GhosttyResult;
+    fn ghostty_search_new(
+        allocator: *const c_void,
+        out_search: *mut GhosttySearchHandle,
+        terminal: GhosttyTerminalHandle,
+    ) -> GhosttyResult;
+    fn ghostty_search_free(search: GhosttySearchHandle);
+    fn ghostty_search_tick(search: GhosttySearchHandle, out_status: *mut i32) -> GhosttyResult;
+    fn ghostty_search_feed(search: GhosttySearchHandle) -> GhosttyResult;
+    fn ghostty_search_select_next(search: GhosttySearchHandle) -> GhosttyResult;
+    fn ghostty_search_select_prev(search: GhosttySearchHandle) -> GhosttyResult;
+    fn ghostty_search_set(
+        search: GhosttySearchHandle,
+        option: i32,
+        value: *const c_void,
+    ) -> GhosttyResult;
+    fn ghostty_search_get(
+        search: GhosttySearchHandle,
+        data: i32,
+        value: *mut c_void,
+    ) -> GhosttyResult;
     fn ghostty_terminal_select_all(
         terminal: GhosttyTerminalHandle,
         out_selection: *mut GhosttySelection,
@@ -984,6 +1064,110 @@ type GhosttyMouseEncoderHandle = *mut c_void;
 type GhosttySelectionGestureHandle = *mut c_void;
 type GhosttySelectionGestureEventHandle = *mut c_void;
 type GhosttyFormatterHandle = *mut c_void;
+type GhosttySearchHandle = *mut c_void;
+
+/// Progress state of an authoritative Ghostty search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SearchStatus {
+    Running,
+    FeedRequired,
+    Complete,
+}
+
+impl SearchStatus {
+    fn from_raw(raw: i32) -> Result<Self, GhosttyError> {
+        match raw {
+            SEARCH_STATUS_RUNNING => Ok(SearchStatus::Running),
+            SEARCH_STATUS_FEED_REQUIRED => Ok(SearchStatus::FeedRequired),
+            SEARCH_STATUS_COMPLETE => Ok(SearchStatus::Complete),
+            code => Err(GhosttyError::Result {
+                op: "ghostty_search_get(status)",
+                code,
+            }),
+        }
+    }
+}
+
+/// Snapshot of the search's scalar progress.
+///
+/// `Complete` means caught up with the terminal **as of the last feed**, not
+/// forever: later terminal mutations mark `stale` until another feed/update.
+/// `total_matches` while incomplete is progress, never proof of no matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SearchProgress {
+    pub status: SearchStatus,
+    pub total_matches: usize,
+    pub selected_index: Option<usize>,
+    pub stale: bool,
+}
+
+/// A match snapshot is either freshly converted into owned data for the
+/// current terminal epoch, or stale because the terminal mutated afterwards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SearchSnapshot<T> {
+    Fresh(T),
+    Stale,
+}
+
+/// One inclusive viewport-row span owned by the adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SearchSpan {
+    pub row: u16,
+    pub start_col: u16,
+    pub end_col: u16,
+}
+
+/// Owned clipped row spans for one search match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SearchMatchSpans {
+    pub spans: Vec<SearchSpan>,
+}
+
+/// Owned RAII wrapper for one pinned `GhosttySearch` handle.
+struct Search {
+    handle: GhosttySearchHandle,
+}
+
+impl Search {
+    fn new(terminal: GhosttyTerminalHandle) -> Result<Self, GhosttyError> {
+        let mut handle: GhosttySearchHandle = std::ptr::null_mut();
+        #[cfg(test)]
+        SEARCH_NEWS.with(|count| count.set(count.get() + 1));
+        unsafe {
+            check_result(
+                "ghostty_search_new",
+                ghostty_search_new(std::ptr::null(), &mut handle, terminal),
+            )?;
+        }
+        let handle = check_handle("ghostty_search_new", handle)?;
+        Ok(Self { handle })
+    }
+
+    fn handle(&self) -> GhosttySearchHandle {
+        self.handle
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static SEARCH_NEWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SEARCH_FREES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn free_search(handle: GhosttySearchHandle) {
+    #[cfg(test)]
+    SEARCH_FREES.with(|count| count.set(count.get() + 1));
+    unsafe { ghostty_search_free(handle) }
+}
+
+impl Drop for Search {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            free_search(self.handle);
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
 
 /// RAII owner for one `GhosttyKeyEvent` handle.
 ///
@@ -1177,6 +1361,12 @@ pub enum GhosttyError {
     },
     /// A library-reported encoded output exceeded the adapter's safety bound.
     OutputLimitExceeded { op: &'static str, needed: usize },
+    /// User-provided input exceeded a fixed adapter safety bound.
+    InputLimitExceeded {
+        op: &'static str,
+        provided: usize,
+        limit: usize,
+    },
 }
 impl fmt::Display for GhosttyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1213,6 +1403,14 @@ impl fmt::Display for GhosttyError {
             GhosttyError::OutputLimitExceeded { op, needed } => {
                 write!(f, "{op} requires {needed} bytes, above safety limit")
             }
+            GhosttyError::InputLimitExceeded {
+                op,
+                provided,
+                limit,
+            } => write!(
+                f,
+                "{op} input is {provided} bytes, above {limit}-byte safety limit"
+            ),
         }
     }
 }
@@ -1235,13 +1433,65 @@ fn check_handle<T>(op: &'static str, handle: *mut T) -> Result<*mut T, GhosttyEr
     }
 }
 
-/// Responses the library wants written back to the PTY, in order.
+/// Validate an entry count for a pinned Ghostty selection buffer before
+/// allocation. Multiplication is checked first; the documented entry cap is
+/// then enforced, and the error reports the required byte size.
+fn search_buffer_bytes(
+    entries: usize,
+    max_entries: usize,
+    op: &'static str,
+) -> Result<usize, GhosttyError> {
+    let bytes = entries
+        .checked_mul(std::mem::size_of::<GhosttySelection>())
+        .ok_or(GhosttyError::OutputLimitExceeded {
+            op,
+            needed: usize::MAX,
+        })?;
+    if entries > max_entries {
+        return Err(GhosttyError::OutputLimitExceeded { op, needed: bytes });
+    }
+    Ok(bytes)
+}
+
+/// Lazily-created search ownership plus epoch/snapshot bookkeeping.
+#[derive(Default)]
+struct SearchState {
+    handle: Option<Search>,
+    terminal_epoch: u64,
+    feed_epoch: Option<u64>,
+    snapshot_epoch: Option<u64>,
+    #[cfg(test)]
+    fail_after_handle_new: std::cell::Cell<bool>,
+    #[cfg(test)]
+    fail_set: std::cell::Cell<bool>,
+    #[cfg(test)]
+    fail_feed: std::cell::Cell<bool>,
+    #[cfg(test)]
+    fail_tick: std::cell::Cell<bool>,
+    #[cfg(test)]
+    fail_get: std::cell::Cell<bool>,
+    #[cfg(test)]
+    fail_select: std::cell::Cell<bool>,
+    #[cfg(test)]
+    out_of_space_failures: std::cell::Cell<usize>,
+    #[cfg(test)]
+    buffer_fill_calls: std::cell::Cell<usize>,
+    #[cfg(test)]
+    feed_calls: std::cell::Cell<usize>,
+    #[cfg(test)]
+    tick_calls: std::cell::Cell<usize>,
+}
+
+/// Responses the library wants written back to the PTY, in order, plus the
+/// adapter's owned search state.
 ///
 /// Boxed inside [`GhosttyTerminal`] so the `userdata` pointer handed to the
-/// library stays valid even if the terminal itself moves.
+/// library stays valid even if the terminal itself moves, and so adding the
+/// private search adapter does not enlarge the terminal enum variant.
 #[derive(Default)]
 struct PtyReplySink {
     replies: RefCell<Vec<Vec<u8>>>,
+    search: SearchState,
 }
 
 extern "C" fn on_write_pty(
@@ -1432,11 +1682,670 @@ impl GhosttyTerminal {
     pub fn feed(&mut self, bytes: &[u8]) {
         unsafe { ghostty_terminal_vt_write(self.term, bytes.as_ptr(), bytes.len()) }
         self.mouse_dirty = true;
+        self.note_terminal_mutation();
     }
 
     /// Take the responses produced since the last call, in program order.
     pub fn take_replies(&mut self) -> Vec<Vec<u8>> {
         std::mem::take(&mut *self.replies.replies.borrow_mut())
+    }
+
+    fn note_terminal_mutation(&mut self) {
+        self.replies.search.terminal_epoch = self.replies.search.terminal_epoch.wrapping_add(1);
+    }
+
+    /// Create the single lazily-owned search handle on first use.
+    ///
+    /// The raw handle never escapes this module; every search operation is
+    /// serialized through `&mut self` with terminal mutation, and `Drop`
+    /// frees it before the terminal it borrows.
+    fn ensure_search(&mut self) -> Result<GhosttySearchHandle, GhosttyError> {
+        if self.replies.search.handle.is_none() {
+            let search = Search::new(self.term)?;
+            #[cfg(test)]
+            if self.replies.search.fail_after_handle_new.replace(false) {
+                // The local guard frees the newly-created handle exactly once.
+                return Err(GhosttyError::Result {
+                    op: "ghostty_search_new",
+                    code: -2,
+                });
+            }
+            self.replies.search.handle = Some(search);
+            self.replies.search.feed_epoch = Some(self.replies.search.terminal_epoch);
+            self.replies.search.snapshot_epoch = Some(self.replies.search.terminal_epoch);
+        }
+        self.replies
+            .search
+            .handle
+            .as_ref()
+            .map(Search::handle)
+            .ok_or(GhosttyError::NullHandle {
+                op: "ghostty_search_new",
+            })
+    }
+
+    fn call_search_get(
+        &mut self,
+        handle: GhosttySearchHandle,
+        data: i32,
+        out: *mut c_void,
+    ) -> GhosttyResult {
+        #[cfg(test)]
+        if self.replies.search.fail_get.replace(false) {
+            return -2;
+        }
+        unsafe { ghostty_search_get(handle, data, out) }
+    }
+
+    fn call_search_set(
+        &mut self,
+        handle: GhosttySearchHandle,
+        option: i32,
+        value: *const c_void,
+    ) -> GhosttyResult {
+        #[cfg(test)]
+        if self.replies.search.fail_set.replace(false) {
+            return -2;
+        }
+        unsafe { ghostty_search_set(handle, option, value) }
+    }
+
+    fn call_search_feed(&mut self, handle: GhosttySearchHandle) -> GhosttyResult {
+        #[cfg(test)]
+        if self.replies.search.fail_feed.replace(false) {
+            return -2;
+        }
+        #[cfg(test)]
+        self.replies
+            .search
+            .feed_calls
+            .set(self.replies.search.feed_calls.get() + 1);
+        unsafe { ghostty_search_feed(handle) }
+    }
+
+    fn call_search_tick(
+        &mut self,
+        handle: GhosttySearchHandle,
+        out_status: *mut i32,
+    ) -> GhosttyResult {
+        #[cfg(test)]
+        if self.replies.search.fail_tick.replace(false) {
+            return -2;
+        }
+        #[cfg(test)]
+        self.replies
+            .search
+            .tick_calls
+            .set(self.replies.search.tick_calls.get() + 1);
+        unsafe { ghostty_search_tick(handle, out_status) }
+    }
+
+    fn call_search_select(&mut self, handle: GhosttySearchHandle, next: bool) -> GhosttyResult {
+        #[cfg(test)]
+        if self.replies.search.fail_select.replace(false) {
+            return -2;
+        }
+        unsafe {
+            if next {
+                ghostty_search_select_next(handle)
+            } else {
+                ghostty_search_select_prev(handle)
+            }
+        }
+    }
+
+    fn read_selected_index(
+        &mut self,
+        handle: GhosttySearchHandle,
+    ) -> Result<Option<usize>, GhosttyError> {
+        let mut raw_index: usize = 0;
+        match self.call_search_get(
+            handle,
+            SEARCH_DATA_SELECTED_INDEX,
+            &mut raw_index as *mut usize as *mut c_void,
+        ) {
+            RESULT_SUCCESS => Ok(Some(raw_index)),
+            RESULT_NO_VALUE => Ok(None),
+            code => Err(GhosttyError::Result {
+                op: "ghostty_search_get(selected_index)",
+                code,
+            }),
+        }
+    }
+
+    fn read_search_status(&mut self) -> Result<SearchStatus, GhosttyError> {
+        let handle = self.ensure_search()?;
+        let mut raw: i32 = -1;
+        check_result(
+            "ghostty_search_get(status)",
+            self.call_search_get(
+                handle,
+                SEARCH_DATA_STATUS,
+                &mut raw as *mut i32 as *mut c_void,
+            ),
+        )?;
+        SearchStatus::from_raw(raw)
+    }
+
+    /// Read the authoritative search's scalar progress.
+    ///
+    /// Counts and status reflect the terminal as of the search's last feed;
+    /// `stale` becomes true as soon as the terminal mutates afterwards so a
+    /// caller can clear displayed results instead of presenting old data.
+    pub(crate) fn search_progress(&mut self) -> Result<SearchProgress, GhosttyError> {
+        let handle = self.ensure_search()?;
+        let mut raw_status: i32 = -1;
+        check_result(
+            "ghostty_search_get(status)",
+            self.call_search_get(
+                handle,
+                SEARCH_DATA_STATUS,
+                &mut raw_status as *mut i32 as *mut c_void,
+            ),
+        )?;
+        let status = SearchStatus::from_raw(raw_status)?;
+        let mut total_matches: usize = 0;
+        check_result(
+            "ghostty_search_get(total_matches)",
+            self.call_search_get(
+                handle,
+                SEARCH_DATA_TOTAL_MATCHES,
+                &mut total_matches as *mut usize as *mut c_void,
+            ),
+        )?;
+        let selected_index = self.read_selected_index(handle)?;
+        Ok(SearchProgress {
+            status,
+            total_matches,
+            selected_index,
+            stale: self.replies.search.feed_epoch != Some(self.replies.search.terminal_epoch),
+        })
+    }
+
+    /// Set (or, for an empty needle, clear) the search query.
+    pub(crate) fn search_set_needle(&mut self, needle: &str) -> Result<(), GhosttyError> {
+        if needle.len() > MAX_SEARCH_NEEDLE_BYTES {
+            return Err(GhosttyError::InputLimitExceeded {
+                op: "ghostty_search_set(needle)",
+                provided: needle.len(),
+                limit: MAX_SEARCH_NEEDLE_BYTES,
+            });
+        }
+        let handle = self.ensure_search()?;
+        let result = if needle.is_empty() {
+            self.call_search_set(handle, SEARCH_OPT_NEEDLE, std::ptr::null())
+        } else {
+            let string = GhosttyString {
+                ptr: needle.as_ptr(),
+                len: needle.len(),
+            };
+            self.call_search_set(
+                handle,
+                SEARCH_OPT_NEEDLE,
+                &string as *const GhosttyString as *const c_void,
+            )
+        };
+        check_result("ghostty_search_set(needle)", result)?;
+        if needle.is_empty() {
+            self.replies.search.feed_epoch = Some(self.replies.search.terminal_epoch);
+            self.replies.search.snapshot_epoch = Some(self.replies.search.terminal_epoch);
+        } else {
+            // Invalidate before the fallible status read. If it fails, a
+            // successful setter may already have replaced the search state,
+            // so the prior snapshot cannot be presented as fresh.
+            let previous_feed_epoch = self.replies.search.feed_epoch;
+            let previous_snapshot_epoch = self.replies.search.snapshot_epoch;
+            self.replies.search.feed_epoch = None;
+            self.replies.search.snapshot_epoch = None;
+
+            // Re-setting an identical needle keeps existing results per the
+            // pinned convention. Restore their prior freshness only when the
+            // status read proves the setter preserved that state.
+            let status = self.read_search_status()?;
+            if status != SearchStatus::FeedRequired {
+                self.replies.search.feed_epoch = previous_feed_epoch;
+                self.replies.search.snapshot_epoch = previous_snapshot_epoch;
+            }
+        }
+        Ok(())
+    }
+
+    /// One bounded Ghostty search feed step.
+    pub(crate) fn search_feed(&mut self) -> Result<SearchStatus, GhosttyError> {
+        let handle = self.ensure_search()?;
+        check_result("ghostty_search_feed", self.call_search_feed(handle))?;
+        self.replies.search.feed_epoch = Some(self.replies.search.terminal_epoch);
+        self.replies.search.snapshot_epoch = Some(self.replies.search.terminal_epoch);
+        self.read_search_status()
+    }
+
+    /// One bounded Ghostty search tick step (never reads the terminal).
+    pub(crate) fn search_tick(&mut self) -> Result<SearchStatus, GhosttyError> {
+        let handle = self.ensure_search()?;
+        let mut raw_status: i32 = -1;
+        check_result(
+            "ghostty_search_tick",
+            self.call_search_tick(handle, &mut raw_status),
+        )?;
+        SearchStatus::from_raw(raw_status)
+    }
+
+    /// Advance the search with a fixed per-turn budget of feed/tick calls.
+    ///
+    /// Never calls the blocking `ghostty_search_run`; stops when caught up or
+    /// when the budget is spent, returning the authoritative progress so the
+    /// caller can schedule a continuation. `budget` counts feed/tick FFI
+    /// operations, not scalar status reads.
+    pub(crate) fn search_step(&mut self, budget: usize) -> Result<SearchProgress, GhosttyError> {
+        let mut used = 0usize;
+        loop {
+            let status = self.read_search_status()?;
+            let needs_feed = self.replies.search.feed_epoch
+                != Some(self.replies.search.terminal_epoch)
+                || status == SearchStatus::FeedRequired;
+            if used >= budget || (!needs_feed && status == SearchStatus::Complete) {
+                break;
+            }
+            if needs_feed {
+                self.search_feed()?;
+            } else if status == SearchStatus::Running {
+                self.search_tick()?;
+            } else {
+                break;
+            }
+            used += 1;
+        }
+        self.search_progress()
+    }
+
+    fn search_select(&mut self, next: bool) -> Result<Option<usize>, GhosttyError> {
+        let handle = self.ensure_search()?;
+        let op = if next {
+            "ghostty_search_select_next"
+        } else {
+            "ghostty_search_select_prev"
+        };
+        match self.call_search_select(handle, next) {
+            RESULT_SUCCESS => {
+                // Navigation may scroll the authoritative viewport. Record
+                // that mutation and feed once more so the API's page-scoped
+                // viewport match cache is recomputed for the new viewport.
+                self.note_terminal_mutation();
+                self.search_feed()?;
+                self.read_selected_index(handle)
+            }
+            RESULT_NO_VALUE => {
+                self.replies.search.feed_epoch = Some(self.replies.search.terminal_epoch);
+                self.replies.search.snapshot_epoch = Some(self.replies.search.terminal_epoch);
+                Ok(None)
+            }
+            code => Err(GhosttyError::Result { op, code }),
+        }
+    }
+
+    /// Select the next (older) match, wrapping from oldest to newest.
+    pub(crate) fn search_select_next(&mut self) -> Result<Option<usize>, GhosttyError> {
+        self.search_select(true)
+    }
+
+    /// Select the previous (newer) match, wrapping from newest to oldest.
+    pub(crate) fn search_select_prev(&mut self) -> Result<Option<usize>, GhosttyError> {
+        self.search_select(false)
+    }
+
+    fn search_selected_match_raw(
+        &mut self,
+        handle: GhosttySearchHandle,
+    ) -> Result<Option<GhosttySelection>, GhosttyError> {
+        let mut selection = GhosttySelection::zeroed();
+        match self.call_search_get(
+            handle,
+            SEARCH_DATA_SELECTED_MATCH,
+            &mut selection as *mut GhosttySelection as *mut c_void,
+        ) {
+            RESULT_SUCCESS => Ok(Some(selection)),
+            RESULT_NO_VALUE => Ok(None),
+            code => Err(GhosttyError::Result {
+                op: "ghostty_search_get(selected_match)",
+                code,
+            }),
+        }
+    }
+
+    fn search_viewport_matches_raw(
+        &mut self,
+        handle: GhosttySearchHandle,
+        max_entries: usize,
+    ) -> Result<Vec<GhosttySelection>, GhosttyError> {
+        let mut query = GhosttySelectionBuffer {
+            ptr: std::ptr::null_mut(),
+            cap: 0,
+            len: 0,
+        };
+        let preflight = self.call_search_get(
+            handle,
+            SEARCH_DATA_VIEWPORT_MATCHES,
+            &mut query as *mut GhosttySelectionBuffer as *mut c_void,
+        );
+        match preflight {
+            RESULT_SUCCESS => {
+                if query.len != 0 {
+                    return Err(GhosttyError::Result {
+                        op: "ghostty_search_get(viewport_matches)",
+                        code: RESULT_OUT_OF_SPACE,
+                    });
+                }
+                return Ok(Vec::new());
+            }
+            RESULT_OUT_OF_SPACE => {}
+            code => {
+                return Err(GhosttyError::Result {
+                    op: "ghostty_search_get(viewport_matches)",
+                    code,
+                })
+            }
+        }
+        let mut needed = query.len;
+        if needed == 0 {
+            return Ok(Vec::new());
+        }
+        let mut attempts = 0usize;
+        loop {
+            attempts += 1;
+            let _bytes =
+                search_buffer_bytes(needed, max_entries, "ghostty_search_get(viewport_matches)")?;
+            let mut buffer: Vec<GhosttySelection> = Vec::new();
+            buffer
+                .try_reserve_exact(needed)
+                .map_err(|_| GhosttyError::Result {
+                    op: "ghostty_search_get(viewport_matches)",
+                    code: -1,
+                })?;
+            buffer.resize(needed, GhosttySelection::zeroed());
+            let mut fill = GhosttySelectionBuffer {
+                ptr: buffer.as_mut_ptr(),
+                cap: buffer.len(),
+                len: 0,
+            };
+            #[cfg(test)]
+            self.replies
+                .search
+                .buffer_fill_calls
+                .set(self.replies.search.buffer_fill_calls.get() + 1);
+            let real = self.call_search_get(
+                handle,
+                SEARCH_DATA_VIEWPORT_MATCHES,
+                &mut fill as *mut GhosttySelectionBuffer as *mut c_void,
+            );
+            #[cfg(test)]
+            let result =
+                if real == RESULT_SUCCESS && self.replies.search.out_of_space_failures.get() > 0 {
+                    self.replies
+                        .search
+                        .out_of_space_failures
+                        .set(self.replies.search.out_of_space_failures.get() - 1);
+                    fill.len = needed.saturating_add(1);
+                    RESULT_OUT_OF_SPACE
+                } else {
+                    real
+                };
+            #[cfg(not(test))]
+            let result = real;
+            match result {
+                RESULT_SUCCESS => {
+                    if fill.len > buffer.len() {
+                        return Err(GhosttyError::Result {
+                            op: "ghostty_search_get(viewport_matches)",
+                            code: -1,
+                        });
+                    }
+                    buffer.truncate(fill.len);
+                    return Ok(buffer);
+                }
+                RESULT_OUT_OF_SPACE => {
+                    if fill.len == 0 || attempts >= MAX_SEARCH_BUFFER_ATTEMPTS {
+                        return Err(GhosttyError::Result {
+                            op: "ghostty_search_get(viewport_matches)",
+                            code: RESULT_OUT_OF_SPACE,
+                        });
+                    }
+                    needed = fill.len;
+                }
+                code => {
+                    return Err(GhosttyError::Result {
+                        op: "ghostty_search_get(viewport_matches)",
+                        code,
+                    })
+                }
+            }
+        }
+    }
+
+    fn grid_ref_screen_coordinate(
+        &self,
+        grid_ref: &GhosttyGridRef,
+    ) -> Result<GhosttyPointCoordinate, GhosttyError> {
+        let mut coordinate = GhosttyPointCoordinate { x: 0, y: 0 };
+        let result = unsafe {
+            ghostty_terminal_point_from_grid_ref(
+                self.term,
+                grid_ref,
+                GHOSTTY_POINT_TAG_SCREEN,
+                &mut coordinate,
+            )
+        };
+        check_result("ghostty_terminal_point_from_grid_ref", result)?;
+        Ok(coordinate)
+    }
+
+    fn viewport_top_screen_row(&self) -> Result<u32, GhosttyError> {
+        let point = GhosttyPoint {
+            tag: GHOSTTY_POINT_TAG_VIEWPORT,
+            value: GhosttyPointValue {
+                coordinate: GhosttyPointCoordinate { x: 0, y: 0 },
+            },
+        };
+        let mut grid_ref = GhosttyGridRef::zeroed();
+        let result = unsafe { ghostty_terminal_grid_ref(self.term, point, &mut grid_ref) };
+        check_result("ghostty_terminal_grid_ref(viewport_origin)", result)?;
+        Ok(self.grid_ref_screen_coordinate(&grid_ref)?.y)
+    }
+
+    fn selection_to_spans(
+        &self,
+        selection: &GhosttySelection,
+        cols: u16,
+        rows: u16,
+        viewport_top: u32,
+    ) -> Result<SearchMatchSpans, GhosttyError> {
+        let mut start = self.grid_ref_screen_coordinate(&selection.start)?;
+        let mut end = self.grid_ref_screen_coordinate(&selection.end)?;
+        if (start.y, start.x) > (end.y, end.x) {
+            std::mem::swap(&mut start, &mut end);
+        }
+        let mut spans = Vec::new();
+        let viewport_end = viewport_top
+            .checked_add(rows as u32)
+            .ok_or(GhosttyError::Result {
+                op: "ghostty_search_viewport_span",
+                code: -2,
+            })?;
+        let viewport_last = viewport_end - 1;
+        let first_row = start.y.max(viewport_top);
+        let last_row = end.y.min(viewport_last);
+        if first_row > last_row {
+            return Ok(SearchMatchSpans { spans });
+        }
+        let count = (last_row - first_row + 1) as usize;
+        spans.try_reserve(count).map_err(|_| GhosttyError::Result {
+            op: "ghostty_search_viewport_span",
+            code: -1,
+        })?;
+        let max_col = cols - 1;
+        for row in first_row..=last_row {
+            let start_col = if selection.rectangle || row == start.y {
+                start.x
+            } else {
+                0
+            };
+            let end_col = if selection.rectangle || row == end.y {
+                end.x
+            } else {
+                max_col
+            };
+            let start_col = start_col.min(max_col);
+            let end_col = end_col.min(max_col);
+            if start_col <= end_col {
+                spans.push(SearchSpan {
+                    row: (row - viewport_top) as u16,
+                    start_col,
+                    end_col,
+                });
+            }
+        }
+        Ok(SearchMatchSpans { spans })
+    }
+
+    /// Convert the cached viewport match list into owned, clipped viewport
+    /// row spans. Stale snapshots are refused before touching library-owned
+    /// untracked selections.
+    pub(crate) fn search_viewport_spans(
+        &mut self,
+        cols: u16,
+        rows: u16,
+    ) -> Result<SearchSnapshot<Vec<SearchMatchSpans>>, GhosttyError> {
+        self.search_viewport_spans_bounded(cols, rows, MAX_SEARCH_VIEWPORT_MATCHES)
+    }
+
+    fn search_viewport_spans_bounded(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        max_matches: usize,
+    ) -> Result<SearchSnapshot<Vec<SearchMatchSpans>>, GhosttyError> {
+        if cols == 0 || rows == 0 {
+            return Err(GhosttyError::InvalidDimensions { cols, rows });
+        }
+        let handle = self.ensure_search()?;
+        if self.replies.search.snapshot_epoch != Some(self.replies.search.terminal_epoch) {
+            return Ok(SearchSnapshot::Stale);
+        }
+        let raw = self.search_viewport_matches_raw(handle, max_matches)?;
+        if raw.is_empty() {
+            return Ok(SearchSnapshot::Fresh(Vec::new()));
+        }
+        let viewport_top = self.viewport_top_screen_row()?;
+        let mut matches: Vec<SearchMatchSpans> = Vec::new();
+        matches
+            .try_reserve(raw.len())
+            .map_err(|_| GhosttyError::Result {
+                op: "ghostty_search_viewport_spans",
+                code: -1,
+            })?;
+        let mut total_spans = 0usize;
+        for selection in &raw {
+            let match_spans = self.selection_to_spans(selection, cols, rows, viewport_top)?;
+            if match_spans.spans.is_empty() {
+                continue;
+            }
+            let next_total = total_spans.checked_add(match_spans.spans.len()).ok_or(
+                GhosttyError::OutputLimitExceeded {
+                    op: "ghostty_search_highlight_spans",
+                    needed: usize::MAX,
+                },
+            )?;
+            if next_total > MAX_SEARCH_HIGHLIGHT_SPANS {
+                let needed = next_total.saturating_mul(std::mem::size_of::<SearchSpan>());
+                return Err(GhosttyError::OutputLimitExceeded {
+                    op: "ghostty_search_highlight_spans",
+                    needed,
+                });
+            }
+            total_spans = next_total;
+            matches.push(match_spans);
+        }
+        Ok(SearchSnapshot::Fresh(matches))
+    }
+
+    /// Convert the selected search match into owned, clipped viewport spans.
+    /// Returns `Fresh(None)` when nothing is selected and `Stale` after a
+    /// terminal mutation until a fresh feed/selection.
+    pub(crate) fn search_selected_span(
+        &mut self,
+        cols: u16,
+        rows: u16,
+    ) -> Result<SearchSnapshot<Option<SearchMatchSpans>>, GhosttyError> {
+        if cols == 0 || rows == 0 {
+            return Err(GhosttyError::InvalidDimensions { cols, rows });
+        }
+        let handle = self.ensure_search()?;
+        if self.replies.search.snapshot_epoch != Some(self.replies.search.terminal_epoch) {
+            return Ok(SearchSnapshot::Stale);
+        }
+        let Some(selection) = self.search_selected_match_raw(handle)? else {
+            return Ok(SearchSnapshot::Fresh(None));
+        };
+        let viewport_top = self.viewport_top_screen_row()?;
+        let spans = self.selection_to_spans(&selection, cols, rows, viewport_top)?;
+        Ok(SearchSnapshot::Fresh(Some(spans)))
+    }
+
+    /// Test seam: fail after `ghostty_search_new` returned a live handle.
+    #[cfg(test)]
+    pub(crate) fn fail_next_search_after_handle_new(&self) {
+        self.replies.search.fail_after_handle_new.set(true);
+    }
+
+    /// Test seam: fail the next needle set.
+    #[cfg(test)]
+    pub(crate) fn fail_next_search_set(&self) {
+        self.replies.search.fail_set.set(true);
+    }
+
+    /// Test seam: fail the next search feed.
+    #[cfg(test)]
+    pub(crate) fn fail_next_search_feed(&self) {
+        self.replies.search.fail_feed.set(true);
+    }
+
+    /// Test seam: fail the next search tick.
+    #[cfg(test)]
+    pub(crate) fn fail_next_search_tick(&self) {
+        self.replies.search.fail_tick.set(true);
+    }
+
+    /// Test seam: fail the next search scalar/data read.
+    #[cfg(test)]
+    pub(crate) fn fail_next_search_get(&self) {
+        self.replies.search.fail_get.set(true);
+    }
+
+    /// Test seam: fail the next search selection navigation.
+    #[cfg(test)]
+    pub(crate) fn fail_next_search_select(&self) {
+        self.replies.search.fail_select.set(true);
+    }
+
+    /// Test seam: `(feed_calls, tick_calls)` made through the adapter.
+    #[cfg(test)]
+    pub(crate) fn search_ffi_call_counts(&self) -> (usize, usize) {
+        (
+            self.replies.search.feed_calls.get(),
+            self.replies.search.tick_calls.get(),
+        )
+    }
+
+    /// Test seam: force the next `times` viewport-buffer fills to report
+    /// `GHOSTTY_OUT_OF_SPACE` with a slightly larger requirement.
+    #[cfg(test)]
+    pub(crate) fn fail_search_buffer_out_of_space(&self, times: usize) {
+        self.replies.search.out_of_space_failures.set(times);
+    }
+
+    /// Test seam: number of viewport-buffer fill calls attempted.
+    #[cfg(test)]
+    pub(crate) fn search_buffer_fill_calls(&self) -> usize {
+        self.replies.search.buffer_fill_calls.get()
     }
 
     /// Scroll the authoritative Ghostty viewport by a signed row delta.
@@ -1456,12 +2365,16 @@ impl GhosttyTerminal {
             tag: GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA,
             value: GhosttyTerminalScrollViewportValue { delta },
         };
-        unsafe {
+        let result = unsafe {
             check_result(
                 "ghostty_terminal_scroll_viewport",
                 ghostty_terminal_scroll_viewport(self.term, behavior),
             )
+        };
+        if result.is_ok() {
+            self.note_terminal_mutation();
         }
+        result
     }
 
     /// Query an authoritative terminal mode.
@@ -2388,12 +3301,16 @@ impl GhosttyTerminal {
         if cols == 0 || rows == 0 {
             return Err(GhosttyError::InvalidDimensions { cols, rows });
         }
-        unsafe {
+        let result = unsafe {
             check_result(
                 "ghostty_terminal_resize",
                 ghostty_terminal_resize(self.term, cols, rows, CELL_WIDTH_PX, CELL_HEIGHT_PX),
             )
+        };
+        if result.is_ok() {
+            self.note_terminal_mutation();
         }
+        result
     }
 
     pub fn frame(&mut self) -> Result<GhosttyFrame, GhosttyError> {
@@ -2672,6 +3589,8 @@ unsafe fn read_cell(
 
 impl Drop for GhosttyTerminal {
     fn drop(&mut self) {
+        // The search borrows the terminal; release it before the terminal.
+        drop(self.replies.search.handle.take());
         unsafe {
             if !self.selection_release_event.is_null() {
                 ghostty_selection_gesture_event_free(self.selection_release_event);
@@ -4993,5 +5912,787 @@ mod tests {
             base + 3,
             "over-cap copy stops after preflight without allocation or truncation"
         );
+    }
+
+    // ---- S2C4 Ghostty-native search adapter (adapter-only slice) ----
+
+    #[test]
+    fn s2c4_search_abi_matches_pinned_header() {
+        assert_eq!(std::mem::size_of::<GhosttySelectionBuffer>(), 24);
+        assert_eq!(std::mem::align_of::<GhosttySelectionBuffer>(), 8);
+        assert_eq!(std::mem::offset_of!(GhosttySelectionBuffer, ptr), 0);
+        assert_eq!(std::mem::offset_of!(GhosttySelectionBuffer, cap), 8);
+        assert_eq!(std::mem::offset_of!(GhosttySelectionBuffer, len), 16);
+        assert_eq!(std::mem::size_of::<GhosttyGridRef>(), 16);
+        assert_eq!(std::mem::align_of::<GhosttyGridRef>(), 8);
+        assert_eq!(std::mem::offset_of!(GhosttyGridRef, node), 0);
+        assert_eq!(std::mem::offset_of!(GhosttyGridRef, x), 8);
+        assert_eq!(std::mem::offset_of!(GhosttyGridRef, y), 10);
+        assert_eq!(std::mem::size_of::<GhosttySelection>(), 40);
+        assert_eq!(std::mem::align_of::<GhosttySelection>(), 8);
+        assert_eq!(std::mem::offset_of!(GhosttySelection, start), 0);
+        assert_eq!(std::mem::offset_of!(GhosttySelection, end), 16);
+        assert_eq!(std::mem::offset_of!(GhosttySelection, rectangle), 32);
+        assert_eq!(
+            (
+                SEARCH_STATUS_RUNNING,
+                SEARCH_STATUS_FEED_REQUIRED,
+                SEARCH_STATUS_COMPLETE
+            ),
+            (0, 1, 2)
+        );
+        assert_eq!(
+            (
+                SEARCH_DATA_STATUS,
+                SEARCH_DATA_NEEDLE,
+                SEARCH_DATA_TOTAL_MATCHES,
+                SEARCH_DATA_SELECTED_INDEX,
+                SEARCH_DATA_SELECTED_MATCH,
+                SEARCH_DATA_MATCHES,
+                SEARCH_DATA_VIEWPORT_MATCHES,
+                SEARCH_DATA_SELECT_SCROLL
+            ),
+            (1, 2, 3, 4, 5, 6, 7, 8)
+        );
+        assert_eq!(
+            (
+                SEARCH_OPT_NEEDLE,
+                SEARCH_OPT_SELECT_SCROLL,
+                SEARCH_SCROLL_IF_NEEDED,
+                SEARCH_SCROLL_NONE
+            ),
+            (1, 4, 0, 1)
+        );
+        assert_eq!(GHOSTTY_POINT_TAG_SCREEN, 2);
+    }
+
+    #[test]
+    fn s2c4_search_idle_needle_clear_lifecycle_and_lazy_handle() {
+        let mut term = terminal();
+        term.feed(b"alpha one\r\nalpha two\r\nalpha three");
+        SEARCH_NEWS.with(|c| c.set(0));
+        SEARCH_FREES.with(|c| c.set(0));
+
+        let idle = term.search_progress().unwrap();
+        assert_eq!(idle.status, SearchStatus::Complete);
+        assert_eq!(idle.total_matches, 0);
+        assert_eq!(idle.selected_index, None);
+        assert!(!idle.stale);
+        assert_eq!(SEARCH_NEWS.with(|c| c.get()), 1);
+
+        term.search_set_needle("alpha").unwrap();
+        assert_eq!(
+            SEARCH_NEWS.with(|c| c.get()),
+            1,
+            "one lazily-created search handle per terminal"
+        );
+        let pending = term.search_progress().unwrap();
+        assert_eq!(pending.status, SearchStatus::FeedRequired);
+        assert_eq!(pending.total_matches, 0);
+        assert_eq!(pending.selected_index, None);
+        assert!(pending.stale);
+
+        term.search_set_needle("").unwrap();
+        let cleared = term.search_progress().unwrap();
+        assert_eq!(cleared.status, SearchStatus::Complete);
+        assert_eq!(cleared.total_matches, 0);
+        assert_eq!(cleared.selected_index, None);
+        assert!(!cleared.stale);
+        term.search_set_needle("").unwrap();
+        assert_eq!(
+            term.search_progress().unwrap().status,
+            SearchStatus::Complete
+        );
+
+        drop(term);
+        assert_eq!(SEARCH_FREES.with(|c| c.get()), 1);
+    }
+
+    #[test]
+    fn s2c4_search_failure_after_handle_new_frees_once_and_retries() {
+        let mut term = terminal();
+        term.feed(b"alpha");
+        SEARCH_NEWS.with(|c| c.set(0));
+        SEARCH_FREES.with(|c| c.set(0));
+
+        term.fail_next_search_after_handle_new();
+        let err = term.search_progress().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                GhosttyError::Result {
+                    op: "ghostty_search_new",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(SEARCH_NEWS.with(|c| c.get()), 1);
+        assert_eq!(
+            SEARCH_FREES.with(|c| c.get()),
+            1,
+            "the partially constructed handle must be freed exactly once"
+        );
+
+        assert_eq!(
+            term.search_progress().unwrap().status,
+            SearchStatus::Complete
+        );
+        assert_eq!(SEARCH_NEWS.with(|c| c.get()), 2);
+        assert_eq!(SEARCH_FREES.with(|c| c.get()), 1);
+        drop(term);
+        assert_eq!(SEARCH_FREES.with(|c| c.get()), 2);
+    }
+
+    fn s2c4_search_terminal() -> GhosttyTerminal {
+        let mut term = GhosttyTerminal::new(20, 4).unwrap();
+        term.feed(b"alpha one\r\nalpha two\r\nbeta\r\ngamma alpha\r\nlast");
+        term
+    }
+
+    #[test]
+    fn s2c4_search_needle_limit_is_enforced_before_the_ffi_setter() {
+        const LIMIT: usize = 16 * 1024;
+        let mut term = s2c4_search_terminal();
+        let oversized = "x".repeat(LIMIT + 1);
+
+        // The seam remains pending if the byte limit rejects the needle before
+        // a call to ghostty_search_set.
+        term.fail_next_search_set();
+        let err = term.search_set_needle(&oversized).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "ghostty_search_set(needle) input is {} bytes, above {LIMIT}-byte safety limit",
+                LIMIT + 1
+            )
+        );
+        let ffi_err = term.search_set_needle("alpha").unwrap_err();
+        assert!(
+            matches!(
+                ffi_err,
+                GhosttyError::Result {
+                    op: "ghostty_search_set(needle)",
+                    ..
+                }
+            ),
+            "oversized input must not consume the setter failure seam: {ffi_err:?}"
+        );
+        term.search_set_needle("alpha").unwrap();
+
+        // The cap is inclusive in UTF-8 bytes; the exact boundary is accepted.
+        let at_limit = "x".repeat(LIMIT);
+        term.search_set_needle(&at_limit).unwrap();
+    }
+
+    #[test]
+    fn s2c4_search_bounded_steps_report_partial_then_complete_without_run() {
+        let mut term = s2c4_search_terminal();
+        term.search_set_needle("alpha").unwrap();
+        let pending = term.search_progress().unwrap();
+        assert_eq!(pending.status, SearchStatus::FeedRequired);
+        assert_eq!(pending.total_matches, 0);
+        assert!(pending.stale);
+
+        let before_feed = term.search_ffi_call_counts();
+        let zero = term.search_step(0).unwrap();
+        assert_eq!(zero.status, SearchStatus::FeedRequired);
+        assert_eq!(zero.total_matches, 0);
+        assert!(zero.stale);
+        assert_eq!(term.search_ffi_call_counts(), before_feed);
+
+        let first = term.search_step(1).unwrap();
+        assert_eq!(first.status, SearchStatus::Running);
+        assert!(
+            first.total_matches <= 3,
+            "counts while incomplete are progress so far, got {}",
+            first.total_matches
+        );
+        assert!(!first.stale, "feed caught up to the current terminal epoch");
+        let calls = term.search_ffi_call_counts();
+        assert_eq!(calls, (1, 0), "one feed, no tick after a one-op budget");
+
+        let second = term.search_step(1).unwrap();
+        assert_eq!(second.status, SearchStatus::FeedRequired);
+        assert!(
+            second.total_matches <= 3,
+            "partial count is whatever the bounded step found so far, got {}",
+            second.total_matches
+        );
+        assert!(!second.stale);
+        assert_eq!(term.search_ffi_call_counts(), (1, 1));
+
+        let third = term.search_step(1).unwrap();
+        assert_eq!(third.status, SearchStatus::Complete);
+        assert_eq!(third.total_matches, 3);
+        assert_eq!(third.selected_index, None);
+        assert!(!third.stale);
+        assert_eq!(term.search_ffi_call_counts(), (2, 1));
+
+        // Extra budget does no work once caught up.
+        let settled = term.search_step(16).unwrap();
+        assert_eq!(settled.status, SearchStatus::Complete);
+        assert_eq!(settled.total_matches, 3);
+        assert_eq!(term.search_ffi_call_counts(), (2, 1));
+    }
+
+    #[test]
+    fn s2c4_search_terminal_mutation_marks_progress_stale_until_feed() {
+        let mut term = s2c4_search_terminal();
+        term.search_set_needle("alpha").unwrap();
+        let complete = term.search_step(8).unwrap();
+        assert_eq!(complete.status, SearchStatus::Complete);
+        assert_eq!(complete.total_matches, 3);
+        assert!(!complete.stale);
+
+        term.feed(b"\r\nalpha four");
+        let stale = term.search_progress().unwrap();
+        assert!(
+            stale.stale,
+            "a terminal mutation invalidates displayed search progress"
+        );
+        assert_eq!(
+            stale.total_matches, 3,
+            "last-fed counts remain identifiable"
+        );
+        assert_eq!(stale.status, SearchStatus::Complete);
+
+        let refreshed = term.search_step(8).unwrap();
+        assert!(!refreshed.stale);
+        assert_eq!(refreshed.status, SearchStatus::Complete);
+        assert_eq!(refreshed.total_matches, 4);
+
+        // Resize also invalidates until the next feed.
+        term.resize(24, 4).unwrap();
+        assert!(term.search_progress().unwrap().stale);
+        assert_eq!(term.search_step(8).unwrap().total_matches, 4);
+
+        // Failed scroll leaves the epoch untouched; successful scroll does not.
+        let before = term.search_progress().unwrap();
+        assert!(!before.stale);
+        term.fail_next_scroll_viewport();
+        assert!(term.scroll_viewport(-1).is_err());
+        assert!(!term.search_progress().unwrap().stale);
+        term.scroll_viewport(-1).unwrap();
+        assert!(term.search_progress().unwrap().stale);
+    }
+
+    #[test]
+    fn s2c4_search_ffi_failure_seams_are_checked_and_recoverable() {
+        let mut term = s2c4_search_terminal();
+        term.fail_next_search_set();
+        let err = term.search_set_needle("alpha").unwrap_err();
+        assert!(
+            matches!(
+                err,
+                GhosttyError::Result {
+                    op: "ghostty_search_set(needle)",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        term.search_set_needle("alpha").unwrap();
+
+        term.fail_next_search_feed();
+        let err = term.search_step(1).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                GhosttyError::Result {
+                    op: "ghostty_search_feed",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        let still_pending = term.search_progress().unwrap();
+        assert_eq!(still_pending.status, SearchStatus::FeedRequired);
+        assert!(still_pending.stale);
+
+        let fed = term.search_feed().unwrap();
+        assert_eq!(fed, SearchStatus::Running);
+        term.fail_next_search_tick();
+        let err = term.search_tick().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                GhosttyError::Result {
+                    op: "ghostty_search_tick",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        let still_running = term.search_progress().unwrap();
+        assert_eq!(still_running.status, SearchStatus::Running);
+        assert!(!still_running.stale);
+
+        term.fail_next_search_get();
+        let err = term.search_progress().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                GhosttyError::Result {
+                    op: "ghostty_search_get(status)",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(term.search_step(8).unwrap().status, SearchStatus::Complete);
+    }
+
+    #[test]
+    fn s2c4_search_set_status_read_failure_invalidates_old_snapshots() {
+        let mut term = s2c4_search_terminal();
+        term.search_set_needle("alpha").unwrap();
+        assert_eq!(term.search_step(8).unwrap().status, SearchStatus::Complete);
+        term.search_set_needle("alpha").unwrap();
+        let unchanged = term.search_progress().unwrap();
+        assert_eq!(unchanged.status, SearchStatus::Complete);
+        assert!(
+            !unchanged.stale,
+            "the identical-needle convention preserves results"
+        );
+        assert!(matches!(
+            term.search_viewport_spans(20, 4).unwrap(),
+            SearchSnapshot::Fresh(ref matches) if !matches.is_empty()
+        ));
+
+        term.fail_next_search_get();
+        let err = term.search_set_needle("beta").unwrap_err();
+        assert!(
+            matches!(
+                err,
+                GhosttyError::Result {
+                    op: "ghostty_search_get(status)",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(
+            term.search_viewport_spans(20, 4).unwrap(),
+            SearchSnapshot::Stale,
+            "a successfully changed query is stale even if status readback fails"
+        );
+        assert!(term.search_progress().unwrap().stale);
+    }
+
+    #[test]
+    fn s2c4_search_navigation_orders_newest_to_oldest_and_wraps() {
+        let mut term = s2c4_search_terminal();
+        term.search_set_needle("alpha").unwrap();
+        let complete = term.search_step(8).unwrap();
+        assert_eq!(complete.status, SearchStatus::Complete);
+        assert_eq!(complete.total_matches, 3);
+        assert_eq!(complete.selected_index, None);
+
+        // Newest match first (index 0), then older, then wrap both ways.
+        assert_eq!(term.search_select_next().unwrap(), Some(0));
+        assert_eq!(term.search_progress().unwrap().selected_index, Some(0));
+        assert_eq!(term.search_select_next().unwrap(), Some(1));
+        assert_eq!(term.search_select_next().unwrap(), Some(2));
+        assert_eq!(term.search_select_next().unwrap(), Some(0));
+        assert_eq!(term.search_progress().unwrap().selected_index, Some(0));
+        assert_eq!(term.search_select_prev().unwrap(), Some(2));
+        assert_eq!(term.search_select_prev().unwrap(), Some(1));
+        assert_eq!(term.search_select_prev().unwrap(), Some(0));
+        assert_eq!(term.search_progress().unwrap().selected_index, Some(0));
+        assert!(!term.search_progress().unwrap().stale);
+    }
+
+    #[test]
+    fn s2c4_search_without_matches_reports_no_value_and_recovers() {
+        let mut term = s2c4_search_terminal();
+        term.search_set_needle("does-not-exist").unwrap();
+        let complete = term.search_step(8).unwrap();
+        assert_eq!(complete.status, SearchStatus::Complete);
+        assert_eq!(complete.total_matches, 0);
+        assert_eq!(complete.selected_index, None);
+        assert_eq!(term.search_select_next().unwrap(), None);
+        assert_eq!(term.search_select_prev().unwrap(), None);
+        assert_eq!(term.search_progress().unwrap().selected_index, None);
+
+        // A new needle restarts from scratch and recovers matches.
+        term.search_set_needle("alpha").unwrap();
+        assert_eq!(
+            term.search_progress().unwrap().status,
+            SearchStatus::FeedRequired
+        );
+        let recovered = term.search_step(8).unwrap();
+        assert_eq!(recovered.status, SearchStatus::Complete);
+        assert_eq!(recovered.total_matches, 3);
+        assert_eq!(term.search_select_next().unwrap(), Some(0));
+
+        // Clearing the needle returns to idle and clears selected state.
+        term.search_set_needle("").unwrap();
+        assert_eq!(term.search_select_next().unwrap(), None);
+        assert_eq!(term.search_select_prev().unwrap(), None);
+        let cleared = term.search_progress().unwrap();
+        assert_eq!(cleared.status, SearchStatus::Complete);
+        assert_eq!(cleared.total_matches, 0);
+        assert_eq!(cleared.selected_index, None);
+    }
+
+    #[test]
+    fn s2c4_search_select_failure_seam_is_checked_and_recoverable() {
+        let mut term = s2c4_search_terminal();
+        term.search_set_needle("alpha").unwrap();
+        term.search_step(8).unwrap();
+        term.fail_next_search_select();
+        let err = term.search_select_next().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                GhosttyError::Result {
+                    op: "ghostty_search_select_next",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(term.search_progress().unwrap().selected_index, None);
+        assert_eq!(term.search_select_next().unwrap(), Some(0));
+        term.fail_next_search_select();
+        let err = term.search_select_prev().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                GhosttyError::Result {
+                    op: "ghostty_search_select_prev",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(term.search_select_prev().unwrap(), Some(2));
+    }
+
+    #[test]
+    fn s2c4_search_preserves_terminal_user_selection_and_copy() {
+        let mut term = GhosttyTerminal::new(20, 4).unwrap();
+        term.feed(b"alpha one\r\nalpha two\r\nalpha three");
+        term.select_all().unwrap();
+        let before = term.copy_selection_text().unwrap();
+        assert_eq!(before.as_deref(), Some("alpha one\nalpha two\nalpha three"));
+
+        term.search_set_needle("alpha").unwrap();
+        assert_eq!(term.search_step(8).unwrap().total_matches, 3);
+        assert_eq!(term.search_select_next().unwrap(), Some(0));
+        assert_eq!(term.search_select_next().unwrap(), Some(1));
+        assert!(term.clear_selection().is_ok());
+
+        // Re-create a user selection, then navigate search and verify the
+        // search never overwrites the terminal-owned selection used by copy.
+        term.select_all().unwrap();
+        let before_nav = term.copy_selection_text().unwrap();
+        assert_eq!(before_nav, before);
+        assert_eq!(term.search_select_prev().unwrap(), Some(0));
+        assert_eq!(
+            term.copy_selection_text().unwrap(),
+            before_nav,
+            "search navigation must not replace the user's terminal selection"
+        );
+    }
+
+    #[test]
+    fn s2c4_search_uses_active_screen_counts_and_restores_primary() {
+        let mut term = GhosttyTerminal::new(10, 4).unwrap();
+        term.feed(b"alpha\r\nalpha\r\nalpha");
+        term.search_set_needle("alpha").unwrap();
+        let primary = term.search_step(8).unwrap();
+        assert_eq!(primary.status, SearchStatus::Complete);
+        assert_eq!(primary.total_matches, 3);
+        assert!(!primary.stale);
+
+        term.feed(b"\x1b[?1049hALT alpha\r\nalpha");
+        let stale = term.search_progress().unwrap();
+        assert!(stale.stale);
+        assert_eq!(
+            stale.total_matches, 3,
+            "before feeding, the old screen's result is identifiable as stale"
+        );
+        let alt = term.search_step(8).unwrap();
+        assert_eq!(alt.status, SearchStatus::Complete);
+        assert_eq!(alt.total_matches, 2, "only alternate-screen matches count");
+        assert!(!alt.stale);
+        assert_eq!(term.search_select_next().unwrap(), Some(0));
+
+        term.feed(b"\x1b[?1049l");
+        assert!(term.search_progress().unwrap().stale);
+        let restored = term.search_step(8).unwrap();
+        assert_eq!(restored.status, SearchStatus::Complete);
+        assert_eq!(
+            restored.total_matches, 3,
+            "primary-screen results are retained and restored"
+        );
+        assert!(!restored.stale);
+    }
+
+    #[test]
+    fn s2c4_search_selected_span_is_owned_and_invalidated_by_mutation() {
+        let mut term = s2c4_search_terminal();
+        term.search_set_needle("alpha").unwrap();
+        term.search_step(8).unwrap();
+        assert_eq!(
+            term.search_selected_span(20, 4).unwrap(),
+            SearchSnapshot::Fresh(None)
+        );
+
+        assert_eq!(term.search_select_next().unwrap(), Some(0));
+        let first = term.search_selected_span(20, 4).unwrap();
+        let spans = match first {
+            SearchSnapshot::Fresh(Some(match_spans)) => match_spans,
+            other => panic!("expected an owned selected match snapshot, got {other:?}"),
+        };
+        assert!(!spans.spans.is_empty());
+        for span in &spans.spans {
+            assert!(span.row < 4, "{span:?}");
+            assert!(span.start_col <= span.end_col, "{span:?}");
+            assert!(span.end_col < 20, "{span:?}");
+        }
+
+        // Manual output invalidates the stored untracked snapshot; the adapter
+        // refuses to read or convert it until a fresh feed/selection.
+        term.feed(b"\r\nalpha four");
+        assert_eq!(
+            term.search_selected_span(20, 4).unwrap(),
+            SearchSnapshot::Stale
+        );
+        assert_eq!(
+            term.search_viewport_spans(20, 4).unwrap(),
+            SearchSnapshot::Stale
+        );
+        term.search_step(8).unwrap();
+        assert!(matches!(
+            term.search_viewport_spans(20, 4).unwrap(),
+            SearchSnapshot::Fresh(_)
+        ));
+        assert!(
+            term.search_select_next().unwrap().is_some(),
+            "navigation still works after refreshing the search"
+        );
+        assert!(matches!(
+            term.search_selected_span(20, 4).unwrap(),
+            SearchSnapshot::Fresh(Some(_))
+        ));
+    }
+
+    #[test]
+    fn s2c4_search_navigation_refreshes_viewport_matches_after_scroll() {
+        let mut term = GhosttyTerminal::new(10, 4).unwrap();
+        let content = (0..5_000)
+            .map(|row| match row {
+                0 | 4_999 => format!("alpha {row}"),
+                _ => format!("line {row}"),
+            })
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        term.feed(content.as_bytes());
+        term.search_set_needle("alpha").unwrap();
+        let complete = term.search_step(64).unwrap();
+        assert_eq!(complete.status, SearchStatus::Complete);
+        assert_eq!(complete.total_matches, 2);
+
+        let initial = term.search_viewport_spans(10, 4).unwrap();
+        assert!(matches!(initial, SearchSnapshot::Fresh(ref matches) if matches.len() == 1));
+        let initial_top = term.viewport_top_screen_row().unwrap();
+
+        // The first match is already visible; the second is on a distant
+        // older page and requires scrolling the authoritative viewport.
+        assert_eq!(term.search_select_next().unwrap(), Some(0));
+        assert_eq!(term.search_select_next().unwrap(), Some(1));
+        assert_ne!(
+            term.viewport_top_screen_row().unwrap(),
+            initial_top,
+            "the selected older match must actually move the viewport"
+        );
+        let selected = match term.search_selected_span(10, 4).unwrap() {
+            SearchSnapshot::Fresh(Some(selected)) => selected,
+            other => panic!("expected selected match in scrolled viewport, got {other:?}"),
+        };
+        let viewport = match term.search_viewport_spans(10, 4).unwrap() {
+            SearchSnapshot::Fresh(matches) => matches,
+            other => panic!("expected fresh viewport matches after navigation, got {other:?}"),
+        };
+        assert!(
+            viewport.iter().any(|visible| visible == &selected),
+            "viewport match cache must be refreshed after navigation scroll: selected={selected:?}, viewport={viewport:?}"
+        );
+    }
+
+    #[test]
+    fn s2c4_search_viewport_spans_skip_page_scoped_offscreen_matches() {
+        let mut term = GhosttyTerminal::new(10, 4).unwrap();
+        let content = "L0 alpha\r\nL1 x\r\nL2 alpha\r\nL3 y\r\nL4 z\r\nL5 alpha\r\nL6 w\r\nL7 q";
+        term.feed(content.as_bytes());
+        term.search_set_needle("alpha").unwrap();
+        let complete = term.search_step(8).unwrap();
+        assert_eq!(complete.status, SearchStatus::Complete);
+        assert_eq!(complete.total_matches, 3);
+
+        let spans = match term.search_viewport_spans(10, 4).unwrap() {
+            SearchSnapshot::Fresh(matches) => matches,
+            other => panic!("expected fresh viewport spans, got {other:?}"),
+        };
+        assert_eq!(
+            spans,
+            vec![SearchMatchSpans {
+                spans: vec![SearchSpan {
+                    row: 1,
+                    start_col: 3,
+                    end_col: 7,
+                }],
+            }],
+            "only the visible match is presented; page-scoped offscreen matches are clipped away"
+        );
+
+        // No matches: fresh empty list, distinct from stale/error.
+        term.search_set_needle("absent").unwrap();
+        term.search_step(8).unwrap();
+        assert_eq!(
+            term.search_viewport_spans(10, 4).unwrap(),
+            SearchSnapshot::Fresh(Vec::new())
+        );
+    }
+
+    #[test]
+    fn s2c4_search_wrapped_match_clips_to_visible_viewport_rows() {
+        // Width 5, height 2; content wraps into 3 rows: "abcde",
+        // "fghij", "klmno". The viewport shows the last two rows, so the
+        // match begins one row above the viewport.
+        let mut term = GhosttyTerminal::new(5, 2).unwrap();
+        term.feed(b"abcdefghijklmno");
+        term.search_set_needle("cdefghijklmno").unwrap();
+        let complete = term.search_step(8).unwrap();
+        assert_eq!(complete.status, SearchStatus::Complete);
+        assert_eq!(complete.total_matches, 1);
+
+        let spans = match term.search_viewport_spans(5, 2).unwrap() {
+            SearchSnapshot::Fresh(matches) => matches,
+            other => panic!("expected fresh clipped spans, got {other:?}"),
+        };
+        assert_eq!(
+            spans,
+            vec![SearchMatchSpans {
+                spans: vec![
+                    SearchSpan {
+                        row: 0,
+                        start_col: 0,
+                        end_col: 4,
+                    },
+                    SearchSpan {
+                        row: 1,
+                        start_col: 0,
+                        end_col: 4,
+                    },
+                ],
+            }],
+            "a multi-row match whose start endpoint is outside the viewport must keep visible cells"
+        );
+    }
+
+    #[test]
+    fn s2c4_search_span_allocation_cap_and_buffer_retry_are_bounded() {
+        let mut term = s2c4_search_terminal();
+        term.search_set_needle("alpha").unwrap();
+        term.search_step(8).unwrap();
+
+        let before = term.search_buffer_fill_calls();
+        let capped = term.search_viewport_spans_bounded(20, 4, 0).unwrap_err();
+        assert!(
+            matches!(
+                capped,
+                GhosttyError::OutputLimitExceeded {
+                    op: "ghostty_search_get(viewport_matches)",
+                    needed
+                } if needed > 0
+                    && needed % std::mem::size_of::<GhosttySelection>() == 0
+            ),
+            "{capped:?}"
+        );
+        assert_eq!(
+            term.search_buffer_fill_calls(),
+            before,
+            "over-cap preflight must not allocate or fill a buffer"
+        );
+
+        // Checked entry-to-byte multiplication rejects an impossible buffer
+        // size even before the cap comparison.
+        let overflow = search_buffer_bytes(usize::MAX, usize::MAX, "op").unwrap_err();
+        assert!(
+            matches!(
+                overflow,
+                GhosttyError::OutputLimitExceeded {
+                    op: "op",
+                    needed: usize::MAX
+                }
+            ),
+            "{overflow:?}"
+        );
+
+        // One synthetic OUT_OF_SPACE retry succeeds with the real library.
+        term.fail_search_buffer_out_of_space(1);
+        let retried = term.search_viewport_spans(20, 4).unwrap();
+        assert!(matches!(retried, SearchSnapshot::Fresh(ref matches) if !matches.is_empty()));
+        assert!(term.search_buffer_fill_calls() > before);
+
+        // Repeated OUT_OF_SPACE stops at the fixed attempt bound.
+        let before_bounded = term.search_buffer_fill_calls();
+        term.fail_search_buffer_out_of_space(32);
+        let exhausted = term.search_viewport_spans(20, 4).unwrap_err();
+        assert!(
+            matches!(
+                exhausted,
+                GhosttyError::Result {
+                    op: "ghostty_search_get(viewport_matches)",
+                    code: RESULT_OUT_OF_SPACE
+                }
+            ),
+            "{exhausted:?}"
+        );
+        assert_eq!(
+            term.search_buffer_fill_calls() - before_bounded,
+            MAX_SEARCH_BUFFER_ATTEMPTS,
+            "buffer filling retries only within the fixed bound"
+        );
+    }
+
+    #[test]
+    fn s2c4_search_span_errors_and_invalid_dimensions_fail_closed() {
+        let mut term = s2c4_search_terminal();
+        term.search_set_needle("alpha").unwrap();
+        term.search_step(8).unwrap();
+
+        for (cols, rows) in [(0, 4), (20, 0)] {
+            assert!(matches!(
+                term.search_viewport_spans(cols, rows),
+                Err(GhosttyError::InvalidDimensions { .. })
+            ));
+            assert!(matches!(
+                term.search_selected_span(cols, rows),
+                Err(GhosttyError::InvalidDimensions { .. })
+            ));
+        }
+
+        term.fail_next_search_get();
+        let err = term.search_viewport_spans(20, 4).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                GhosttyError::Result {
+                    op: "ghostty_search_get(viewport_matches)",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        // Failure is not cached: the next call still succeeds.
+        assert!(matches!(
+            term.search_viewport_spans(20, 4).unwrap(),
+            SearchSnapshot::Fresh(_)
+        ));
     }
 }
