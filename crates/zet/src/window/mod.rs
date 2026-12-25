@@ -110,7 +110,7 @@ struct Tab {
     /// never swapped, so a run is never half one engine and half the other.
     engine: TerminalEngine,
     #[cfg(feature = "ghostty-vt")]
-    ghostty_frame: Option<zet_gpu::renderer::GhosttyFrame>,
+    ghostty_frame: Option<zet_gpu::renderer::GhosttyRichFrame>,
     #[cfg(feature = "ghostty-vt")]
     ghostty_background: Option<zet_gpu::quad::Rgba>,
 }
@@ -991,7 +991,7 @@ impl App {
         if self.engine_error.is_none() {
             let (frame, background, frame_error) = {
                 let tab = &mut self.tabs[i];
-                match tab.engine.frame_with_background() {
+                match tab.engine.frame_rich_with_background() {
                     Ok(Some((frame, background))) => (Some(frame), Some(background), None),
                     Ok(None) => (None, None, None),
                     Err(e) => (None, None, Some(e.to_string())),
@@ -7489,7 +7489,7 @@ impl App {
         }
         let (frame, background, frame_error) = {
             let tab = &mut self.tabs[self.active];
-            match tab.engine.frame_with_background() {
+            match tab.engine.frame_rich_with_background() {
                 Ok(Some((frame, background))) => (Some(frame), Some(background), None),
                 Ok(None) => (None, None, None),
                 Err(e) => (None, None, Some(e.to_string())),
@@ -8214,7 +8214,7 @@ impl ApplicationHandler for App {
                                     let background = self.tabs[self.active]
                                         .ghostty_background
                                         .unwrap_or(zet_gpu::renderer::GHOSTTY_DEFAULT_BG);
-                                    r.draw_ghostty_frame_with_search_and_background(
+                                    r.draw_ghostty_rich_frame_with_search_and_background(
                                         frame,
                                         gpu_vp,
                                         ghostty_search_overlay.as_ref(),
@@ -13169,6 +13169,46 @@ mod layout_fit_tests {
         s2c5_with_ghostty(&mut app, |ghostty| ghostty.fail_next_terminal_background());
         app.pump_tab(0);
         assert!(app.engine_error.is_some());
+        assert!(app.tabs[0].ghostty_frame.is_none());
+        assert!(app.tabs[0].ghostty_background.is_none());
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn ghostty_window_frame_carries_rich_clusters_and_wide_physical_cells() {
+        let (mut app, _tx) = s2c5_ghostty_search_app(8, 3, "e\u{301}界".as_bytes());
+        app.pump_tab(0);
+        let frame = app.tabs[0]
+            .ghostty_frame
+            .as_ref()
+            .expect("Ghostty rich frame");
+        let combined = frame.cell(0, 0).unwrap();
+        assert_eq!(
+            combined.grapheme.codepoints().collect::<Vec<_>>(),
+            vec!['e' as u32, 0x301]
+        );
+        assert_eq!(combined.wide, zet_gpu::renderer::GhosttyCellWide::Narrow);
+        let lead = frame.cell(1, 0).unwrap();
+        assert_eq!(lead.ch, '界');
+        assert_eq!(lead.wide, zet_gpu::renderer::GhosttyCellWide::Wide);
+        let tail = frame.cell(2, 0).unwrap();
+        assert!(tail.grapheme.is_empty());
+        assert_eq!(tail.wide, zet_gpu::renderer::GhosttyCellWide::SpacerTail);
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn ghostty_rich_grapheme_limit_failure_clears_window_state() {
+        let (mut app, _tx) = s2c5_ghostty_search_app(80, 24, b"alpha");
+        app.pump_tab(0);
+        assert!(app.tabs[0].ghostty_frame.is_some());
+        s2c5_with_ghostty(&mut app, |ghostty| {
+            ghostty.fail_next_rich_grapheme_out_of_space();
+        });
+        app.pump_tab(0);
+        let err = app.engine_error.as_ref().expect("grapheme failure");
+        assert!(err.contains("graphemes_buf"), "{err}");
+        assert!(err.contains("65 elements"), "{err}");
         assert!(app.tabs[0].ghostty_frame.is_none());
         assert!(app.tabs[0].ghostty_background.is_none());
     }

@@ -395,10 +395,11 @@ window's background-aware path fails closed and clears frame/background if its
 getter fails, with no observer fallback.
 
 At S2C6 this established the default/OSC 11 background baseline only; S2C7
-below adds resolved per-cell/palette colors and global reverse. It did not
-establish Unicode/grapheme width, font attributes, cursor shape/blink, or
-render performance; those remain separate renderer/theme slices and evidence
-gates.
+below adds resolved per-cell/palette colors and global reverse. S2C8 below adds
+bounded full-grapheme and wide-cell decoding plus cluster shaping and clipping,
+with deterministic unit coverage. These tests do not establish live GPU pixel
+parity; font/style and cursor fidelity and measured render performance remain
+separate evidence gates.
 
 ## Renderer/theme resolved colors and global reverse (S2C7)
 
@@ -442,6 +443,23 @@ skip every new getter.
   No performance or visual parity claim is made for this slice; measure the
   per-cell FFI cost before any optimization or release decision.
 
+## Renderer/theme Unicode and grapheme shaping (S2C8)
+
+The background-aware rich-frame path carries each physical cell's bounded full
+grapheme cluster and Ghostty wide-cell classification alongside resolved
+colors. The GPU renderer shapes each grapheme as a cluster, clips the raster to
+the visible display-cell span, draws a wide lead across its visible span, and
+skips spacer cells. Cell fills and cursor/selection/search overlays remain
+composed per physical cell. Slotless glyphs are not retained in persistent
+caches, and atlas rollover is deferred until after the submitted frame has
+presented before slots and staged quads are reset.
+
+Deterministic tests cover multi-codepoint clusters (including a space plus
+combining mark), wide-cell clipping, source UV bounds, physical-cell fills and
+overlay order, slot-backed cache behavior, and frame-boundary atlas rollover.
+These tests verify CPU-side composition invariants, not live GPU pixels or
+runtime performance.
+
 ## Building the experimental engine
 
 There is **no default Ghostty dependency and no default library path**.
@@ -465,7 +483,7 @@ Pinned reference used for this slice:
     zig-out/lib/      (GHOSTTY_VT_LIB_DIR for local validation)
 ```
 
-## Known limitations (unchanged by F1)
+## Known limitations after S2C8
 
 - Selection and clipboard copy are Ghostty-native (terminal-owned selection +
   bounded plain/unwrapped/trimmed formatter). Native find UI, viewport
@@ -477,19 +495,24 @@ Pinned reference used for this slice:
 - Palette is the adapter's approximation in the legacy `frame()` decode; the
   background-aware path resolves Ghostty's current palette (including OSC 4
   changes and resets) through the pinned row-cell getters.
-- Resolved-color rendering makes two row-cell FFI getters per cell plus
-  terminal foreground/background and reverse-mode getters per frame; this cost
-  is recorded for later measurement and is not optimized here.
-- Wide-character tails/graphemes are drawn one cell at a time.
+- Color resolution specifically performs two row-cell FFI getter calls per
+  physical cell (`fg_color`, `bg_color`), plus terminal foreground/background
+  and reverse-mode getters per frame. The rich path also reads raw/style,
+  grapheme-buffer and wide-cell metadata. These costs are recorded but have not
+  been benchmarked.
+- The rich S2C8 path draws each wide-lead cluster over its visible one- or
+  two-cell display span and skips spacer cells; legacy `frame()` remains the
+  independent scalar-cell path.
 - Cell geometry passed to the library for pixel math is the fixed 8×16
   constant; the GPU draws with its own cell size.
-- No headless parity corpus yet; the tests cover selection, init failure,
-  single authority, response routing, FFI error handling, resize, frame
-  validity, cleanup, default behaviour, S2A physical-key mapping and exact
-  key/paste bytes, RAII cleanup on a failure seam, negotiated modes, PUA
-  boundary filtering, busy-path emergency Ctrl+C/no-output/error/ownership
-  behavior, exact mouse protocol bytes including out-of-viewport captured drag
-  and release, alternate-screen query failure, Ghostty-primary wheel
+- No headless pixel-parity corpus or live GPU presentation run yet; deterministic
+  CPU-side renderer/adapter tests cover selection, init failure, single
+  authority, response routing, FFI error handling, resize, frame validity,
+  cleanup, default behaviour, S2A physical-key mapping and exact key/paste
+  bytes, RAII cleanup on a failure seam, negotiated modes, PUA boundary
+  filtering, busy-path emergency Ctrl+C/no-output/error/ownership behavior,
+  exact mouse protocol bytes including out-of-viewport captured drag and
+  release, alternate-screen query failure, Ghostty-primary wheel
   scrolling/clamping/observer isolation/error seams, S2C2 forward/reverse
   native drag selection, click-without-drag no-copy, select-all over scrollback
   plus active screen, exact native formatter bytes without observer text,
@@ -506,13 +529,16 @@ Pinned reference used for this slice:
   tab switch/close/reactivation, navigation frame/overlay refresh and exact
   S2C2 copy-selection preservation, renderer viewport/window clipping,
   selected-match and native-selection precedence, cursor/glyph preservation,
-  dense/overflow overlay safety, a self-contained headless PTY TUI fixture,
-  real-PTY exact-stream-to-EOF checks, S2C7 resolved indexed/truecolor colors,
+  dense/overflow overlay safety, self-contained headless PTY TUI and real-PTY
+  exact-stream-to-EOF checks, S2C7 resolved indexed/truecolor colors,
   OSC 4 changes/resets including content-tag backgrounds, unset-foreground
   OSC 10/110 compatibility with frame reads leaving replies unchanged, DECSET/
   DECRST 5 default swaps with overrides and explicit SGR colors, explicit-color
   SGR inverse decode and renderer ink/precedence, non-NO_VALUE failure seams,
-  fail-closed window state and legacy `frame()` independence.
+  fail-closed window state and legacy `frame()` independence, and S2C8 full
+  grapheme extraction/shaping (including space-plus-combining clusters),
+  wide-cell clipping/source UVs, physical-cell fills/overlays, slot-backed cache
+  persistence and deferred frame-safe atlas rollover.
 
 None of these is production-migration evidence. The engine stays opt-in and
 experimental until a separate, audited slice says otherwise.

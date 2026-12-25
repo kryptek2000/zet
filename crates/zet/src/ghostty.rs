@@ -42,6 +42,10 @@ use std::fmt;
 use zet_gpu::quad::Rgba;
 pub type GhosttyCell = zet_gpu::renderer::GhosttyCell;
 pub type GhosttyFrame = zet_gpu::renderer::GhosttyFrame;
+pub type GhosttyCellWide = zet_gpu::renderer::GhosttyCellWide;
+pub type GhosttyGrapheme = zet_gpu::renderer::GhosttyGrapheme;
+pub type GhosttyRichCell = zet_gpu::renderer::GhosttyRichCell;
+pub type GhosttyRichFrame = zet_gpu::renderer::GhosttyRichFrame;
 
 /// `GHOSTTY_SUCCESS`: every other `GhosttyResult` is an error (all negative).
 const RESULT_SUCCESS: i32 = 0;
@@ -62,10 +66,17 @@ const ROW_SELECTION: i32 = 4;
 // GRAPHEMES_BUF=4, BG_COLOR=5, FG_COLOR=6.
 const ROW_CELL_RAW: i32 = 1;
 const ROW_CELL_STYLE: i32 = 2;
+const ROW_CELL_GRAPHEMES_BUF: i32 = 4;
 const ROW_CELL_BG_COLOR: i32 = 5;
 const ROW_CELL_FG_COLOR: i32 = 6;
-// `GhosttyCellData::CODEPOINT = 1`.
+// `GhosttyCellData::CODEPOINT = 1`, `WIDE = 3`.
 const CELL_CODEPOINT: i32 = 1;
+const CELL_DATA_WIDE: i32 = 3;
+// `GhosttyCellWide`: NARROW=0, WIDE=1, SPACER_TAIL=2, SPACER_HEAD=3.
+const CELL_WIDE_NARROW: i32 = 0;
+const CELL_WIDE_WIDE: i32 = 1;
+const CELL_WIDE_SPACER_TAIL: i32 = 2;
+const CELL_WIDE_SPACER_HEAD: i32 = 3;
 // `GhosttyTerminalOption`: USERDATA=1, COLOR_BACKGROUND=13, WRITE_PTY=2,
 // SELECTION=22.
 const TERMINAL_OPT_USERDATA: i32 = 1;
@@ -851,6 +862,8 @@ const _: () = {
     assert!(std::mem::align_of::<GhosttySelectionGestureGeometry>() == 4);
     assert!(std::mem::size_of::<GhosttyRenderStateRowSelection>() == 16);
     assert!(std::mem::align_of::<GhosttyRenderStateRowSelection>() == 8);
+    assert!(std::mem::size_of::<GhosttyCodepointBuffer>() == 24);
+    assert!(std::mem::align_of::<GhosttyCodepointBuffer>() == 8);
 };
 
 type GhosttyTerminalHandle = *mut c_void;
@@ -1363,6 +1376,14 @@ struct GhosttyString {
     len: usize,
 }
 
+/// `GhosttyCodepointBuffer` from `types.h`: caller-sized grapheme output.
+#[repr(C)]
+struct GhosttyCodepointBuffer {
+    ptr: *mut u32,
+    cap: usize,
+    len: usize,
+}
+
 /// Everything this adapter can refuse to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GhosttyError {
@@ -1401,6 +1422,12 @@ pub enum GhosttyError {
     InputLimitExceeded {
         op: &'static str,
         provided: usize,
+        limit: usize,
+    },
+    /// A library-reported frame or cluster exceeded a fixed adapter bound.
+    LimitExceeded {
+        op: &'static str,
+        needed: usize,
         limit: usize,
     },
 }
@@ -1446,6 +1473,10 @@ impl fmt::Display for GhosttyError {
             } => write!(
                 f,
                 "{op} input is {provided} bytes, above {limit}-byte safety limit"
+            ),
+            GhosttyError::LimitExceeded { op, needed, limit } => write!(
+                f,
+                "{op} needs {needed} elements, above the {limit}-element safety limit"
             ),
         }
     }
@@ -1597,6 +1628,8 @@ pub struct GhosttyTerminal {
     fail_row_cell_fg_color: std::cell::Cell<bool>,
     #[cfg(test)]
     fail_row_cell_bg_color: std::cell::Cell<bool>,
+    #[cfg(test)]
+    fail_row_cell_graphemes_out_of_space: std::cell::Cell<bool>,
 }
 
 impl GhosttyTerminal {
@@ -1668,6 +1701,8 @@ impl GhosttyTerminal {
                 fail_row_cell_fg_color: std::cell::Cell::new(false),
                 #[cfg(test)]
                 fail_row_cell_bg_color: std::cell::Cell::new(false),
+                #[cfg(test)]
+                fail_row_cell_graphemes_out_of_space: std::cell::Cell::new(false),
             };
             // Responses are only truthful if the callback is installed before
             // the first byte arrives; a failure here fails construction.
@@ -2929,6 +2964,11 @@ impl GhosttyTerminal {
         self.fail_row_cell_bg_color.set(true);
     }
 
+    #[cfg(test)]
+    pub(crate) fn fail_next_rich_grapheme_out_of_space(&self) {
+        self.fail_row_cell_graphemes_out_of_space.set(true);
+    }
+
     /// Test seam: how many formatter format-buffer FFI calls were made.
     #[cfg(test)]
     pub(crate) fn formatter_format_calls(&self) -> usize {
@@ -3436,6 +3476,106 @@ impl GhosttyTerminal {
         Ok((frame, background))
     }
 
+    /// Update the render state and return a rich physical-cell snapshot with
+    /// each cell's full grapheme cluster and wide classification. The legacy
+    /// [`Self::frame`] and [`Self::frame_with_background`] APIs remain
+    /// unchanged; this separate path is used only by experimental Ghostty
+    /// rendering.
+    pub fn frame_rich_with_background(&mut self) -> Result<(GhosttyRichFrame, Rgba), GhosttyError> {
+        let theme_background = theme_background_rgb();
+        let mut background =
+            Rgba::from_srgb8(theme_background.r, theme_background.g, theme_background.b);
+        let frame = self.frame_rich_internal(&mut background)?;
+        Ok((frame, background))
+    }
+
+    /// Build a rich frame with the same resolved-color defaults and cursor
+    /// validation as [`Self::frame_internal`], while decoding clusters and
+    /// physical-cell width tags before the render-state snapshot is reused.
+    fn frame_rich_internal(
+        &mut self,
+        background_out: &mut Rgba,
+    ) -> Result<GhosttyRichFrame, GhosttyError> {
+        unsafe {
+            check_result(
+                "ghostty_render_state_update",
+                ghostty_render_state_update(self.render_state, self.term),
+            )?;
+            let defaults = self.resolved_defaults()?;
+            *background_out = defaults.background;
+
+            let mut cols: u16 = 0;
+            check_result(
+                "ghostty_render_state_get(cols)",
+                ghostty_render_state_get(
+                    self.render_state,
+                    RENDER_STATE_COLS,
+                    &mut cols as *mut u16 as *mut c_void,
+                ),
+            )?;
+            let mut rows: u16 = 0;
+            check_result(
+                "ghostty_render_state_get(rows)",
+                ghostty_render_state_get(
+                    self.render_state,
+                    RENDER_STATE_ROWS,
+                    &mut rows as *mut u16 as *mut c_void,
+                ),
+            )?;
+            let cell_count = rich_frame_cell_count(cols, rows)?;
+
+            let mut cursor = GhosttyRenderStateCursor {
+                size: std::mem::size_of::<GhosttyRenderStateCursor>(),
+                viewport_has_value: false,
+                viewport_x: 0,
+                viewport_y: 0,
+                wide_tail: false,
+                visible: false,
+                blinking: false,
+                password_input: false,
+                visual_style: 0,
+            };
+            check_result(
+                "ghostty_render_state_get(cursor)",
+                ghostty_render_state_get(
+                    self.render_state,
+                    RENDER_STATE_CURSOR,
+                    &mut cursor as *mut GhosttyRenderStateCursor as *mut c_void,
+                ),
+            )?;
+
+            let mut frame_cells = vec![blank_rich_cell(); cell_count];
+            let mut cells: GhosttyRenderStateRowCells = std::ptr::null_mut();
+            check_result(
+                "ghostty_render_state_row_cells_new",
+                ghostty_render_state_row_cells_new(std::ptr::null(), &mut cells),
+            )?;
+            let cells = check_handle("ghostty_render_state_row_cells_new", cells)?;
+            let filled = self.fill_rows_rich(&mut frame_cells, cols, rows, cells, defaults);
+            ghostty_render_state_row_cells_free(cells);
+            filled?;
+
+            let (cursor_x, cursor_y, cursor_visible) = if cursor.viewport_has_value {
+                let (x, y) = (cursor.viewport_x, cursor.viewport_y);
+                if x >= cols || y >= rows {
+                    return Err(GhosttyError::CursorOutOfBounds { x, y, cols, rows });
+                }
+                (x as usize, y as usize, cursor.visible)
+            } else {
+                (0, 0, false)
+            };
+
+            Ok(GhosttyRichFrame {
+                cols: cols as usize,
+                rows: rows as usize,
+                cells: frame_cells,
+                cursor_x,
+                cursor_y,
+                cursor_visible,
+            })
+        }
+    }
+
     /// Build a frame, optionally taking the resolved-color background-aware
     /// path. The legacy `frame()` path deliberately skips the default and
     /// per-cell resolved-color getters.
@@ -3621,9 +3761,42 @@ impl GhosttyTerminal {
         frame_cells: &mut [GhosttyCell],
         cols: u16,
         rows: u16,
-        mut cells: GhosttyRenderStateRowCells,
+        cells: GhosttyRenderStateRowCells,
         resolved_defaults: Option<ResolvedDefaults>,
     ) -> Result<(), GhosttyError> {
+        self.fill_rows_with(frame_cells, cols, rows, cells, |cells, selected| {
+            match resolved_defaults {
+                Some(defaults) => self.read_cell_resolved(cells, selected, defaults),
+                None => Self::read_cell_legacy(cells, selected),
+            }
+        })
+    }
+
+    unsafe fn fill_rows_rich(
+        &self,
+        frame_cells: &mut [GhosttyRichCell],
+        cols: u16,
+        rows: u16,
+        cells: GhosttyRenderStateRowCells,
+        defaults: ResolvedDefaults,
+    ) -> Result<(), GhosttyError> {
+        self.fill_rows_with(frame_cells, cols, rows, cells, |cells, selected| {
+            self.read_cell_rich(cells, selected, defaults)
+        })
+    }
+
+    /// Shared row-iterator driver for legacy and rich frame cell decoding.
+    unsafe fn fill_rows_with<T, F>(
+        &self,
+        frame_cells: &mut [T],
+        cols: u16,
+        rows: u16,
+        mut cells: GhosttyRenderStateRowCells,
+        mut read_cell: F,
+    ) -> Result<(), GhosttyError>
+    where
+        F: FnMut(GhosttyRenderStateRowCells, bool) -> Result<T, GhosttyError>,
+    {
         let mut it: GhosttyRenderStateRowIterator = std::ptr::null_mut();
         check_result(
             "ghostty_render_state_row_iterator_new",
@@ -3658,10 +3831,7 @@ impl GhosttyTerminal {
                         let x = col_idx as u16;
                         x >= start_x && x <= end_x
                     });
-                    frame_cells[row_idx * cols as usize + col_idx] = match resolved_defaults {
-                        Some(defaults) => self.read_cell_resolved(cells, selected, defaults)?,
-                        None => Self::read_cell_legacy(cells, selected)?,
-                    };
+                    frame_cells[row_idx * cols as usize + col_idx] = read_cell(cells, selected)?;
                     col_idx += 1;
                 }
                 actual_cols = col_idx;
@@ -3896,6 +4066,148 @@ impl GhosttyTerminal {
             inverse,
             selected,
         })
+    }
+
+    /// Decode one physical cell with its full Ghostty grapheme cluster and
+    /// `CELL_DATA_WIDE` classification while the render-state snapshot is
+    /// still valid. Resolved colors and native selection override semantics
+    /// match [`Self::read_cell_resolved`] exactly.
+    unsafe fn read_cell_rich(
+        &self,
+        cells: GhosttyRenderStateRowCells,
+        selected: bool,
+        defaults: ResolvedDefaults,
+    ) -> Result<GhosttyRichCell, GhosttyError> {
+        let (raw, style) = Self::read_cell_style(cells)?;
+        let grapheme = self.read_cell_grapheme(cells, raw)?;
+        let wide = Self::read_cell_wide(raw)?;
+        let ch = grapheme
+            .codepoints()
+            .next()
+            .and_then(char::from_u32)
+            .filter(|ch| *ch != '\0')
+            .unwrap_or(' ');
+        let fg_color = self.read_cell_color(
+            cells,
+            ROW_CELL_FG_COLOR,
+            "ghostty_render_state_row_cells_get(fg_color)",
+        )?;
+        let bg_color = self.read_cell_color(
+            cells,
+            ROW_CELL_BG_COLOR,
+            "ghostty_render_state_row_cells_get(bg_color)",
+        )?;
+        let fg = fg_color
+            .map(linear_ghostty_color)
+            .unwrap_or(defaults.foreground);
+        let bg = bg_color.map(linear_ghostty_color);
+        let (fg, bg, inverse) = if selected {
+            (Rgba::WHITE, Some(Rgba::from_hex(0x0E2333)), false)
+        } else {
+            (fg, bg, style.flags & STYLE_FLAG_INVERSE != 0)
+        };
+        Ok(GhosttyRichCell {
+            ch,
+            grapheme,
+            wide,
+            fg,
+            bg,
+            bold: style.flags & STYLE_FLAG_BOLD != 0,
+            inverse,
+            selected,
+        })
+    }
+
+    /// Copy the full cluster through the pinned `GRAPHEMES_BUF` getter using
+    /// a fixed stack buffer. The library reports the required length on
+    /// `OUT_OF_SPACE`; anything above the adapter cap fails closed without
+    /// truncating or allocating.
+    unsafe fn read_cell_grapheme(
+        &self,
+        cells: GhosttyRenderStateRowCells,
+        raw: u64,
+    ) -> Result<GhosttyGrapheme, GhosttyError> {
+        if raw == 0 {
+            return Ok(GhosttyGrapheme::default());
+        }
+        const MAX: usize = zet_gpu::renderer::MAX_GHOSTTY_GRAPHEME_CODEPOINTS;
+        let mut buffer = [0u32; MAX];
+        let mut graphemes = GhosttyCodepointBuffer {
+            ptr: buffer.as_mut_ptr(),
+            cap: buffer.len(),
+            len: 0,
+        };
+        let result = {
+            #[cfg(test)]
+            if self.fail_row_cell_graphemes_out_of_space.replace(false) {
+                graphemes.len = MAX + 1;
+                RESULT_OUT_OF_SPACE
+            } else {
+                ghostty_render_state_row_cells_get(
+                    cells,
+                    ROW_CELL_GRAPHEMES_BUF,
+                    &mut graphemes as *mut GhosttyCodepointBuffer as *mut c_void,
+                )
+            }
+            #[cfg(not(test))]
+            {
+                ghostty_render_state_row_cells_get(
+                    cells,
+                    ROW_CELL_GRAPHEMES_BUF,
+                    &mut graphemes as *mut GhosttyCodepointBuffer as *mut c_void,
+                )
+            }
+        };
+        match result {
+            RESULT_SUCCESS => {
+                if graphemes.len > buffer.len() {
+                    return Err(GhosttyError::LimitExceeded {
+                        op: "ghostty_render_state_row_cells_get(graphemes_buf)",
+                        needed: graphemes.len,
+                        limit: MAX,
+                    });
+                }
+                GhosttyGrapheme::from_codepoints(&buffer[..graphemes.len]).ok_or(
+                    GhosttyError::LimitExceeded {
+                        op: "ghostty_render_state_row_cells_get(graphemes_buf)",
+                        needed: graphemes.len,
+                        limit: MAX,
+                    },
+                )
+            }
+            RESULT_OUT_OF_SPACE => Err(GhosttyError::LimitExceeded {
+                op: "ghostty_render_state_row_cells_get(graphemes_buf)",
+                needed: graphemes.len,
+                limit: MAX,
+            }),
+            code => Err(GhosttyError::Result {
+                op: "ghostty_render_state_row_cells_get(graphemes_buf)",
+                code,
+            }),
+        }
+    }
+
+    /// Decode `GHOSTTY_CELL_DATA_WIDE` from the raw cell. A zero raw cell is
+    /// empty/narrow; unknown enum values fail closed instead of guessing.
+    unsafe fn read_cell_wide(raw: u64) -> Result<GhosttyCellWide, GhosttyError> {
+        if raw == 0 {
+            return Ok(GhosttyCellWide::Narrow);
+        }
+        let mut wide: i32 = CELL_WIDE_NARROW;
+        check_result(
+            "ghostty_cell_get(wide)",
+            ghostty_cell_get(raw, CELL_DATA_WIDE, &mut wide as *mut i32 as *mut c_void),
+        )?;
+        match wide {
+            CELL_WIDE_NARROW => Ok(GhosttyCellWide::Narrow),
+            CELL_WIDE_WIDE => Ok(GhosttyCellWide::Wide),
+            CELL_WIDE_SPACER_TAIL => Ok(GhosttyCellWide::SpacerTail),
+            CELL_WIDE_SPACER_HEAD => Ok(GhosttyCellWide::SpacerHead),
+            code => Err(GhosttyError::Result {
+                op: "ghostty_cell_get(wide)",
+                code,
+            }),
+        }
     }
 }
 
@@ -4163,6 +4475,35 @@ fn map_physical_key(physical: &winit::keyboard::PhysicalKey) -> i32 {
             _ => GHOSTTY_KEY_UNIDENTIFIED,
         },
         PhysicalKey::Unidentified(_) => GHOSTTY_KEY_UNIDENTIFIED,
+    }
+}
+
+fn rich_frame_cell_count(cols: u16, rows: u16) -> Result<usize, GhosttyError> {
+    let count = (cols as usize)
+        .checked_mul(rows as usize)
+        .filter(|_| cols > 0 && rows > 0)
+        .ok_or(GhosttyError::InvalidFrame { cols, rows })?;
+    let limit = zet_gpu::renderer::MAX_RENDERABLE_VIEWPORT_CELLS;
+    if count > limit {
+        return Err(GhosttyError::LimitExceeded {
+            op: "rich Ghostty frame",
+            needed: count,
+            limit,
+        });
+    }
+    Ok(count)
+}
+
+fn blank_rich_cell() -> GhosttyRichCell {
+    GhosttyRichCell {
+        ch: ' ',
+        grapheme: GhosttyGrapheme::default(),
+        wide: GhosttyCellWide::Narrow,
+        fg: Rgba::rgb(0.85, 0.85, 0.85),
+        bg: None,
+        bold: false,
+        inverse: false,
+        selected: false,
     }
 }
 
@@ -4501,6 +4842,148 @@ mod tests {
         assert_eq!(c.fg, Rgba::from_srgb8(0x12, 0x34, 0x56));
         assert_eq!(c.bg, Some(Rgba::from_srgb8(0xAA, 0xBB, 0xCC)));
         assert!(!c.inverse);
+    }
+
+    #[test]
+    fn rich_frame_extracts_full_grapheme_clusters_and_wide_physical_cells() {
+        let mut term = GhosttyTerminal::new(8, 3).unwrap();
+        term.feed("e\u{301}\x1b[48;2;17;34;51m界".as_bytes());
+        let (frame, background) = term.frame_rich_with_background().unwrap();
+        assert_eq!(background, Rgba::from_hex(0x080C14));
+        assert_eq!((frame.cols, frame.rows), (8, 3));
+        assert_eq!(frame.cells.len(), 8 * 3);
+
+        let combined = frame.cell(0, 0).unwrap();
+        assert_eq!(combined.ch, 'e');
+        assert_eq!(
+            combined.grapheme.codepoints().collect::<Vec<_>>(),
+            vec!['e' as u32, 0x301]
+        );
+        assert_eq!(combined.wide, GhosttyCellWide::Narrow);
+        assert_eq!(combined.bg, None);
+
+        let expected_bg = Rgba::from_srgb8(17, 34, 51);
+        let lead = frame.cell(1, 0).unwrap();
+        assert_eq!(lead.ch, '界');
+        assert_eq!(lead.grapheme.codepoints().collect::<Vec<_>>(), vec![0x754c]);
+        assert_eq!(lead.wide, GhosttyCellWide::Wide);
+        assert_eq!(lead.bg, Some(expected_bg));
+
+        let tail = frame.cell(2, 0).unwrap();
+        assert_eq!(tail.ch, ' ');
+        assert!(tail.grapheme.is_empty());
+        assert_eq!(tail.wide, GhosttyCellWide::SpacerTail);
+        assert_eq!(
+            tail.bg,
+            Some(expected_bg),
+            "spacer tails keep their physical cell fill"
+        );
+
+        let blank = frame.cell(3, 0).unwrap();
+        assert_eq!(blank.ch, ' ');
+        assert!(blank.grapheme.is_empty());
+        assert_eq!(blank.wide, GhosttyCellWide::Narrow);
+        assert_eq!(blank.bg, None);
+
+        // The legacy frame API remains available and unchanged.
+        let legacy = term.frame().unwrap();
+        assert_eq!(legacy.cell(0, 0).unwrap().ch, 'e');
+    }
+
+    #[test]
+    fn rich_frame_classifies_soft_wrap_spacer_head_and_wide_tail() {
+        // Width 4: "abc界" puts a spacer-head at row 0 col 3 and the wide
+        // glyph at row 1 cols 0-1.
+        let mut term = GhosttyTerminal::new(4, 4).unwrap();
+        term.feed("abc界".as_bytes());
+        let frame = term.frame_rich_with_background().unwrap().0;
+
+        let head = frame.cell(3, 0).unwrap();
+        assert_eq!(head.ch, ' ');
+        assert!(head.grapheme.is_empty());
+        assert_eq!(head.wide, GhosttyCellWide::SpacerHead);
+
+        let lead = frame.cell(0, 1).unwrap();
+        assert_eq!(lead.ch, '界');
+        assert_eq!(lead.grapheme.codepoints().collect::<Vec<_>>(), vec![0x754c]);
+        assert_eq!(lead.wide, GhosttyCellWide::Wide);
+
+        let tail = frame.cell(1, 1).unwrap();
+        assert_eq!(tail.ch, ' ');
+        assert!(tail.grapheme.is_empty());
+        assert_eq!(tail.wide, GhosttyCellWide::SpacerTail);
+
+        let blank = frame.cell(2, 1).unwrap();
+        assert!(blank.grapheme.is_empty());
+        assert_eq!(blank.wide, GhosttyCellWide::Narrow);
+    }
+
+    #[test]
+    fn rich_frame_grapheme_limit_exceeded_fails_closed_and_recovers() {
+        let mut term = GhosttyTerminal::new(4, 2).unwrap();
+        term.feed(b"abc");
+        let limit = zet_gpu::renderer::MAX_GHOSTTY_GRAPHEME_CODEPOINTS;
+        term.fail_next_rich_grapheme_out_of_space();
+        assert_eq!(
+            term.frame_rich_with_background().unwrap_err(),
+            GhosttyError::LimitExceeded {
+                op: "ghostty_render_state_row_cells_get(graphemes_buf)",
+                needed: limit + 1,
+                limit,
+            }
+        );
+        let frame = term.frame_rich_with_background().unwrap().0;
+        assert_eq!(frame.cell(0, 0).unwrap().ch, 'a');
+        assert_eq!(frame.cell(1, 0).unwrap().ch, 'b');
+    }
+
+    #[test]
+    fn rich_frame_preserves_s2c7_resolved_colors_inverse_and_selection_contract() {
+        let mut term = terminal();
+        term.feed(b"\x1b[7;38;2;18;52;86;48;2;101;67;33mX\x1b[0mQ");
+        let (frame, background) = term.frame_rich_with_background().unwrap();
+        assert_eq!(background, Rgba::from_hex(0x080C14));
+        let inverse = frame.cell(0, 0).unwrap();
+        assert_eq!(inverse.ch, 'X');
+        assert_eq!(inverse.fg, Rgba::from_srgb8(0x12, 0x34, 0x56));
+        assert_eq!(inverse.bg, Some(Rgba::from_srgb8(0x65, 0x43, 0x21)));
+        assert!(inverse.inverse);
+        assert!(!inverse.selected);
+        let normal = frame.cell(1, 0).unwrap();
+        assert_eq!(normal.ch, 'Q');
+        assert_eq!(normal.fg, Rgba::rgb(0.85, 0.85, 0.85));
+        assert_eq!(normal.bg, None);
+        assert!(!normal.inverse);
+
+        term.select_all().unwrap();
+        let selected_frame = term.frame_rich_with_background().unwrap().0;
+        let selected = selected_frame.cell(0, 0).unwrap();
+        assert!(selected.selected);
+        assert_eq!(selected.fg, Rgba::WHITE);
+        assert_eq!(selected.bg, Some(Rgba::from_hex(0x0E2333)));
+        assert!(
+            !selected.inverse,
+            "native selection is never composed as SGR inverse"
+        );
+    }
+
+    #[test]
+    fn rich_frame_cell_count_is_bounded_before_allocation() {
+        assert_eq!(rich_frame_cell_count(10, 20).unwrap(), 200);
+        assert_eq!(
+            rich_frame_cell_count(0, 20).unwrap_err(),
+            GhosttyError::InvalidFrame { cols: 0, rows: 20 }
+        );
+        let limit = zet_gpu::renderer::MAX_RENDERABLE_VIEWPORT_CELLS;
+        assert_eq!(
+            rich_frame_cell_count(1000, 1001).unwrap_err(),
+            GhosttyError::LimitExceeded {
+                op: "rich Ghostty frame",
+                needed: 1_001_000,
+                limit,
+            }
+        );
+        assert_eq!(rich_frame_cell_count(1000, 1000).unwrap(), limit);
     }
 
     #[test]

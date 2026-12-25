@@ -31,7 +31,7 @@
 //! An explicit `ghostty` request that cannot be honoured is an error. It is
 //! never silently demoted to `zet-term`.
 
-use zet_gpu::renderer::GhosttyFrame;
+use zet_gpu::renderer::{GhosttyFrame, GhosttyRichFrame};
 use zet_term::Terminal;
 
 #[cfg(feature = "ghostty-vt")]
@@ -459,6 +459,22 @@ impl TerminalEngine {
                 .map_err(|e: GhosttyError| EngineError::Runtime(e.to_string())),
         }
     }
+
+    /// Physical-cell rich frame with full grapheme clusters and wide tags.
+    /// `zet-term` has no second surface and returns `None`; only the
+    /// experimental Ghostty engine supplies this snapshot.
+    pub fn frame_rich_with_background(
+        &mut self,
+    ) -> Result<Option<(GhosttyRichFrame, zet_gpu::quad::Rgba)>, EngineError> {
+        match self {
+            TerminalEngine::ZetTerm => Ok(None),
+            #[cfg(feature = "ghostty-vt")]
+            TerminalEngine::Ghostty(ghostty) => ghostty
+                .frame_rich_with_background()
+                .map(Some)
+                .map_err(|e: GhosttyError| EngineError::Runtime(e.to_string())),
+        }
+    }
 }
 
 /// S2C4 adapter-only search forwarding. The window keeps its Ghostty-mode
@@ -654,6 +670,34 @@ mod tests {
         assert!(!engine.is_ghostty());
         assert!(engine.frame().unwrap().is_none());
         assert!(engine.resize(120, 40).is_ok());
+    }
+
+    /// The rich frame path is Ghostty-only; zet-term keeps its own grid path.
+    #[test]
+    fn rich_frame_engine_method_keeps_default_boundary_and_exposes_clusters() {
+        let mut legacy = TerminalEngine::init(EngineKind::ZetTerm).unwrap();
+        assert!(legacy.frame_rich_with_background().unwrap().is_none());
+        #[cfg(feature = "ghostty-vt")]
+        {
+            let mut engine = init_ghostty_with(|| GhosttyTerminal::new(6, 2)).unwrap();
+            let mut observer = Terminal::new(6, 2);
+            engine.feed("e\u{301}界".as_bytes(), &mut observer).unwrap();
+            let (frame, background) = engine
+                .frame_rich_with_background()
+                .unwrap()
+                .expect("Ghostty rich frame");
+            assert_eq!(background, zet_gpu::quad::Rgba::from_hex(0x080C14));
+            let combined = frame.cell(0, 0).unwrap();
+            assert_eq!(
+                combined.grapheme.codepoints().collect::<Vec<_>>(),
+                vec!['e' as u32, 0x301]
+            );
+            let lead = frame.cell(1, 0).unwrap();
+            assert_eq!(lead.wide, crate::ghostty::GhosttyCellWide::Wide);
+            assert_eq!(lead.ch, '界');
+            let tail = frame.cell(2, 0).unwrap();
+            assert_eq!(tail.wide, crate::ghostty::GhosttyCellWide::SpacerTail);
+        }
     }
 
     /// A Ghostty engine that fails to start must surface the failure. The
