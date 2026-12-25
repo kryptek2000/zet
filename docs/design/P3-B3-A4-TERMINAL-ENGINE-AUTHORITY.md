@@ -379,6 +379,26 @@ There is still no default Ghostty dependency and no default engine switch.
   clipped and never depends on observer cells. The frame/overlay caps reject
   oversized or overflowing inputs before iteration.
 
+## Renderer/theme background baseline (S2C6)
+
+`zet_gpu::theme::TERMINAL_BACKGROUND_SRGB` is the single ZET terminal
+background authority (`#080C14` in sRGB bytes). Ghostty initialization sets
+only that default background and deliberately leaves the default foreground
+unset, preserving the pinned OSC 10 no-value and OSC 110 reset behavior.
+
+For the experimental renderer path, `frame_with_background` updates Ghostty's
+render state, reads `GhosttyTerminalData::COLOR_BACKGROUND` from the terminal,
+and converts the returned sRGB bytes to linear light with the shared theme LUT.
+OSC 11 overrides and OSC 111 resets are reflected by the next frame snapshot.
+The legacy `frame()` API remains independent of this new background getter; the
+window's background-aware path fails closed and clears frame/background if its
+getter fails, with no observer fallback.
+
+This establishes the default/OSC 11 background baseline only. It does not
+establish global reverse-color parity, resolved per-cell/palette colors,
+Unicode/grapheme width, font attributes, cursor shape/blink, or render
+performance; those remain separate renderer/theme slices and evidence gates.
+
 ## Building the experimental engine
 
 There is **no default Ghostty dependency and no default library path**.

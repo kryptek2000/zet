@@ -222,15 +222,12 @@ const SEARCH_CUR_RGBA: Rgba = Rgba {
     b: 0.08,
     a: 1.0,
 };
-/// Default Ghostty frame background and the selection tint already used by
-/// the Ghostty cell adapter. The renderer only consumes the engine-neutral
-/// `selected` marker; it never sees FFI state.
-const GHOSTTY_DEFAULT_BG: Rgba = Rgba {
-    r: 0.05,
-    g: 0.05,
-    b: 0.08,
-    a: 1.0,
-};
+/// Default Ghostty frame background: the ZET terminal theme surface (#080C14)
+/// decoded from sRGB bytes to linear light. Ghostty frames may carry a
+/// current OSC 11 background override through the additive background-
+/// parameterized draw path; this remains the fallback for callers that do not
+/// supply one. The renderer never sees FFI state.
+pub const GHOSTTY_DEFAULT_BG: Rgba = APERTURE_INSTRUMENT.terminal;
 const GHOSTTY_SELECTION_BG: Rgba = Rgba::from_hex(0x0E2333);
 const GHOSTTY_CURSOR_RGBA: Rgba = Rgba {
     r: 0.8,
@@ -424,12 +421,13 @@ fn ghostty_cell_layers(
     cell: &GhosttyCell,
     cursor_here: bool,
     mark: Option<SearchMark>,
+    default_bg: Rgba,
 ) -> GhosttyCellLayers {
     let draw_glyph = cell.ch != ' ';
     if cursor_here {
         return GhosttyCellLayers {
             fill: Some(GHOSTTY_CURSOR_RGBA),
-            ink: GHOSTTY_DEFAULT_BG,
+            ink: default_bg,
             draw_glyph,
         };
     }
@@ -453,11 +451,7 @@ fn ghostty_cell_layers(
         };
     }
     let fill = if cell.inverse { Some(cell.fg) } else { cell.bg };
-    let ink = if cell.inverse {
-        GHOSTTY_DEFAULT_BG
-    } else {
-        cell.fg
-    };
+    let ink = if cell.inverse { default_bg } else { cell.fg };
     GhosttyCellLayers {
         fill,
         ink,
@@ -497,15 +491,28 @@ impl Renderer {
         vp: Viewport,
         search: Option<&ViewportSearchOverlay>,
     ) {
+        self.draw_ghostty_frame_with_search_and_background(frame, vp, search, GHOSTTY_DEFAULT_BG);
+    }
+
+    /// Compose one authoritative Ghostty frame using its current background
+    /// (for example an OSC 11 override) for viewport fill, cursor ink and
+    /// inverse-cell ink. Search and native-selection precedence, cursor
+    /// precedence and viewport/window clipping are unchanged.
+    pub fn draw_ghostty_frame_with_search_and_background(
+        &mut self,
+        frame: &GhosttyFrame,
+        vp: Viewport,
+        search: Option<&ViewportSearchOverlay>,
+        background: Rgba,
+    ) {
         self.quads.clear();
         self.ui_quads.clear();
         let (window_cols, window_rows) = self.window_cell_dimensions();
-        let Some(draw_vp) = clip_viewport_to_window(vp, window_cols, window_rows) else {
+        let Some((draw_vp, background_fill)) =
+            ghostty_background_fill_plan(vp, window_cols, window_rows, background)
+        else {
             return;
         };
-        if !viewport_fill_allowed(draw_vp.cols, draw_vp.rows) {
-            return;
-        }
         let (cw, ch) = self.cell_px();
         let plan = SearchOverlayPlan::new(search, draw_vp);
         // Background fill.
@@ -518,7 +525,7 @@ impl Renderer {
                     ch as f32,
                     (slot.x, slot.y),
                     self.atlas_size,
-                    GHOSTTY_DEFAULT_BG,
+                    background_fill,
                 ));
             }
         }
@@ -540,7 +547,7 @@ impl Renderer {
                 };
                 let cursor_here = cursor_visible && x == frame.cursor_x && y == frame.cursor_y;
                 let mark = plan.mark_at(y as u32, x as u32);
-                let layers = ghostty_cell_layers(cell, cursor_here, mark);
+                let layers = ghostty_cell_layers(cell, cursor_here, mark, background);
                 if let Some(fill) = layers.fill {
                     if let Some(slot) = self.bg_slot {
                         self.quads.extend(cell_quad(
@@ -2330,6 +2337,22 @@ pub fn viewport_fill_allowed(cols: u32, rows: u32) -> bool {
         .is_some_and(|area| area <= MAX_RENDERABLE_VIEWPORT_CELLS)
 }
 
+/// Pure plan for a Ghostty frame's viewport background fill: clip to the
+/// drawable window cell grid, reject empty/oversized cells, and carry the
+/// supplied current background through unchanged.
+fn ghostty_background_fill_plan(
+    vp: Viewport,
+    window_cols: u32,
+    window_rows: u32,
+    background: Rgba,
+) -> Option<(Viewport, Rgba)> {
+    let clipped = clip_viewport_to_window(vp, window_cols, window_rows)?;
+    if !viewport_fill_allowed(clipped.cols, clipped.rows) {
+        return None;
+    }
+    Some((clipped, background))
+}
+
 /// Pure geometry helper for `draw_fill`: every cell covered by `vp`,
 /// generated lazily and without an eager area-sized allocation.
 pub fn viewport_fill_iter(vp: Viewport) -> impl Iterator<Item = (u32, u32)> {
@@ -3096,6 +3119,11 @@ mod search_overlay_tests {
     }
 
     #[test]
+    fn default_background_is_the_theme_srgb_linear_color() {
+        assert_eq!(GHOSTTY_DEFAULT_BG, Rgba::from_hex(0x080C14));
+    }
+
+    #[test]
     fn search_overlay_plan_clips_spans_to_viewport_and_preserves_inclusive_edges() {
         let vp = Viewport {
             x: 24,
@@ -3235,21 +3263,21 @@ mod search_overlay_tests {
 
     #[test]
     fn cell_layers_keep_glyphs_cursor_and_selection_above_search() {
-        let default_bg = Rgba::rgb(0.05, 0.05, 0.08);
+        let default_bg = GHOSTTY_DEFAULT_BG;
         let fg = Rgba::rgb(0.85, 0.85, 0.85);
         let normal = cell('x', fg, None);
 
-        let matched = ghostty_cell_layers(&normal, false, Some(SearchMark::Match));
+        let matched = ghostty_cell_layers(&normal, false, Some(SearchMark::Match), default_bg);
         assert_eq!(matched.fill, Some(SEARCH_RGBA));
         assert_eq!(matched.ink, Rgba::WHITE);
         assert!(matched.draw_glyph, "search fill must not hide the glyph");
 
-        let current = ghostty_cell_layers(&normal, false, Some(SearchMark::Selected));
+        let current = ghostty_cell_layers(&normal, false, Some(SearchMark::Selected), default_bg);
         assert_eq!(current.fill, Some(SEARCH_CUR_RGBA));
         assert_eq!(current.ink, Rgba::WHITE);
         assert!(current.draw_glyph);
 
-        let cursored = ghostty_cell_layers(&normal, true, Some(SearchMark::Selected));
+        let cursored = ghostty_cell_layers(&normal, true, Some(SearchMark::Selected), default_bg);
         assert_eq!(cursored.fill, Some(Rgba::rgb(0.8, 0.8, 0.8)));
         assert_eq!(cursored.ink, default_bg);
         assert!(cursored.draw_glyph, "cursor must keep its cell readable");
@@ -3263,8 +3291,12 @@ mod search_overlay_tests {
             inverse: false,
             selected: true,
         };
-        let selected_layers =
-            ghostty_cell_layers(&selected_cell, false, Some(SearchMark::Selected));
+        let selected_layers = ghostty_cell_layers(
+            &selected_cell,
+            false,
+            Some(SearchMark::Selected),
+            default_bg,
+        );
         assert_eq!(selected_layers.fill, Some(selection_bg));
         assert_eq!(selected_layers.ink, Rgba::WHITE);
         assert!(
@@ -3277,8 +3309,12 @@ mod search_overlay_tests {
             bg: None,
             ..selected_cell
         };
-        let marker_layers =
-            ghostty_cell_layers(&selected_without_bg, false, Some(SearchMark::Match));
+        let marker_layers = ghostty_cell_layers(
+            &selected_without_bg,
+            false,
+            Some(SearchMark::Match),
+            default_bg,
+        );
         assert_eq!(marker_layers.fill, Some(Rgba::from_hex(0x0E2333)));
         assert_eq!(marker_layers.ink, Rgba::WHITE);
 
@@ -3290,13 +3326,133 @@ mod search_overlay_tests {
             inverse: true,
             selected: false,
         };
-        let inverse_layers = ghostty_cell_layers(&inverse, false, None);
+        let inverse_layers = ghostty_cell_layers(&inverse, false, None, default_bg);
         assert_eq!(inverse_layers.fill, Some(fg));
         assert_eq!(inverse_layers.ink, default_bg);
         assert!(inverse_layers.draw_glyph);
 
         let blank = cell(' ', fg, None);
-        assert!(!ghostty_cell_layers(&blank, false, Some(SearchMark::Match)).draw_glyph);
+        assert!(
+            !ghostty_cell_layers(&blank, false, Some(SearchMark::Match), default_bg).draw_glyph
+        );
+    }
+
+    #[test]
+    fn renderer_converts_ghostty_srgb8_background_bytes_to_linear_exactly() {
+        let expected = Rgba {
+            r: 0.00242822,
+            g: 0.00367651,
+            b: 0.00699541,
+            a: 1.0,
+        };
+        assert_eq!(Rgba::from_srgb8(0x08, 0x0c, 0x14), expected);
+        assert_eq!(GHOSTTY_DEFAULT_BG, expected);
+        assert_eq!(GHOSTTY_DEFAULT_BG, APERTURE_INSTRUMENT.terminal);
+        assert_eq!(GHOSTTY_DEFAULT_BG, Rgba::from_hex(0x080C14));
+        assert_ne!(GHOSTTY_DEFAULT_BG, Rgba::rgb(0.05, 0.05, 0.08));
+    }
+
+    #[test]
+    fn ghostty_background_fill_uses_supplied_background_and_preserves_clipping() {
+        let background = Rgba::from_hex(0x112233);
+        assert_ne!(background, GHOSTTY_DEFAULT_BG);
+        let vp = Viewport {
+            x: 24,
+            y: 3,
+            cols: 40,
+            rows: 20,
+        };
+        assert_eq!(
+            ghostty_background_fill_plan(vp, 80, 24, background),
+            Some((vp, background))
+        );
+        let clipped = ghostty_background_fill_plan(
+            Viewport {
+                x: 5,
+                y: 3,
+                cols: 20,
+                rows: 10,
+            },
+            10,
+            5,
+            background,
+        );
+        assert_eq!(
+            clipped,
+            Some((
+                Viewport {
+                    x: 5,
+                    y: 3,
+                    cols: 5,
+                    rows: 2,
+                },
+                background
+            ))
+        );
+        assert_eq!(ghostty_background_fill_plan(vp, 24, 24, background), None);
+        assert_eq!(
+            ghostty_background_fill_plan(
+                Viewport {
+                    x: 0,
+                    y: 0,
+                    cols: 0,
+                    rows: 4,
+                },
+                80,
+                24,
+                background
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn cell_layers_use_supplied_background_for_cursor_and_inverse_ink() {
+        let background_a = Rgba::from_hex(0x112233);
+        let background_b = Rgba::from_hex(0x445566);
+        let fg = Rgba::rgb(0.85, 0.85, 0.85);
+        let normal = cell('x', fg, None);
+        let inverse = GhosttyCell {
+            ch: 'v',
+            fg,
+            bg: None,
+            bold: false,
+            inverse: true,
+            selected: false,
+        };
+        for background in [background_a, background_b] {
+            let cursor = ghostty_cell_layers(&normal, true, None, background);
+            assert_eq!(cursor.fill, Some(Rgba::rgb(0.8, 0.8, 0.8)));
+            assert_eq!(cursor.ink, background);
+
+            let inverse_layers = ghostty_cell_layers(&inverse, false, None, background);
+            assert_eq!(inverse_layers.fill, Some(fg));
+            assert_eq!(inverse_layers.ink, background);
+
+            // Search and native selection keep precedence with any supplied
+            // frame background; only cursor/inverse default ink follows it.
+            let search = ghostty_cell_layers(&normal, false, Some(SearchMark::Match), background);
+            assert_eq!(search.fill, Some(SEARCH_RGBA));
+            assert_eq!(search.ink, Rgba::WHITE);
+
+            let selected = GhosttyCell {
+                ch: 'q',
+                fg: Rgba::WHITE,
+                bg: Some(GHOSTTY_SELECTION_BG),
+                bold: false,
+                inverse: false,
+                selected: true,
+            };
+            let selection =
+                ghostty_cell_layers(&selected, false, Some(SearchMark::Selected), background);
+            assert_eq!(selection.fill, Some(GHOSTTY_SELECTION_BG));
+            assert_eq!(selection.ink, Rgba::WHITE);
+
+            let cursored_selection =
+                ghostty_cell_layers(&selected, true, Some(SearchMark::Selected), background);
+            assert_eq!(cursored_selection.fill, Some(GHOSTTY_CURSOR_RGBA));
+            assert_eq!(cursored_selection.ink, background);
+        }
     }
 
     #[test]

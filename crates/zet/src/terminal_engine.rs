@@ -442,6 +442,23 @@ impl TerminalEngine {
                 .map_err(|e: GhosttyError| EngineError::Runtime(e.to_string())),
         }
     }
+
+    /// The authoritative frame together with its current default/override
+    /// background when the engine owns one. `zet-term` keeps its own theme
+    /// rendering and returns `None`; Ghostty returns the terminal background
+    /// decoded to linear light alongside the same frame snapshot.
+    pub fn frame_with_background(
+        &mut self,
+    ) -> Result<Option<(GhosttyFrame, zet_gpu::quad::Rgba)>, EngineError> {
+        match self {
+            TerminalEngine::ZetTerm => Ok(None),
+            #[cfg(feature = "ghostty-vt")]
+            TerminalEngine::Ghostty(ghostty) => ghostty
+                .frame_with_background()
+                .map(Some)
+                .map_err(|e: GhosttyError| EngineError::Runtime(e.to_string())),
+        }
+    }
 }
 
 /// S2C4 adapter-only search forwarding. The window keeps its Ghostty-mode

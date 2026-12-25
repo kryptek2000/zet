@@ -63,11 +63,14 @@ const ROW_CELL_RAW: i32 = 1;
 const ROW_CELL_STYLE: i32 = 2;
 // `GhosttyCellData::CODEPOINT = 1`.
 const CELL_CODEPOINT: i32 = 1;
-// `GhosttyTerminalOption`: USERDATA=1, WRITE_PTY=2, SELECTION=22.
+// `GhosttyTerminalOption`: USERDATA=1, COLOR_BACKGROUND=13, WRITE_PTY=2,
+// SELECTION=22.
 const TERMINAL_OPT_USERDATA: i32 = 1;
 const TERMINAL_OPT_WRITE_PTY: i32 = 2;
+const TERMINAL_OPT_COLOR_BACKGROUND: i32 = 13;
 const TERMINAL_OPT_SELECTION: i32 = 22;
-// `GhosttyTerminalData`: SELECTION=31.
+// `GhosttyTerminalData`: COLOR_BACKGROUND=19, SELECTION=31.
+const TERMINAL_DATA_COLOR_BACKGROUND: i32 = 19;
 const TERMINAL_DATA_SELECTION: i32 = 31;
 // `GhosttyPointTag`: VIEWPORT=1.
 const GHOSTTY_POINT_TAG_VIEWPORT: i32 = 1;
@@ -627,6 +630,13 @@ struct GhosttyColorRgb {
     r: u8,
     g: u8,
     b: u8,
+}
+
+/// The ZET terminal default background in Ghostty's sRGB byte format,
+/// derived from the single theme authority in `zet-gpu`.
+fn theme_background_rgb() -> GhosttyColorRgb {
+    let [r, g, b] = zet_gpu::theme::TERMINAL_BACKGROUND_SRGB;
+    GhosttyColorRgb { r, g, b }
 }
 
 #[repr(C)]
@@ -1553,6 +1563,8 @@ pub struct GhosttyTerminal {
     fail_formatter_format: std::cell::Cell<bool>,
     #[cfg(test)]
     formatter_format_calls: std::cell::Cell<usize>,
+    #[cfg(test)]
+    fail_terminal_background: std::cell::Cell<bool>,
 }
 
 impl GhosttyTerminal {
@@ -1616,10 +1628,13 @@ impl GhosttyTerminal {
                 fail_formatter_format: std::cell::Cell::new(false),
                 #[cfg(test)]
                 formatter_format_calls: std::cell::Cell::new(0),
+                #[cfg(test)]
+                fail_terminal_background: std::cell::Cell::new(false),
             };
             // Responses are only truthful if the callback is installed before
             // the first byte arrives; a failure here fails construction.
             this.install_reply_callback()?;
+            this.configure_default_background()?;
             // Key encoder is configured from terminal state before each encode.
             let mut encoder: GhosttyKeyEncoderHandle = std::ptr::null_mut();
             check_result(
@@ -1659,6 +1674,22 @@ impl GhosttyTerminal {
             this.selection_release_event = new_selection_gesture_event(SELECTION_EVENT_RELEASE)?;
             Ok(this)
         }
+    }
+
+    /// Register ZET's single terminal-background authority with Ghostty.
+    /// Leave the default foreground unset: the pinned terminal's OSC 10/110
+    /// no-value semantics are part of the compatibility contract. A failure
+    /// fails construction cleanly (the partially built value is dropped).
+    unsafe fn configure_default_background(&mut self) -> Result<(), GhosttyError> {
+        let rgb = theme_background_rgb();
+        check_result(
+            "ghostty_terminal_set(color_background)",
+            ghostty_terminal_set(
+                self.term,
+                TERMINAL_OPT_COLOR_BACKGROUND,
+                &rgb as *const GhosttyColorRgb as *const c_void,
+            ),
+        )
     }
 
     /// Register the write-PTY callback and its userdata.
@@ -2836,6 +2867,12 @@ impl GhosttyTerminal {
         self.fail_formatter_format.set(true);
     }
 
+    /// Test seam: fail the next terminal-background color read.
+    #[cfg(test)]
+    pub(crate) fn fail_next_terminal_background(&self) {
+        self.fail_terminal_background.set(true);
+    }
+
     /// Test seam: how many formatter format-buffer FFI calls were made.
     #[cfg(test)]
     pub(crate) fn formatter_format_calls(&self) -> usize {
@@ -3327,11 +3364,36 @@ impl GhosttyTerminal {
     }
 
     pub fn frame(&mut self) -> Result<GhosttyFrame, GhosttyError> {
+        self.frame_internal(None)
+    }
+
+    /// Update the render state and return the frame together with its current
+    /// terminal background, decoded from Ghostty's sRGB bytes to linear
+    /// light. OSC 11 overrides and OSC 111 resets are reflected by the next
+    /// snapshot; the configured default is ZET's `#080C14`.
+    pub fn frame_with_background(&mut self) -> Result<(GhosttyFrame, Rgba), GhosttyError> {
+        let theme_background = theme_background_rgb();
+        let mut background =
+            Rgba::from_srgb8(theme_background.r, theme_background.g, theme_background.b);
+        let frame = self.frame_internal(Some(&mut background))?;
+        Ok((frame, background))
+    }
+
+    /// Build a frame, optionally copying the terminal's current background.
+    /// The legacy `frame()` path deliberately skips that additional getter.
+    fn frame_internal(
+        &mut self,
+        background_out: Option<&mut Rgba>,
+    ) -> Result<GhosttyFrame, GhosttyError> {
         unsafe {
             check_result(
                 "ghostty_render_state_update",
                 ghostty_render_state_update(self.render_state, self.term),
             )?;
+            if let Some(background_out) = background_out {
+                let background = self.terminal_background()?;
+                *background_out = Rgba::from_srgb8(background.r, background.g, background.b);
+            }
 
             let mut cols: u16 = 0;
             check_result(
@@ -3409,6 +3471,29 @@ impl GhosttyTerminal {
                 cursor_visible,
             })
         }
+    }
+
+    /// Read the current terminal background directly. Unlike the render-state
+    /// color snapshot, this does not require configuring a default foreground,
+    /// so OSC 10/110 retain their pinned no-value semantics.
+    fn terminal_background(&self) -> Result<GhosttyColorRgb, GhosttyError> {
+        #[cfg(test)]
+        if self.fail_terminal_background.replace(false) {
+            return Err(GhosttyError::Result {
+                op: "ghostty_terminal_get(color_background)",
+                code: -2,
+            });
+        }
+        let mut background = GhosttyColorRgb { r: 0, g: 0, b: 0 };
+        let result = unsafe {
+            ghostty_terminal_get(
+                self.term,
+                TERMINAL_DATA_COLOR_BACKGROUND,
+                &mut background as *mut GhosttyColorRgb as *mut c_void,
+            )
+        };
+        check_result("ghostty_terminal_get(color_background)", result)?;
+        Ok(background)
     }
 
     /// Populate `frame_cells` from the render state's row cursor.
@@ -4055,6 +4140,128 @@ mod tests {
         let second = term.take_replies();
         assert!(!second.is_empty(), "no cursor position reply");
         assert!(second.last().unwrap().ends_with(b"R"), "{second:?}");
+    }
+
+    /// With only a background default configured, an OSC 10 query must keep
+    /// the pinned terminal's existing no-value/no-reply behavior.
+    #[test]
+    fn default_foreground_query_without_config_remains_unanswered() {
+        let mut term = terminal();
+        term.feed(b"\x1b]10;?\x1b\\");
+        assert!(term.take_replies().is_empty());
+    }
+
+    /// Resetting an unset foreground must not turn it into an explicit white
+    /// default that subsequent OSC 10 queries report.
+    #[test]
+    fn osc110_reset_keeps_unset_foreground_unreported() {
+        let mut term = terminal();
+        term.feed(b"\x1b]110\x1b\\");
+        assert!(term.take_replies().is_empty());
+        term.feed(b"\x1b]10;?\x1b\\");
+        assert!(term.take_replies().is_empty());
+    }
+
+    /// The configured terminal default background is ZET's #080C14 theme
+    /// color and Ghostty can report it through the pinned color query protocol.
+    #[test]
+    fn configured_default_background_is_reported_by_color_query() {
+        let mut term = terminal();
+        term.feed(b"\x1b]11;?\x1b\\");
+        assert_eq!(
+            term.take_replies(),
+            vec![b"\x1b]11;rgb:0808/0c0c/1414\x1b\\".to_vec()]
+        );
+    }
+
+    #[test]
+    fn initial_frame_background_is_the_configured_theme_color() {
+        let mut term = terminal();
+        let (frame, background) = term.frame_with_background().unwrap();
+        assert_eq!((frame.cols, frame.rows), (80, 24));
+        assert_eq!(background, Rgba::from_hex(0x080C14));
+        assert_eq!(background, Rgba::from_srgb8(0x08, 0x0C, 0x14));
+        // The pre-existing signature stays available and still renders.
+        let legacy = term.frame().unwrap();
+        assert_eq!((legacy.cols, legacy.rows), (80, 24));
+    }
+
+    #[test]
+    fn osc11_current_background_updates_snapshots_and_osc111_restores_default() {
+        let mut term = terminal();
+        assert_eq!(
+            term.frame_with_background().unwrap().1,
+            Rgba::from_hex(0x080C14)
+        );
+
+        term.feed(b"\x1b]11;rgb:11/22/33\x1b\\");
+        assert_eq!(
+            term.frame_with_background().unwrap().1,
+            Rgba::from_hex(0x112233)
+        );
+
+        term.feed(b"\x1b]11;rgb:aa/bb/cc\x07");
+        assert_eq!(
+            term.frame_with_background().unwrap().1,
+            Rgba::from_hex(0xAABBCC)
+        );
+
+        term.feed(b"\x1b]111\x1b\\");
+        assert_eq!(
+            term.frame_with_background().unwrap().1,
+            Rgba::from_hex(0x080C14)
+        );
+    }
+
+    #[test]
+    fn background_query_response_tracks_override_and_reset() {
+        let mut term = terminal();
+        term.feed(b"\x1b]11;rgb:12/34/56\x1b\\");
+        let _ = term.take_replies();
+        term.feed(b"\x1b]11;?\x1b\\");
+        assert_eq!(
+            term.take_replies(),
+            vec![b"\x1b]11;rgb:1212/3434/5656\x1b\\".to_vec()]
+        );
+        term.feed(b"\x1b]111\x1b\\");
+        let _ = term.take_replies();
+        term.feed(b"\x1b]11;?\x1b\\");
+        assert_eq!(
+            term.take_replies(),
+            vec![b"\x1b]11;rgb:0808/0c0c/1414\x1b\\".to_vec()]
+        );
+    }
+
+    #[test]
+    fn legacy_frame_does_not_depend_on_background_query() {
+        let mut term = terminal();
+        term.fail_next_terminal_background();
+        let frame = term.frame().unwrap();
+        assert_eq!((frame.cols, frame.rows), (80, 24));
+        assert_eq!(
+            term.frame_with_background().unwrap_err(),
+            GhosttyError::Result {
+                op: "ghostty_terminal_get(color_background)",
+                code: -2,
+            }
+        );
+    }
+
+    #[test]
+    fn terminal_background_query_failure_is_an_error_and_recovers() {
+        let mut term = terminal();
+        term.fail_next_terminal_background();
+        assert_eq!(
+            term.frame_with_background().unwrap_err(),
+            GhosttyError::Result {
+                op: "ghostty_terminal_get(color_background)",
+                code: -2,
+            }
+        );
+        let (frame, background) = term.frame_with_background().unwrap();
+        assert_eq!((frame.cols, frame.rows), (80, 24));
+        assert_eq!(background, Rgba::from_hex(0x080C14));
+        drop(term);
     }
 
     /// No reply is invented for ordinary output.

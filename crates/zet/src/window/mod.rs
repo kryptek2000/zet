@@ -111,6 +111,8 @@ struct Tab {
     engine: TerminalEngine,
     #[cfg(feature = "ghostty-vt")]
     ghostty_frame: Option<zet_gpu::renderer::GhosttyFrame>,
+    #[cfg(feature = "ghostty-vt")]
+    ghostty_background: Option<zet_gpu::quad::Rgba>,
 }
 
 /// Scrollback find state (per tab): the query, absolute-row matches,
@@ -300,6 +302,8 @@ impl Tab {
             engine,
             #[cfg(feature = "ghostty-vt")]
             ghostty_frame: None,
+            #[cfg(feature = "ghostty-vt")]
+            ghostty_background: None,
         })
     }
 }
@@ -985,19 +989,21 @@ impl App {
         // clears the frame so stale pixels are never presented; there is no
         // legacy fallback.
         if self.engine_error.is_none() {
-            let (frame, frame_error) = {
+            let (frame, background, frame_error) = {
                 let tab = &mut self.tabs[i];
-                match tab.engine.frame() {
-                    Ok(frame) => (frame, None),
-                    Err(e) => (None, Some(e.to_string())),
+                match tab.engine.frame_with_background() {
+                    Ok(Some((frame, background))) => (Some(frame), Some(background), None),
+                    Ok(None) => (None, None, None),
+                    Err(e) => (None, None, Some(e.to_string())),
                 }
             };
             #[cfg(feature = "ghostty-vt")]
             {
                 self.tabs[i].ghostty_frame = frame;
+                self.tabs[i].ghostty_background = background;
             }
             #[cfg(not(feature = "ghostty-vt"))]
-            let _ = frame;
+            let _ = (frame, background);
             if let Some(err) = frame_error {
                 self.engine_error.get_or_insert(err);
             }
@@ -7481,14 +7487,16 @@ impl App {
         if self.engine_error.is_some() {
             return;
         }
-        let (frame, frame_error) = {
+        let (frame, background, frame_error) = {
             let tab = &mut self.tabs[self.active];
-            match tab.engine.frame() {
-                Ok(frame) => (frame, None),
-                Err(e) => (None, Some(e.to_string())),
+            match tab.engine.frame_with_background() {
+                Ok(Some((frame, background))) => (Some(frame), Some(background), None),
+                Ok(None) => (None, None, None),
+                Err(e) => (None, None, Some(e.to_string())),
             }
         };
         self.tabs[self.active].ghostty_frame = frame;
+        self.tabs[self.active].ghostty_background = background;
         if let Some(err) = frame_error {
             self.engine_error.get_or_insert(err);
         }
@@ -8202,11 +8210,17 @@ impl ApplicationHandler for App {
                         #[cfg(feature = "ghostty-vt")]
                         if self.tabs[self.active].engine.is_ghostty() {
                             match &self.tabs[self.active].ghostty_frame {
-                                Some(frame) => r.draw_ghostty_frame_with_search(
-                                    frame,
-                                    gpu_vp,
-                                    ghostty_search_overlay.as_ref(),
-                                ),
+                                Some(frame) => {
+                                    let background = self.tabs[self.active]
+                                        .ghostty_background
+                                        .unwrap_or(zet_gpu::renderer::GHOSTTY_DEFAULT_BG);
+                                    r.draw_ghostty_frame_with_search_and_background(
+                                        frame,
+                                        gpu_vp,
+                                        ghostty_search_overlay.as_ref(),
+                                        background,
+                                    );
+                                }
                                 None => r.draw_fill(gpu_vp, zet_gpu::renderer::RAIL_BG),
                             }
                         } else {
@@ -8746,6 +8760,8 @@ mod layout_fit_tests {
             engine: super::TerminalEngine::ZetTerm,
             #[cfg(feature = "ghostty-vt")]
             ghostty_frame: None,
+            #[cfg(feature = "ghostty-vt")]
+            ghostty_background: None,
         }
     }
 
@@ -13124,6 +13140,41 @@ mod layout_fit_tests {
 
     #[cfg(feature = "ghostty-vt")]
     #[test]
+    fn ghostty_frame_background_tracks_osc11_and_clears_on_frame_error() {
+        let (mut app, _tx) = s2c5_ghostty_search_app(80, 24, b"alpha");
+        app.pump_tab(0);
+        assert_eq!(
+            app.tabs[0].ghostty_background,
+            Some(zet_gpu::quad::Rgba::from_hex(0x080C14))
+        );
+
+        s2c5_with_ghostty(&mut app, |ghostty| {
+            ghostty.feed(b"\x1b]11;rgb:11/22/33\x1b\\");
+        });
+        app.pump_tab(0);
+        assert_eq!(
+            app.tabs[0].ghostty_background,
+            Some(zet_gpu::quad::Rgba::from_hex(0x112233))
+        );
+
+        s2c5_with_ghostty(&mut app, |ghostty| {
+            ghostty.feed(b"\x1b]111\x1b\\");
+        });
+        app.pump_tab(0);
+        assert_eq!(
+            app.tabs[0].ghostty_background,
+            Some(zet_gpu::quad::Rgba::from_hex(0x080C14))
+        );
+
+        s2c5_with_ghostty(&mut app, |ghostty| ghostty.fail_next_terminal_background());
+        app.pump_tab(0);
+        assert!(app.engine_error.is_some());
+        assert!(app.tabs[0].ghostty_frame.is_none());
+        assert!(app.tabs[0].ghostty_background.is_none());
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
     fn s2c5_ghostty_query_limit_is_utf8_bytes_and_rejects_before_ffi() {
         let (mut app, _tx) = s2c5_ghostty_search_app(80, 24, b"alpha");
         let ctrl_shift =
@@ -14908,6 +14959,8 @@ mod p2b_signature_tests {
             engine: super::TerminalEngine::ZetTerm,
             #[cfg(feature = "ghostty-vt")]
             ghostty_frame: None,
+            #[cfg(feature = "ghostty-vt")]
+            ghostty_background: None,
         }
     }
 
@@ -15091,6 +15144,8 @@ mod p4a3_r3_acceptance {
             engine: super::TerminalEngine::ZetTerm,
             #[cfg(feature = "ghostty-vt")]
             ghostty_frame: None,
+            #[cfg(feature = "ghostty-vt")]
+            ghostty_background: None,
         }
     }
 
