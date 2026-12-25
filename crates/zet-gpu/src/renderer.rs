@@ -9,6 +9,9 @@ use std::sync::Arc;
 use winit::window::Window;
 
 use crate::atlas::{Atlas, Slot};
+use crate::perf::{
+    account_if_enabled, acquisition_outcome, enabled_instant, lookup_cached, CacheKind, PerfAccount,
+};
 use crate::presentation::UiTextStyle;
 use crate::quad::{cell_quad, solid_rect_px, solid_triangle_px, textured_rect_px, Rgba, Vertex};
 use crate::text::Shaper;
@@ -1026,6 +1029,7 @@ pub struct Renderer {
     ui_atlas_size: (u32, u32),
     ui_atlas: UiAtlasState,
     ui_quads: Vec<Vertex>,
+    perf: Option<PerfAccount>,
 }
 
 impl Renderer {
@@ -1272,6 +1276,7 @@ impl Renderer {
             ui_atlas_size: (UI_ATLAS_WIDTH, UI_ATLAS_HEIGHT),
             ui_atlas: UiAtlasState::new(UI_ATLAS_WIDTH, UI_ATLAS_HEIGHT),
             ui_quads: Vec::new(),
+            perf: None,
         };
         renderer.write_uniform(size.width.max(1), size.height.max(1));
         // Reserve the first atlas slot as a solid-white texel for bg fills.
@@ -1300,6 +1305,25 @@ impl Renderer {
         (self.cell_w as u32, self.cell_h as u32)
     }
 
+    /// Opt in to fixed-size ZET_PERF rendering-efficiency accounting. The
+    /// disabled state leaves `perf` as `None`: no counters, clock reads,
+    /// allocations, or logging happen in the existing draw/render path.
+    pub fn set_perf_enabled(&mut self, enabled: bool) {
+        self.perf = account_if_enabled(enabled);
+    }
+
+    pub fn note_needs_draw_request(&mut self) {
+        if let Some(perf) = self.perf.as_mut() {
+            perf.record_needs_draw_request();
+        }
+    }
+
+    pub fn note_heartbeat_only_request(&mut self) {
+        if let Some(perf) = self.perf.as_mut() {
+            perf.record_heartbeat_only_request();
+        }
+    }
+
     /// Configured default terminal colors as 8-bit RGB triples.
     pub fn default_colors(&self) -> ((u8, u8, u8), (u8, u8, u8)) {
         (
@@ -1313,7 +1337,12 @@ impl Renderer {
     }
 
     fn slot_for(&mut self, c: char) -> Option<Slot> {
-        if let Some(&slot) = self.slots.get(&c) {
+        if let Some(slot) = lookup_cached(
+            &self.slots,
+            &c,
+            self.perf.as_mut(),
+            CacheKind::TerminalGlyphSlot,
+        ) {
             return Some(slot);
         }
         let cov = self.coverage.entry(c).or_insert_with(|| {
@@ -1331,6 +1360,9 @@ impl Renderer {
             Some(s) => s,
             None => {
                 // Atlas full: reset and start over (LRU is a follow-up).
+                if let Some(perf) = &mut self.perf {
+                    perf.record_terminal_atlas_reset();
+                }
                 self.atlas_alloc = Atlas::new(
                     ATLAS_COLS,
                     ATLAS_ROWS,
@@ -1349,7 +1381,7 @@ impl Renderer {
         Some(slot)
     }
 
-    fn write_slot(&self, slot: &Slot, rgba: &[u8], cw: u32, ch: u32) {
+    fn write_slot(&mut self, slot: &Slot, rgba: &[u8], cw: u32, ch: u32) {
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.atlas_tex,
@@ -1373,9 +1405,12 @@ impl Renderer {
                 depth_or_array_layers: 1,
             },
         );
+        if let Some(perf) = &mut self.perf {
+            perf.record_terminal_texture_payload(rgba);
+        }
     }
 
-    fn write_ui_glyph(&self, slot: Slot, raster: &crate::text::UiGlyphRaster) {
+    fn write_ui_glyph(&mut self, slot: Slot, raster: &crate::text::UiGlyphRaster) {
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.ui_atlas_tex,
@@ -1399,6 +1434,9 @@ impl Renderer {
                 depth_or_array_layers: 1,
             },
         );
+        if let Some(perf) = &mut self.perf {
+            perf.record_ui_texture_payload(&raster.pixels);
+        }
     }
 
     fn ui_glyph(&mut self, character: char, style: UiTextStyle) -> UiGlyph {
@@ -1409,7 +1447,12 @@ impl Renderer {
             weight: style.weight,
             family: style.family,
         };
-        if let Some(&glyph) = self.ui_atlas.glyphs.get(&key) {
+        if let Some(glyph) = lookup_cached(
+            &self.ui_atlas.glyphs,
+            &key,
+            self.perf.as_mut(),
+            CacheKind::UiScalar,
+        ) {
             return glyph;
         }
 
@@ -1441,7 +1484,12 @@ impl Renderer {
             weight: style.weight,
             family: style.family,
         };
-        if let Some(&glyph) = self.ui_atlas.clusters.get(&key) {
+        if let Some(glyph) = lookup_cached(
+            &self.ui_atlas.clusters,
+            &key,
+            self.perf.as_mut(),
+            CacheKind::UiCluster,
+        ) {
             return glyph;
         }
 
@@ -2592,8 +2640,23 @@ impl Renderer {
     }
 
     pub fn render(&mut self) {
+        self.render_inner();
+        if let Some(now) = enabled_instant(self.perf.is_some(), std::time::Instant::now) {
+            if let Some(perf) = self.perf.as_mut() {
+                if let Some(window) = perf.finish_redraw(now) {
+                    eprintln!("{}", window.format());
+                }
+            }
+        }
+    }
+
+    fn render_inner(&mut self) {
         use wgpu::CurrentSurfaceTexture as Cst;
-        let frame = match self.surface.get_current_texture() {
+        let result = self.surface.get_current_texture();
+        if let Some(perf) = self.perf.as_mut() {
+            perf.record_acquisition(acquisition_outcome(&result));
+        }
+        let frame = match result {
             Cst::Success(frame) | Cst::Suboptimal(frame) => frame,
             Cst::Outdated | Cst::Lost => {
                 self.surface.configure(&self.device, &self.config);
@@ -2623,6 +2686,9 @@ impl Renderer {
                 (terminal_vertices * 32) as u64,
                 bytemuck::cast_slice(&self.ui_quads),
             );
+        }
+        if let Some(perf) = self.perf.as_mut() {
+            perf.record_vertex_uploads(terminal_vertices, ui_vertices);
         }
         let mut encoder = self
             .device
@@ -2661,6 +2727,11 @@ impl Renderer {
             }
         }
         self.queue.submit(Some(encoder.finish()));
+        if let Some(now) = enabled_instant(self.perf.is_some(), std::time::Instant::now) {
+            if let Some(perf) = self.perf.as_mut() {
+                perf.record_submission(now);
+            }
+        }
         self.queue.present(frame);
         self.ui_atlas.finish_frame(&mut self.ui_quads);
     }
@@ -4727,5 +4798,126 @@ mod search_overlay_tests {
             ),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod perf_cache_tests {
+    use super::{
+        persist_ui_cluster_glyph, persist_ui_glyph, UiAtlasState, UiClusterKey, UiGlyphKey,
+    };
+    use crate::atlas::Slot;
+    use crate::perf::{lookup_cached, CacheKind, PerfAccount};
+    use crate::presentation::UiFontFamily;
+    use crate::text::UiGlyphRaster;
+    use std::collections::HashMap;
+
+    fn scalar_key(character: char) -> UiGlyphKey {
+        UiGlyphKey {
+            character,
+            size_bits: 15.5f32.to_bits(),
+            line_height_bits: 20.0f32.to_bits(),
+            weight: 400,
+            family: UiFontFamily::Monospace,
+        }
+    }
+
+    fn cluster_key(cluster: &str) -> UiClusterKey {
+        UiClusterKey {
+            cluster: cluster.into(),
+            size_bits: 15.5f32.to_bits(),
+            line_height_bits: 20.0f32.to_bits(),
+            weight: 400,
+            family: UiFontFamily::Monospace,
+        }
+    }
+
+    fn empty_raster() -> UiGlyphRaster {
+        UiGlyphRaster {
+            pixels: Vec::new(),
+            width: 4,
+            height: 4,
+            offset_x: 1,
+            offset_y: -2,
+            advance: 8.0,
+        }
+    }
+
+    #[test]
+    fn slotless_ui_scalar_and_cluster_failures_stay_misses() {
+        let mut perf = PerfAccount::new();
+        let mut atlas = UiAtlasState::new(10, 10);
+
+        let scalar = scalar_key('X');
+        assert!(
+            lookup_cached(&atlas.glyphs, &scalar, Some(&mut perf), CacheKind::UiScalar).is_none()
+        );
+        let staged = atlas.stage_raster(&empty_raster());
+        assert!(staged.slot.is_none());
+        persist_ui_glyph(&mut atlas.glyphs, scalar, staged);
+        assert!(
+            lookup_cached(&atlas.glyphs, &scalar, Some(&mut perf), CacheKind::UiScalar).is_none()
+        );
+
+        let cluster = cluster_key("failed-cluster");
+        assert!(lookup_cached(
+            &atlas.clusters,
+            &cluster,
+            Some(&mut perf),
+            CacheKind::UiCluster
+        )
+        .is_none());
+        let staged = atlas.stage_raster(&empty_raster());
+        assert!(staged.slot.is_none());
+        persist_ui_cluster_glyph(&mut atlas.clusters, cluster.clone(), staged);
+        assert!(lookup_cached(
+            &atlas.clusters,
+            &cluster,
+            Some(&mut perf),
+            CacheKind::UiCluster
+        )
+        .is_none());
+
+        let counts = perf.counts();
+        assert_eq!(counts.ui_scalar_hits, 0);
+        assert_eq!(counts.ui_scalar_misses, 2);
+        assert_eq!(counts.ui_cluster_hits, 0);
+        assert_eq!(counts.ui_cluster_misses, 2);
+        assert_eq!(counts.term_glyph_hits, 0);
+        assert_eq!(counts.term_glyph_misses, 0);
+    }
+
+    #[test]
+    fn terminal_slot_miss_is_counted_until_a_slot_is_cached_then_hits() {
+        let mut perf = PerfAccount::new();
+        let mut slots: HashMap<char, Slot> = HashMap::new();
+
+        assert!(
+            lookup_cached(&slots, &'x', Some(&mut perf), CacheKind::TerminalGlyphSlot).is_none()
+        );
+        // A slotless/failed glyph is never inserted, so the next lookup misses too.
+        assert!(
+            lookup_cached(&slots, &'x', Some(&mut perf), CacheKind::TerminalGlyphSlot).is_none()
+        );
+
+        let slot = Slot {
+            x: 0,
+            y: 0,
+            w: 8,
+            h: 16,
+        };
+        slots.insert('a', slot);
+        assert_eq!(
+            lookup_cached(&slots, &'a', Some(&mut perf), CacheKind::TerminalGlyphSlot),
+            Some(slot)
+        );
+
+        let counts = perf.counts();
+        assert_eq!(counts.term_glyph_hits, 1);
+        assert_eq!(counts.term_glyph_misses, 2);
+        assert_eq!(counts.ui_scalar_hits, 0);
+        assert_eq!(counts.ui_scalar_misses, 0);
+        assert_eq!(counts.ui_cluster_hits, 0);
+        assert_eq!(counts.ui_cluster_misses, 0);
     }
 }

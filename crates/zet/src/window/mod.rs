@@ -31,6 +31,7 @@ mod finalize;
 pub mod layout;
 mod mouse_report;
 pub mod panels;
+mod perf_activity;
 mod perf_stage;
 mod welcome;
 
@@ -8018,7 +8019,8 @@ impl ApplicationHandler for App {
                 )
                 .unwrap(),
         );
-        let renderer = pollster::block_on(Renderer::new(window.clone())).unwrap();
+        let mut renderer = pollster::block_on(Renderer::new(window.clone())).unwrap();
+        renderer.set_perf_enabled(self.perf_t0.is_some());
         let (cw, ch) = renderer.cell_px();
         let size = window.inner_size();
         let cols = ((size.width / cw).max(20) as usize).min(500);
@@ -8058,9 +8060,20 @@ impl ApplicationHandler for App {
         self.service_ghostty_search_at(now);
         // Requesting unconditionally here would keep a redraw permanently
         // pending and the loop would never sleep — the original spin.
-        if self.needs_draw || now >= self.last_frame + FRAME {
+        // Accounting precedence: a pending needs_draw request wins over the
+        // heartbeat when both are due.
+        let heartbeat_due = now >= self.last_frame + FRAME;
+        if let Some(kind) = perf_activity::redraw_request_kind(self.needs_draw, heartbeat_due) {
             if let Some(w) = &self.window {
                 w.request_redraw();
+                if let Some(r) = &mut self.renderer {
+                    match kind {
+                        perf_activity::RedrawRequestKind::NeedsDraw => r.note_needs_draw_request(),
+                        perf_activity::RedrawRequestKind::HeartbeatOnly => {
+                            r.note_heartbeat_only_request()
+                        }
+                    }
+                }
             }
         }
         let wake = self.last_frame + FRAME;
