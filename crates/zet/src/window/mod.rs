@@ -12102,6 +12102,138 @@ mod layout_fit_tests {
 
     #[cfg(feature = "ghostty-vt")]
     #[test]
+    fn s2c3_ghostty_local_drag_copies_wide_unicode_and_wrapped_text() {
+        use winit::dpi::PhysicalPosition;
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let ctrl_shift =
+            winit::keyboard::ModifiersState::CONTROL | winit::keyboard::ModifiersState::SHIFT;
+
+        // (1) Wide CJK + combining + emoji selection via the real drag path.
+        let wide = "A界e\u{0301}😀Z";
+        let mut app = s2b_ghostty_mouse_app(
+            16,
+            8,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            None,
+            wide.as_bytes(),
+        );
+        // Deliberately diverge the passive observer to prove isolation.
+        app.tabs[0].term.feed(b"OBSERVER_ONLY");
+        app.pump_tab(0);
+        let vp = app.frame_layout().term;
+        let x = |col: usize, frac: f64| -> f64 { (vp.x as f64 + col as f64 + frac) * cw as f64 };
+        let y = (vp.y as f64 + 0.5) * ch as f64;
+        let copy = |app: &mut App| {
+            super::reset_test_clipboard(None);
+            app.handle_key_parts(
+                winit::keyboard::Key::Character("c".into()),
+                Some("c"),
+                true,
+                ctrl_shift,
+                None,
+            );
+            super::test_clipboard()
+        };
+
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(0, 0.2), y));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(6, 0.8), y));
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        let copied = copy(&mut app).expect("wide/emoji/combining selection copy");
+        assert_eq!(copied, wide);
+        assert_eq!(copied.as_bytes(), wide.as_bytes());
+        assert!(!copied.contains("OBSERVER"));
+
+        // (3) Wide-glyph end-cell and reversed drag through the window path.
+        let mut app = s2b_ghostty_mouse_app(
+            16,
+            8,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            None,
+            "A界B".as_bytes(),
+        );
+        let vp = app.frame_layout().term;
+        let x = |col: usize, frac: f64| -> f64 { (vp.x as f64 + col as f64 + frac) * cw as f64 };
+        let y = (vp.y as f64 + 0.5) * ch as f64;
+        let copy = |app: &mut App| {
+            super::reset_test_clipboard(None);
+            app.handle_key_parts(
+                winit::keyboard::Key::Character("c".into()),
+                Some("c"),
+                true,
+                ctrl_shift,
+                None,
+            );
+            super::test_clipboard()
+        };
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(0, 0.2), y));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(2, 0.8), y));
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        assert_eq!(copy(&mut app), Some("A界".to_string()));
+
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(3, 0.8), y));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(2, 0.2), y));
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        assert_eq!(
+            copy(&mut app),
+            Some("界B".to_string()),
+            "reverse window drag ending on wide tail must include the glyph"
+        );
+
+        // (2) Soft wrap vs explicit newline through the window drag path.
+        let cols = app.frame_layout().term.cols as usize;
+        let wrapped_line = format!("{}end", "x".repeat(cols));
+        let mut wrapped = s2b_ghostty_mouse_app(
+            cols,
+            8,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            None,
+            wrapped_line.as_bytes(),
+        );
+        let vp = wrapped.frame_layout().term;
+        let x = |col: usize, frac: f64| -> f64 { (vp.x as f64 + col as f64 + frac) * cw as f64 };
+        let y = |row: usize| -> f64 { (vp.y as f64 + row as f64 + 0.5) * ch as f64 };
+        wrapped.handle_cursor_moved_event(PhysicalPosition::new(x(0, 0.2), y(0)));
+        wrapped.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        wrapped.handle_cursor_moved_event(PhysicalPosition::new(x(2, 0.8), y(1)));
+        wrapped.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        assert_eq!(
+            copy(&mut wrapped),
+            Some(wrapped_line.clone()),
+            "soft-wrapped selection must copy one unwrapped line"
+        );
+
+        let explicit_line = format!("{}\r\nend", "x".repeat(cols));
+        let explicit_expected = format!("{}\nend", "x".repeat(cols));
+        let mut explicit = s2b_ghostty_mouse_app(
+            cols,
+            8,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            None,
+            explicit_line.as_bytes(),
+        );
+        let vp = explicit.frame_layout().term;
+        let x = |col: usize, frac: f64| -> f64 { (vp.x as f64 + col as f64 + frac) * cw as f64 };
+        let y = |row: usize| -> f64 { (vp.y as f64 + row as f64 + 0.5) * ch as f64 };
+        explicit.handle_cursor_moved_event(PhysicalPosition::new(x(0, 0.2), y(0)));
+        explicit.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        explicit.handle_cursor_moved_event(PhysicalPosition::new(x(2, 0.8), y(1)));
+        explicit.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        assert_eq!(
+            copy(&mut explicit),
+            Some(explicit_expected),
+            "explicit newline selection must preserve the newline"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
     fn s2c2_ghostty_stale_observer_selection_cannot_render_or_copy() {
         use winit::dpi::PhysicalPosition;
         let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();

@@ -259,8 +259,32 @@ In Ghostty mode selection and clipboard copy are terminal-owned:
   selection/copy cap exists; the fixed cap is explicit and tested.)
 - Formatter/selection FFI errors and clipboard failures fail closed with the
   existing content-free notice convention and leave the clipboard untouched.
-  Search, drag auto-scroll and Unicode/wrapped-line-specific behavior remain
-  for later bounded slices.
+  Search and drag auto-scroll remain for later bounded slices; S2C3 below
+  covers Unicode/wide-character and wrapped-line copy semantics.
+
+### Unicode, wide-character and wrapped-line semantics (S2C3)
+
+Pinned-Ghostty tests cover the copy semantics of non-ASCII cell selections and
+wrapped rows without changing the S2C2 copy path:
+
+- Selection endpoints are terminal cell coordinates, never Rust `char` or UTF-8
+  byte indices. Selecting across wide CJK cells plus emoji and combining
+  grapheme clusters copies the exact original UTF-8 codepoints once, with
+  formatter output validated as UTF-8 and no dropped or duplicated clusters.
+- A drag across a Ghostty soft-wrapped row copies one unwrapped line without an
+  inserted newline, while an explicit line break remains `\n` in copy output.
+  Partial and reverse selections across either boundary follow the same
+  documented plain/unwrap/trim formatter rules.
+- Selection end cells are inclusive around wide glyphs: ending on a wide
+  glyph's head or spacer-tail cell, starting on its tail, dragging within
+  either cell, reverse drags, and selections touching a wide glyph wrapped at
+  the row boundary all copy the complete glyph. Selections in a scrolled
+  viewport preserve wrapped wide content too.
+- The S2C2 16 MiB preflight cap, fail-closed FFI/clipboard behavior, observer
+  isolation, app-owned tracking routing, boundary and alternate-screen
+  clearing, selection snapshot lifetime, and default `zet-term` path remain
+  unchanged. Search, search highlights and drag auto-scroll remain unavailable
+  in Ghostty mode.
 
 ## Building the experimental engine
 
@@ -309,6 +333,9 @@ Pinned reference used for this slice:
   plus active screen, exact native formatter bytes without observer text,
   stale observer selection rendering/copy isolation, formatter/selection FFI
   and clipboard failure fail-closed notices, exact-cap/over-cap bounded copy,
+  exact UTF-8 wide-CJK/emoji/combining copy, inclusive wide-glyph end cells and
+  reverse drags, soft-wrap unwrap versus explicit newlines, wide wrap-boundary
+  and scrolled-viewport selections,
   a self-contained headless PTY TUI fixture, and real-PTY exact-stream-to-EOF
   checks.
 

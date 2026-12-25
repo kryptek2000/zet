@@ -4672,6 +4672,264 @@ mod tests {
         );
     }
 
+    fn selection_drag(
+        term: &mut GhosttyTerminal,
+        cols: u32,
+        rows: u32,
+        from: (usize, usize, f64),
+        to: (usize, usize, f64),
+    ) {
+        let geometry = MouseGeometry {
+            origin_x: 0,
+            origin_y: 0,
+            cols,
+            rows,
+            cell_width: 10,
+            cell_height: 20,
+        };
+        let (from_col, from_row, from_frac) = from;
+        let (to_col, to_row, to_frac) = to;
+        let press_x = (from_col as f64 + from_frac) * geometry.cell_width as f64;
+        let press_y = (from_row as f64 + 0.5) * geometry.cell_height as f64;
+        let drag_x = (to_col as f64 + to_frac) * geometry.cell_width as f64;
+        let drag_y = (to_row as f64 + 0.5) * geometry.cell_height as f64;
+        assert!(term.begin_selection(press_x, press_y, geometry).unwrap());
+        term.update_selection(drag_x, drag_y, geometry).unwrap();
+        term.end_selection(Some((drag_x, drag_y)), Some(geometry))
+            .unwrap();
+    }
+
+    #[test]
+    fn selection_copy_preserves_wide_cjk_emoji_and_combining_text() {
+        // Cells: 0='A', 1-2='界', 3='e' + U+0301, 4-5='😀', 6='Z'.
+        let text = "A界e\u{0301}😀Z";
+        let mut term = GhosttyTerminal::new(16, 4).unwrap();
+        term.feed(text.as_bytes());
+        selection_drag(&mut term, 16, 4, (0, 0, 0.2), (6, 0, 0.8));
+        let copied = term
+            .copy_selection_text()
+            .unwrap()
+            .expect("selection copy text");
+        assert_eq!(copied, text);
+        assert_eq!(copied.as_bytes(), text.as_bytes());
+        assert!(std::str::from_utf8(copied.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn selection_copy_unwraps_soft_wrapped_lines_and_preserves_explicit_breaks() {
+        let mut wrapped = GhosttyTerminal::new(8, 4).unwrap();
+        wrapped.feed(b"abcdefghijkl");
+        selection_drag(&mut wrapped, 8, 4, (0, 0, 0.2), (3, 1, 0.8));
+        assert_eq!(
+            wrapped.copy_selection_text().unwrap(),
+            Some("abcdefghijkl".to_string()),
+            "soft wrap must unwrap without inserting a newline"
+        );
+
+        selection_drag(&mut wrapped, 8, 4, (3, 0, 0.2), (1, 1, 0.8));
+        assert_eq!(
+            wrapped.copy_selection_text().unwrap(),
+            Some("defghij".to_string()),
+            "partial soft-wrapped selection must unwrap across rows"
+        );
+        selection_drag(&mut wrapped, 8, 4, (1, 1, 0.8), (3, 0, 0.2));
+        assert_eq!(
+            wrapped.copy_selection_text().unwrap(),
+            Some("defghij".to_string()),
+            "reverse partial soft-wrapped selection must match forward"
+        );
+
+        let mut explicit = GhosttyTerminal::new(8, 4).unwrap();
+        explicit.feed(b"abcdefgh\r\nijkl");
+        selection_drag(&mut explicit, 8, 4, (0, 0, 0.2), (3, 1, 0.8));
+        assert_eq!(
+            explicit.copy_selection_text().unwrap(),
+            Some("abcdefgh\nijkl".to_string()),
+            "an explicit line break must remain a newline"
+        );
+
+        selection_drag(&mut explicit, 8, 4, (3, 0, 0.2), (1, 1, 0.8));
+        assert_eq!(
+            explicit.copy_selection_text().unwrap(),
+            Some("defgh\nij".to_string()),
+            "partial explicit-break selection must preserve the newline"
+        );
+        selection_drag(&mut explicit, 8, 4, (1, 1, 0.8), (3, 0, 0.2));
+        assert_eq!(
+            explicit.copy_selection_text().unwrap(),
+            Some("defgh\nij".to_string()),
+            "reverse partial explicit-break selection must match forward"
+        );
+    }
+
+    #[test]
+    fn selection_inclusive_end_cells_and_reverse_direction_handle_wide_glyphs() {
+        // Cells: 0='A', 1='界' head, 2='界' tail, 3='B'.
+        let mut term = GhosttyTerminal::new(16, 4).unwrap();
+        term.feed("A界B".as_bytes());
+
+        selection_drag(&mut term, 16, 4, (0, 0, 0.2), (1, 0, 0.8));
+        assert_eq!(term.copy_selection_text().unwrap(), Some("A界".to_string()));
+
+        selection_drag(&mut term, 16, 4, (0, 0, 0.2), (2, 0, 0.8));
+        assert_eq!(
+            term.copy_selection_text().unwrap(),
+            Some("A界".to_string()),
+            "ending on the wide-glyph tail cell must include the whole glyph"
+        );
+        let frame = term.frame().unwrap();
+        assert!(
+            frame.cell(0, 0).unwrap().bg.is_some()
+                && frame.cell(1, 0).unwrap().bg.is_some()
+                && frame.cell(2, 0).unwrap().bg.is_some(),
+            "selection highlight must cover both cells of a wide glyph"
+        );
+        assert!(
+            frame.cell(3, 0).unwrap().bg.is_none(),
+            "selection highlight must stop after a wide glyph's tail"
+        );
+
+        selection_drag(&mut term, 16, 4, (2, 0, 0.2), (3, 0, 0.8));
+        assert_eq!(
+            term.copy_selection_text().unwrap(),
+            Some("界B".to_string()),
+            "starting on the wide-glyph tail cell must include the whole glyph"
+        );
+
+        selection_drag(&mut term, 16, 4, (3, 0, 0.8), (2, 0, 0.2));
+        assert_eq!(
+            term.copy_selection_text().unwrap(),
+            Some("界B".to_string()),
+            "reverse drag ending on the wide-glyph tail must include the whole glyph"
+        );
+
+        selection_drag(&mut term, 16, 4, (3, 0, 0.8), (0, 0, 0.2));
+        assert_eq!(
+            term.copy_selection_text().unwrap(),
+            Some("A界B".to_string()),
+            "reverse drag must preserve the full wide-glyph range"
+        );
+
+        selection_drag(&mut term, 16, 4, (3, 0, 0.8), (1, 0, 0.2));
+        assert_eq!(
+            term.copy_selection_text().unwrap(),
+            Some("界B".to_string()),
+            "reverse drag ending on the wide-glyph head must include the glyph"
+        );
+
+        selection_drag(&mut term, 16, 4, (2, 0, 0.8), (0, 0, 0.2));
+        assert_eq!(
+            term.copy_selection_text().unwrap(),
+            Some("A界".to_string()),
+            "reverse drag ending before the wide glyph must be inclusive"
+        );
+
+        selection_drag(&mut term, 16, 4, (1, 0, 0.2), (1, 0, 0.8));
+        assert_eq!(
+            term.copy_selection_text().unwrap(),
+            Some("界".to_string()),
+            "dragging within the wide-glyph head cell must select the whole glyph"
+        );
+
+        selection_drag(&mut term, 16, 4, (2, 0, 0.2), (2, 0, 0.8));
+        assert_eq!(
+            term.copy_selection_text().unwrap(),
+            Some("界".to_string()),
+            "dragging within the wide-glyph tail cell must select the whole glyph"
+        );
+    }
+
+    #[test]
+    fn selection_copy_handles_wide_glyph_soft_wrap_boundaries() {
+        // Width 4: "abc界" puts a spacer-head at row 0 col 3 and the wide
+        // glyph at row 1 cols 0-1.
+        let mut term = GhosttyTerminal::new(4, 4).unwrap();
+        term.feed("abc界".as_bytes());
+        term.select_all().unwrap();
+        assert_eq!(
+            term.copy_selection_text().unwrap(),
+            Some("abc界".to_string()),
+            "select-all must preserve a wide glyph wrapped to the next row"
+        );
+
+        selection_drag(&mut term, 4, 4, (0, 0, 0.2), (3, 0, 0.8));
+        assert_eq!(
+            term.copy_selection_text().unwrap(),
+            Some("abc界".to_string()),
+            "ending on the wrapped wide glyph spacer-head must include the glyph"
+        );
+
+        selection_drag(&mut term, 4, 4, (1, 1, 0.8), (0, 0, 0.2));
+        assert_eq!(
+            term.copy_selection_text().unwrap(),
+            Some("abc界".to_string()),
+            "reverse drag across the wrap must include the full line"
+        );
+
+        // Width 4 with alternating wide glyphs: row 0 = "A界B", row 1 = "界C".
+        let mut mixed = GhosttyTerminal::new(4, 4).unwrap();
+        mixed.feed("A界B界C".as_bytes());
+        selection_drag(&mut mixed, 4, 4, (0, 0, 0.2), (2, 1, 0.8));
+        assert_eq!(
+            mixed.copy_selection_text().unwrap(),
+            Some("A界B界C".to_string())
+        );
+        selection_drag(&mut mixed, 4, 4, (2, 1, 0.8), (0, 0, 0.2));
+        assert_eq!(
+            mixed.copy_selection_text().unwrap(),
+            Some("A界B界C".to_string()),
+            "reverse drag across wide-glyph wrapped rows must match forward"
+        );
+    }
+
+    #[test]
+    fn selection_copy_in_scrolled_viewport_preserves_wide_wrapped_text() {
+        let mut term = GhosttyTerminal::new(4, 4).unwrap();
+        // Create scrollback with wrapped wide lines: each logical line is
+        // "A界B" then "C界D", wrapping at width 4.
+        let mut data = Vec::new();
+        for i in 0..4 {
+            data.extend_from_slice("A界B界C\r\n".as_bytes());
+            data.extend_from_slice(format!("L{i}\r\n").as_bytes());
+        }
+        term.feed(&data);
+        // Scroll back so visible viewport contains earlier wrapped lines.
+        term.scroll_viewport(-100).unwrap();
+        let frame = term.frame().unwrap();
+        let rows: Vec<String> = (0..frame.rows)
+            .map(|y| {
+                (0..frame.cols)
+                    .map(|x| frame.cell(x, y).map(|c| c.ch).unwrap_or(' '))
+                    .collect()
+            })
+            .collect();
+        assert!(
+            rows.iter().any(|r| r.contains('界')),
+            "scrolled viewport should expose wide wrapped content: {rows:?}"
+        );
+        // Select the first two visible rows that form one wrapped line.
+        let first_wide_row = rows
+            .iter()
+            .position(|r| r.contains('A') && r.contains('界'))
+            .expect("wrapped wide line visible");
+        // The row after starts with the continued wide glyph.
+        let next = rows
+            .get(first_wide_row + 1)
+            .expect("continuation row visible");
+        assert!(next.contains('界'), "wrap continuation: {rows:?}");
+        selection_drag(
+            &mut term,
+            4,
+            4,
+            (0, first_wide_row, 0.2),
+            (2, first_wide_row + 1, 0.8),
+        );
+        assert_eq!(
+            term.copy_selection_text().unwrap(),
+            Some("A界B界C".to_string())
+        );
+    }
+
     #[test]
     fn selection_copy_is_bounded_at_exact_cap_and_refuses_over_cap_before_allocating() {
         let mut term = terminal();
