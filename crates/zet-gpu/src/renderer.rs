@@ -2,7 +2,7 @@
 // term -> quads -> atlas texture -> present. M0: per-frame vertex upload,
 // monochrome coverage tinted by cell color; LRU/persistent buffers later.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Arc;
 use winit::window::Window;
@@ -222,7 +222,366 @@ const SEARCH_CUR_RGBA: Rgba = Rgba {
     b: 0.08,
     a: 1.0,
 };
+/// Default Ghostty frame background and the selection tint already used by
+/// the Ghostty cell adapter. The renderer only consumes the engine-neutral
+/// `selected` marker; it never sees FFI state.
+const GHOSTTY_DEFAULT_BG: Rgba = Rgba {
+    r: 0.05,
+    g: 0.05,
+    b: 0.08,
+    a: 1.0,
+};
+const GHOSTTY_SELECTION_BG: Rgba = Rgba::from_hex(0x0E2333);
+const GHOSTTY_CURSOR_RGBA: Rgba = Rgba {
+    r: 0.8,
+    g: 0.8,
+    b: 0.8,
+    a: 1.0,
+};
 
+/// One inclusive, viewport-relative search highlight span. Coordinates are
+/// relative to the terminal viewport's top-left cell, never absolute rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewportSearchSpan {
+    pub row: u16,
+    pub start_col: u16,
+    pub end_col: u16,
+}
+
+/// Engine-neutral search highlights for one viewport: all visible matches plus
+/// the separately styled selected match. Both vectors are owned; callers must
+/// not pass raw terminal references.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ViewportSearchOverlay {
+    pub matches: Vec<ViewportSearchSpan>,
+    pub selected: Vec<ViewportSearchSpan>,
+}
+
+/// Fixed per-field bound mirroring the adapter's span cap. Oversized overlays
+/// are ignored rather than partially presenting misleading highlights.
+pub const MAX_SEARCH_OVERLAY_SPANS: usize = 65_536;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchMark {
+    Match,
+    Selected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SearchSegment {
+    start: u32,
+    end: u32,
+    mark: SearchMark,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct SearchRowPlan {
+    row: u32,
+    segments: Vec<SearchSegment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct SearchOverlayPlan {
+    rows: Vec<SearchRowPlan>,
+}
+
+type SearchRowRanges = (Vec<(u32, u32)>, Vec<(u32, u32)>);
+
+fn merge_ranges(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    ranges.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::new();
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1.saturating_add(1) {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+
+fn subtract_ranges(matches: &[(u32, u32)], selected: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    for &(ms, me) in matches {
+        let mut cursor = ms;
+        let mut consumed = false;
+        for &(ss, se) in selected {
+            if se < cursor {
+                continue;
+            }
+            if ss > me {
+                break;
+            }
+            if ss > cursor {
+                let end = ss.saturating_sub(1).min(me);
+                if cursor <= end {
+                    out.push((cursor, end));
+                }
+            }
+            if se >= me {
+                consumed = true;
+                break;
+            }
+            cursor = se.saturating_add(1);
+            if cursor > me {
+                consumed = true;
+                break;
+            }
+        }
+        if !consumed && cursor <= me {
+            out.push((cursor, me));
+        }
+    }
+    out
+}
+
+impl SearchOverlayPlan {
+    fn new(overlay: Option<&ViewportSearchOverlay>, vp: Viewport) -> Self {
+        let Some(overlay) = overlay else {
+            return Self::default();
+        };
+        if vp.cols == 0
+            || vp.rows == 0
+            || overlay.matches.len() > MAX_SEARCH_OVERLAY_SPANS
+            || overlay.selected.len() > MAX_SEARCH_OVERLAY_SPANS
+        {
+            return Self::default();
+        }
+        let max_col = vp.cols - 1;
+        let mut by_row: BTreeMap<u32, SearchRowRanges> = BTreeMap::new();
+        for (spans, selected) in [(&overlay.matches, false), (&overlay.selected, true)] {
+            for span in spans {
+                let row = u32::from(span.row);
+                if row >= vp.rows || span.start_col > span.end_col {
+                    continue;
+                }
+                let start = u32::from(span.start_col);
+                if start > max_col {
+                    continue;
+                }
+                let end = u32::from(span.end_col).min(max_col);
+                if start > end {
+                    continue;
+                }
+                let entry = by_row.entry(row).or_default();
+                if selected {
+                    entry.1.push((start, end));
+                } else {
+                    entry.0.push((start, end));
+                }
+            }
+        }
+        let mut rows = Vec::with_capacity(by_row.len());
+        for (row, (matches, selected)) in by_row {
+            let selected = merge_ranges(selected);
+            let matches = subtract_ranges(&merge_ranges(matches), &selected);
+            let mut segments = Vec::with_capacity(matches.len() + selected.len());
+            for (start, end) in selected {
+                segments.push(SearchSegment {
+                    start,
+                    end,
+                    mark: SearchMark::Selected,
+                });
+            }
+            for (start, end) in matches {
+                segments.push(SearchSegment {
+                    start,
+                    end,
+                    mark: SearchMark::Match,
+                });
+            }
+            segments.sort_by_key(|segment| segment.start);
+            rows.push(SearchRowPlan { row, segments });
+        }
+        Self { rows }
+    }
+
+    fn mark_at(&self, row: u32, col: u32) -> Option<SearchMark> {
+        let idx = self
+            .rows
+            .binary_search_by_key(&row, |row_plan| row_plan.row)
+            .ok()?;
+        let segments = &self.rows[idx].segments;
+        let pos = segments.partition_point(|segment| segment.start <= col);
+        if pos == 0 {
+            return None;
+        }
+        let segment = segments[pos - 1];
+        (col <= segment.end).then_some(segment.mark)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GhosttyCellLayers {
+    fill: Option<Rgba>,
+    ink: Rgba,
+    draw_glyph: bool,
+}
+
+fn ghostty_cell_layers(
+    cell: &GhosttyCell,
+    cursor_here: bool,
+    mark: Option<SearchMark>,
+) -> GhosttyCellLayers {
+    let draw_glyph = cell.ch != ' ';
+    if cursor_here {
+        return GhosttyCellLayers {
+            fill: Some(GHOSTTY_CURSOR_RGBA),
+            ink: GHOSTTY_DEFAULT_BG,
+            draw_glyph,
+        };
+    }
+    // Native user selection sits above search highlights.
+    if cell.selected {
+        return GhosttyCellLayers {
+            fill: Some(cell.bg.unwrap_or(GHOSTTY_SELECTION_BG)),
+            ink: cell.fg,
+            draw_glyph,
+        };
+    }
+    if let Some(mark) = mark {
+        let fill = match mark {
+            SearchMark::Match => SEARCH_RGBA,
+            SearchMark::Selected => SEARCH_CUR_RGBA,
+        };
+        return GhosttyCellLayers {
+            fill: Some(fill),
+            ink: Rgba::WHITE,
+            draw_glyph,
+        };
+    }
+    let fill = if cell.inverse { Some(cell.fg) } else { cell.bg };
+    let ink = if cell.inverse {
+        GHOSTTY_DEFAULT_BG
+    } else {
+        cell.fg
+    };
+    GhosttyCellLayers {
+        fill,
+        ink,
+        draw_glyph,
+    }
+}
+
+/// Bottom-visible-row status strip geometry: anchored to the terminal
+/// viewport, clipped to both the viewport and the window cell grid.
+pub fn search_status_viewport(
+    vp: Viewport,
+    window_cols: u32,
+    window_rows: u32,
+) -> Option<Viewport> {
+    let clipped = clip_viewport_to_window(vp, window_cols, window_rows)?;
+    let last_row = clipped.rows.checked_sub(1)?;
+    let y = clipped.y.checked_add(last_row)?;
+    Some(Viewport {
+        x: clipped.x,
+        y,
+        cols: clipped.cols,
+        rows: 1,
+    })
+}
+
+impl Renderer {
+    pub fn draw_ghostty_frame(&mut self, frame: &GhosttyFrame, vp: Viewport) {
+        self.draw_ghostty_frame_with_search(frame, vp, None);
+    }
+
+    /// Compose one authoritative Ghostty frame with optional engine-neutral
+    /// search highlights. Highlights are clipped to the viewport/window, keep
+    /// glyphs readable, and stay below the native selection and cursor.
+    pub fn draw_ghostty_frame_with_search(
+        &mut self,
+        frame: &GhosttyFrame,
+        vp: Viewport,
+        search: Option<&ViewportSearchOverlay>,
+    ) {
+        self.quads.clear();
+        self.ui_quads.clear();
+        let (window_cols, window_rows) = self.window_cell_dimensions();
+        let Some(draw_vp) = clip_viewport_to_window(vp, window_cols, window_rows) else {
+            return;
+        };
+        if !viewport_fill_allowed(draw_vp.cols, draw_vp.rows) {
+            return;
+        }
+        let (cw, ch) = self.cell_px();
+        let plan = SearchOverlayPlan::new(search, draw_vp);
+        // Background fill.
+        if let Some(slot) = self.bg_slot {
+            for (cx, cy) in viewport_fill_iter(draw_vp) {
+                self.quads.extend(cell_quad(
+                    cx,
+                    cy,
+                    cw as f32,
+                    ch as f32,
+                    (slot.x, slot.y),
+                    self.atlas_size,
+                    GHOSTTY_DEFAULT_BG,
+                ));
+            }
+        }
+        let cursor_visible = frame.cursor_visible
+            && frame.cursor_in_bounds()
+            && frame.cursor_x < draw_vp.cols as usize
+            && frame.cursor_y < draw_vp.rows as usize;
+        let max_y = frame.rows.min(draw_vp.rows as usize);
+        let max_x = frame.cols.min(draw_vp.cols as usize);
+        for y in 0..max_y {
+            for x in 0..max_x {
+                // A frame must describe its own buffer; a short one draws
+                // nothing rather than indexing out of range.
+                let Some(cell) = frame.cell(x, y) else {
+                    continue;
+                };
+                let Some((cx, cy)) = viewport_cell_origin(draw_vp, x as u32, y as u32) else {
+                    continue;
+                };
+                let cursor_here = cursor_visible && x == frame.cursor_x && y == frame.cursor_y;
+                let mark = plan.mark_at(y as u32, x as u32);
+                let layers = ghostty_cell_layers(cell, cursor_here, mark);
+                if let Some(fill) = layers.fill {
+                    if let Some(slot) = self.bg_slot {
+                        self.quads.extend(cell_quad(
+                            cx,
+                            cy,
+                            cw as f32,
+                            ch as f32,
+                            (slot.x, slot.y),
+                            self.atlas_size,
+                            fill,
+                        ));
+                    }
+                }
+                if layers.draw_glyph {
+                    self.draw_text_row(
+                        draw_vp,
+                        y as u32,
+                        x as u32,
+                        &cell.ch.to_string(),
+                        layers.ink,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Bounded status strip anchored to the terminal viewport's visible bottom
+    /// row. It is clipped to the viewport and window and never uses terminal
+    /// cells or observer cursor geometry.
+    pub fn draw_search_status(&mut self, vp: Viewport, text: &str) {
+        let (window_cols, window_rows) = self.window_cell_dimensions();
+        let Some(status_vp) = search_status_viewport(vp, window_cols, window_rows) else {
+            return;
+        };
+        if !viewport_fill_allowed(status_vp.cols, status_vp.rows) {
+            return;
+        }
+        self.draw_fill(status_vp, PANEL_BG);
+        self.draw_text_row(status_vp, 0, 0, text, PANEL_TEXT);
+    }
+}
 /// Map a terminal cell color to linear display RGB.
 /// M0 palette: classic 16 ANSI colors picked as sRGB display values and
 /// converted to linear (the swapchain is an sRGB format); Rgb passes
@@ -913,79 +1272,6 @@ impl Renderer {
                     ));
                 }
             }
-        }
-    }
-
-    pub fn draw_ghostty_frame(&mut self, frame: &GhosttyFrame, vp: Viewport) {
-        self.quads.clear();
-        self.ui_quads.clear();
-        let (cw, ch) = self.cell_px();
-        let origin_x = vp.x.saturating_mul(cw);
-        let origin_y = vp.y.saturating_mul(ch);
-        // Background fill.
-        if let Some(slot) = self.bg_slot {
-            for vy in 0..vp.rows {
-                for vx in 0..vp.cols {
-                    if let Some((cx, cy)) = viewport_cell_origin(vp, vx, vy) {
-                        self.quads.extend(cell_quad(
-                            cx,
-                            cy,
-                            cw as f32,
-                            ch as f32,
-                            (slot.x, slot.y),
-                            self.atlas_size,
-                            Rgba::rgb(0.05, 0.05, 0.08),
-                        ));
-                    }
-                }
-            }
-        }
-        for y in 0..frame.rows.min(vp.rows as usize) {
-            for x in 0..frame.cols.min(vp.cols as usize) {
-                // A frame must describe its own buffer; a short one draws
-                // nothing rather than indexing out of range.
-                let Some(cell) = frame.cell(x, y) else {
-                    continue;
-                };
-                let bg = if cell.inverse {
-                    cell.fg
-                } else {
-                    cell.bg.unwrap_or(Rgba::rgb(0.05, 0.05, 0.08))
-                };
-                if cell.bg.is_some() || cell.inverse {
-                    if let Some((cx, cy)) = viewport_cell_origin(vp, x as u32, y as u32) {
-                        if let Some(slot) = self.bg_slot {
-                            self.quads.extend(cell_quad(
-                                cx,
-                                cy,
-                                cw as f32,
-                                ch as f32,
-                                (slot.x, slot.y),
-                                self.atlas_size,
-                                bg,
-                            ));
-                        }
-                    }
-                }
-                if cell.ch != ' ' {
-                    let ink = if cell.inverse {
-                        Rgba::rgb(0.05, 0.05, 0.08)
-                    } else {
-                        cell.fg
-                    };
-                    self.draw_text_row(vp, y as u32, x as u32, &cell.ch.to_string(), ink);
-                }
-            }
-        }
-        // Never paint a cursor the frame cannot place inside the viewport.
-        if frame.cursor_visible
-            && frame.cursor_in_bounds()
-            && frame.cursor_x < vp.cols as usize
-            && frame.cursor_y < vp.rows as usize
-        {
-            let cx = origin_x + frame.cursor_x as u32 * cw;
-            let cy = origin_y + frame.cursor_y as u32 * ch;
-            self.draw_rect_px(cx, cy, cw, ch, Rgba::rgb(0.8, 0.8, 0.8));
         }
     }
 
@@ -2677,6 +2963,9 @@ pub struct GhosttyCell {
     pub bg: Option<Rgba>,
     pub bold: bool,
     pub inverse: bool,
+    /// Engine-neutral native-selection marker. Search highlights compose
+    /// below a selected cell without exposing any FFI selection handle.
+    pub selected: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -2719,6 +3008,7 @@ mod ghostty_frame_tests {
             bg: None,
             bold: false,
             inverse: false,
+            selected: false,
         }
     }
 
@@ -2771,5 +3061,285 @@ mod ghostty_frame_tests {
         f.cursor_x = 0;
         f.cursor_y = 2;
         assert!(!f.cursor_in_bounds());
+    }
+}
+
+#[cfg(test)]
+mod search_overlay_tests {
+    use super::*;
+    use crate::quad::Rgba;
+
+    fn span(row: u16, start_col: u16, end_col: u16) -> ViewportSearchSpan {
+        ViewportSearchSpan {
+            row,
+            start_col,
+            end_col,
+        }
+    }
+
+    fn overlay(
+        matches: Vec<ViewportSearchSpan>,
+        selected: Vec<ViewportSearchSpan>,
+    ) -> ViewportSearchOverlay {
+        ViewportSearchOverlay { matches, selected }
+    }
+
+    fn cell(ch: char, fg: Rgba, bg: Option<Rgba>) -> GhosttyCell {
+        GhosttyCell {
+            ch,
+            fg,
+            bg,
+            bold: false,
+            inverse: false,
+            selected: false,
+        }
+    }
+
+    #[test]
+    fn search_overlay_plan_clips_spans_to_viewport_and_preserves_inclusive_edges() {
+        let vp = Viewport {
+            x: 24,
+            y: 3,
+            cols: 6,
+            rows: 3,
+        };
+        let ov = overlay(
+            vec![
+                span(0, 2, 4),
+                span(1, 0, 5),
+                span(2, 4, 99), // right edge clips to 5
+                span(2, 6, 6),  // completely outside viewport columns
+                span(3, 0, 0),  // outside viewport rows
+                span(1, 4, 2),  // invalid reversed span is ignored
+            ],
+            vec![span(2, 5, 5)],
+        );
+        let plan = SearchOverlayPlan::new(Some(&ov), vp);
+        assert_eq!(plan.mark_at(0, 0), None);
+        assert_eq!(plan.mark_at(0, 1), None);
+        assert_eq!(plan.mark_at(0, 2), Some(SearchMark::Match));
+        assert_eq!(plan.mark_at(0, 4), Some(SearchMark::Match));
+        assert_eq!(plan.mark_at(0, 5), None);
+        assert_eq!(plan.mark_at(1, 0), Some(SearchMark::Match));
+        assert_eq!(plan.mark_at(1, 5), Some(SearchMark::Match));
+        assert_eq!(plan.mark_at(2, 2), None);
+        assert_eq!(plan.mark_at(2, 4), Some(SearchMark::Match));
+        assert_eq!(plan.mark_at(2, 5), Some(SearchMark::Selected));
+        assert_eq!(plan.mark_at(3, 0), None);
+
+        // Nonzero viewport origin is applied exactly once when emitting cells.
+        assert_eq!(viewport_cell_origin(vp, 2, 0), Some((26, 3)));
+        assert_eq!(viewport_cell_origin(vp, 5, 2), Some((29, 5)));
+    }
+
+    #[test]
+    fn search_overlay_plan_gives_the_selected_match_precedence_and_handles_wrapped_rows() {
+        let vp = Viewport {
+            x: 12,
+            y: 1,
+            cols: 8,
+            rows: 3,
+        };
+        let ov = overlay(
+            vec![
+                span(0, 0, 7),
+                span(1, 1, 4),
+                span(1, 1, 4), // duplicate range merges
+            ],
+            vec![span(0, 3, 5), span(1, 2, 2)],
+        );
+        let plan = SearchOverlayPlan::new(Some(&ov), vp);
+        assert_eq!(plan.mark_at(0, 0), Some(SearchMark::Match));
+        assert_eq!(plan.mark_at(0, 2), Some(SearchMark::Match));
+        assert_eq!(plan.mark_at(0, 3), Some(SearchMark::Selected));
+        assert_eq!(plan.mark_at(0, 5), Some(SearchMark::Selected));
+        assert_eq!(plan.mark_at(0, 6), Some(SearchMark::Match));
+        assert_eq!(plan.mark_at(1, 0), None);
+        assert_eq!(plan.mark_at(1, 1), Some(SearchMark::Match));
+        assert_eq!(plan.mark_at(1, 2), Some(SearchMark::Selected));
+        assert_eq!(plan.mark_at(1, 4), Some(SearchMark::Match));
+        assert_eq!(plan.mark_at(2, 0), None);
+    }
+
+    #[test]
+    fn search_overlay_plan_rejects_oversized_and_near_overflow_inputs_safely() {
+        let vp = Viewport {
+            x: u32::MAX - 1,
+            y: u32::MAX - 1,
+            cols: 3,
+            rows: 2,
+        };
+        let mut too_many = Vec::with_capacity(MAX_SEARCH_OVERLAY_SPANS + 1);
+        for i in 0..=MAX_SEARCH_OVERLAY_SPANS {
+            too_many.push(span((i % 2) as u16, 0, 0));
+        }
+        let rejected = overlay(too_many, Vec::new());
+        let plan = SearchOverlayPlan::new(Some(&rejected), vp);
+        assert_eq!(plan.mark_at(0, 0), None);
+        assert_eq!(plan.mark_at(1, 0), None);
+
+        let ov = overlay(vec![span(0, 1, 2), span(1, 0, u16::MAX)], Vec::new());
+        let plan = SearchOverlayPlan::new(Some(&ov), vp);
+        assert_eq!(plan.mark_at(0, 0), None);
+        assert_eq!(plan.mark_at(0, 1), Some(SearchMark::Match));
+        assert_eq!(plan.mark_at(0, 2), Some(SearchMark::Match));
+        assert_eq!(plan.mark_at(1, 0), Some(SearchMark::Match));
+        assert_eq!(plan.mark_at(1, 2), Some(SearchMark::Match));
+        assert_eq!(viewport_cell_origin(vp, 2, 0), None);
+        assert_eq!(
+            viewport_cell_origin(vp, 1, 0),
+            Some((u32::MAX, u32::MAX - 1))
+        );
+
+        let zero = SearchOverlayPlan::new(
+            Some(&overlay(vec![span(0, 0, 0)], Vec::new())),
+            Viewport {
+                x: 0,
+                y: 0,
+                cols: 0,
+                rows: 4,
+            },
+        );
+        assert_eq!(zero.mark_at(0, 0), None);
+    }
+
+    #[test]
+    fn search_overlay_plan_handles_a_dense_viewport_deterministically() {
+        let vp = Viewport {
+            x: 30,
+            y: 4,
+            cols: 1000,
+            rows: 1000,
+        };
+        let mut matches = Vec::new();
+        let mut selected = Vec::new();
+        for row in (0..1000u16).step_by(7) {
+            for col in (0..1000u16).step_by(120) {
+                matches.push(span(row, col, col + 9));
+            }
+        }
+        selected.push(span(500, 600, 609));
+        let ov = overlay(matches, selected);
+        let plan = SearchOverlayPlan::new(Some(&ov), vp);
+        assert_eq!(plan.mark_at(0, 0), Some(SearchMark::Match));
+        assert_eq!(plan.mark_at(0, 9), Some(SearchMark::Match));
+        assert_eq!(plan.mark_at(0, 10), None);
+        assert_eq!(plan.mark_at(500, 600), Some(SearchMark::Selected));
+        assert_eq!(plan.mark_at(500, 609), Some(SearchMark::Selected));
+        assert_eq!(plan.mark_at(500, 610), None);
+        assert_eq!(plan.mark_at(994, 960), Some(SearchMark::Match));
+        assert_eq!(plan.mark_at(994, 969), Some(SearchMark::Match));
+        assert_eq!(plan.mark_at(994, 970), None);
+        assert_eq!(plan.mark_at(999, 999), None);
+    }
+
+    #[test]
+    fn cell_layers_keep_glyphs_cursor_and_selection_above_search() {
+        let default_bg = Rgba::rgb(0.05, 0.05, 0.08);
+        let fg = Rgba::rgb(0.85, 0.85, 0.85);
+        let normal = cell('x', fg, None);
+
+        let matched = ghostty_cell_layers(&normal, false, Some(SearchMark::Match));
+        assert_eq!(matched.fill, Some(SEARCH_RGBA));
+        assert_eq!(matched.ink, Rgba::WHITE);
+        assert!(matched.draw_glyph, "search fill must not hide the glyph");
+
+        let current = ghostty_cell_layers(&normal, false, Some(SearchMark::Selected));
+        assert_eq!(current.fill, Some(SEARCH_CUR_RGBA));
+        assert_eq!(current.ink, Rgba::WHITE);
+        assert!(current.draw_glyph);
+
+        let cursored = ghostty_cell_layers(&normal, true, Some(SearchMark::Selected));
+        assert_eq!(cursored.fill, Some(Rgba::rgb(0.8, 0.8, 0.8)));
+        assert_eq!(cursored.ink, default_bg);
+        assert!(cursored.draw_glyph, "cursor must keep its cell readable");
+
+        let selection_bg = Rgba::from_hex(0x0E2333);
+        let selected_cell = GhosttyCell {
+            ch: 'q',
+            fg: Rgba::WHITE,
+            bg: Some(selection_bg),
+            bold: false,
+            inverse: false,
+            selected: true,
+        };
+        let selected_layers =
+            ghostty_cell_layers(&selected_cell, false, Some(SearchMark::Selected));
+        assert_eq!(selected_layers.fill, Some(selection_bg));
+        assert_eq!(selected_layers.ink, Rgba::WHITE);
+        assert!(
+            selected_layers.fill != Some(SEARCH_CUR_RGBA),
+            "native selection must win over the current search match"
+        );
+        assert!(selected_layers.draw_glyph);
+
+        let selected_without_bg = GhosttyCell {
+            bg: None,
+            ..selected_cell
+        };
+        let marker_layers =
+            ghostty_cell_layers(&selected_without_bg, false, Some(SearchMark::Match));
+        assert_eq!(marker_layers.fill, Some(Rgba::from_hex(0x0E2333)));
+        assert_eq!(marker_layers.ink, Rgba::WHITE);
+
+        let inverse = GhosttyCell {
+            ch: 'v',
+            fg,
+            bg: None,
+            bold: false,
+            inverse: true,
+            selected: false,
+        };
+        let inverse_layers = ghostty_cell_layers(&inverse, false, None);
+        assert_eq!(inverse_layers.fill, Some(fg));
+        assert_eq!(inverse_layers.ink, default_bg);
+        assert!(inverse_layers.draw_glyph);
+
+        let blank = cell(' ', fg, None);
+        assert!(!ghostty_cell_layers(&blank, false, Some(SearchMark::Match)).draw_glyph);
+    }
+
+    #[test]
+    fn search_status_viewport_anchors_to_the_bottom_visible_row_and_clips() {
+        let vp = Viewport {
+            x: 24,
+            y: 2,
+            cols: 20,
+            rows: 10,
+        };
+        assert_eq!(
+            search_status_viewport(vp, 80, 24),
+            Some(Viewport {
+                x: 24,
+                y: 11,
+                cols: 20,
+                rows: 1,
+            })
+        );
+        // Window clipping trims the viewport and anchors to the visible bottom row.
+        assert_eq!(
+            search_status_viewport(vp, 35, 8),
+            Some(Viewport {
+                x: 24,
+                y: 7,
+                cols: 11,
+                rows: 1,
+            })
+        );
+        assert_eq!(search_status_viewport(vp, 24, 24), None);
+        assert_eq!(search_status_viewport(vp, 80, 2), None);
+        assert_eq!(
+            search_status_viewport(
+                Viewport {
+                    x: 0,
+                    y: 0,
+                    cols: 5,
+                    rows: 0,
+                },
+                80,
+                24
+            ),
+            None
+        );
     }
 }

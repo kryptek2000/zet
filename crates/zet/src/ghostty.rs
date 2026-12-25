@@ -120,7 +120,7 @@ const GHOSTTY_POINT_TAG_SCREEN: i32 = 2;
 
 /// Fixed cap for a user-supplied search needle before Ghostty copies it or
 /// allocates search state proportional to it.
-const MAX_SEARCH_NEEDLE_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_SEARCH_NEEDLE_BYTES: usize = 16 * 1024;
 /// Fixed cap for one viewport-match transfer from Ghostty. The header exposes
 /// only a caller-sized `GhosttySelectionBuffer`; this bounds preflight
 /// allocation and refuses larger lists explicitly.
@@ -1480,6 +1480,8 @@ struct SearchState {
     feed_calls: std::cell::Cell<usize>,
     #[cfg(test)]
     tick_calls: std::cell::Cell<usize>,
+    #[cfg(test)]
+    select_calls: std::cell::Cell<usize>,
 }
 
 /// Responses the library wants written back to the PTY, in order, plus the
@@ -1781,6 +1783,11 @@ impl GhosttyTerminal {
     }
 
     fn call_search_select(&mut self, handle: GhosttySearchHandle, next: bool) -> GhosttyResult {
+        #[cfg(test)]
+        self.replies
+            .search
+            .select_calls
+            .set(self.replies.search.select_calls.get() + 1);
         #[cfg(test)]
         if self.replies.search.fail_select.replace(false) {
             return -2;
@@ -2333,6 +2340,12 @@ impl GhosttyTerminal {
             self.replies.search.feed_calls.get(),
             self.replies.search.tick_calls.get(),
         )
+    }
+
+    /// Test seam: number of select-next/prev FFI attempts made.
+    #[cfg(test)]
+    pub(crate) fn search_select_calls(&self) -> usize {
+        self.replies.search.select_calls.get()
     }
 
     /// Test seam: force the next `times` viewport-buffer fills to report
@@ -3584,6 +3597,7 @@ unsafe fn read_cell(
         } else {
             style.flags & STYLE_FLAG_INVERSE != 0
         },
+        selected,
     })
 }
 
@@ -3861,6 +3875,7 @@ fn blank_cell() -> GhosttyCell {
         bg: None,
         bold: false,
         inverse: false,
+        selected: false,
     }
 }
 

@@ -48,7 +48,7 @@ markers and row text from it. That observer may not talk back.
 | Rendered frame | `zet-term` grid | Ghostty render state |
 | Recorder, shell state | `zet-term` | `zet-term` observer (same bytes) |
 | Text selection and clipboard copy | `zet-term` grid selection | Ghostty terminal-owned selection via pinned gesture APIs and bounded plain/unwrapped/trimmed formatter copy; observer selection or text is never used or presented |
-| Search, search highlights | `zet-term` | **temporarily unavailable** in Ghostty mode: observer-backed search and highlights are never created by Ghostty interactions, presented or used; `zet-term` keeps them until a native Ghostty replacement lands |
+| Search, search highlights, find navigation | `zet-term` grid search and absolute-row highlights | Ghostty-native per-tab find via the feature-gated S2C5 UI: needle/progress/selection are Ghostty-authoritative, overlays are owned viewport-relative spans on the authoritative frame, and the status strip is viewport-clipped; observer search, matches, cursor and ghost notices are never used or presented. Legacy `zet-term` search is unchanged |
 | Viewport wheel scrolling (non-tracking) | `zet-term` scrollback | authoritative `ghostty_terminal_scroll_viewport` on the confirmed primary screen; `zet-term` observer viewport is never scrolled |
 | Mode-sensitive paste/mouse input | `zet-term` | paste via `ghostty_paste_encode`; multiline requires authoritative mode 2004; mouse events via pinned Ghostty mouse event/encoder from authoritative tracking/format and renderer viewport geometry; app-captured drag motion and release outside the viewport follow pinned semantics (outside motion only in motion-capable modes while a button is held; when the authoritative tracking query succeeds and tracking remains active, a captured release is forwarded to the encoder while emitted bytes depend on the negotiated mode/format; on query error or disabled tracking the captured button is cleared without protocol output); query/API errors fail closed; wheel reporting uses the pinned encoder while tracking is active; non-tracking wheel scrolling requires a confirmed primary screen, and alternate-screen, query or scroll-FFI errors never scroll either Ghostty history or the observer |
 | Welcome identity | planned from the grid | disabled (it would decorate the wrong surface) |
@@ -215,10 +215,10 @@ wheel scrolling and established observer isolation in Ghostty mode:
 
 - Non-tracking primary-screen wheel events scroll the Ghostty viewport with
   checked FFI, safe delta conversion/clamping and explicit frame refresh.
-- Search mode, search matches and search highlights remain observer-backed in
-  `zet-term` only. In Ghostty mode search entry/query/reveal and
-  search-highlight rendering are **temporarily unavailable** and never read,
-  mutate, render or use `zet-term` observer rows.
+- At S2C1, Ghostty-mode find was temporarily suppressed along with observer
+  search/highlights. S2C5 below replaces that suppression with the native find
+  UI; observer-backed search matches are still never read, mutated, rendered or
+  used, and legacy `zet-term` search remains untouched.
 - Stale observer selection state may remain internally only until dropped, but
   it is never presented or used while Ghostty is active. S2C2 below restores
   Ghostty-native selection and copy without reintroducing observer authority.
@@ -283,16 +283,15 @@ wrapped rows without changing the S2C2 copy path:
 - The S2C2 16 MiB preflight cap, fail-closed FFI/clipboard behavior, observer
   isolation, app-owned tracking routing, boundary and alternate-screen
   clearing, selection snapshot lifetime, and default `zet-term` path remain
-  unchanged. Search, search highlights and drag auto-scroll remain unavailable
-  in Ghostty mode.
+  unchanged. Drag auto-scroll remains unavailable in Ghostty mode; S2C5 below
+  enables native find.
 
 ## Ghostty-native search adapter (S2C4, private slice)
 
-The first S2C4 slice adds only a private, feature-gated Ghostty search
-adapter. Ghostty-mode search entry, search highlights and renderer overlays
-remain **suppressed**; no window/GPU behavior or user-facing find UI changes.
-A later, separately approved slice must schedule this adapter and validate
-viewport highlighting/layering before enabling UI.
+The first S2C4 slice adds a private, feature-gated Ghostty search adapter.
+Ghostty-mode search entry, highlights and renderer overlays were intentionally
+left suppressed there; S2C5 below wires the native find UI to this adapter.
+The adapter remains the only search authority in Ghostty mode.
 
 - One search handle is created lazily per `GhosttyTerminal`, owned through an
   RAII guard, and freed before the terminal it borrows (including partial
@@ -329,6 +328,57 @@ viewport highlighting/layering before enabling UI.
   multi-row matches crossing the viewport retain their visible cells. Selected
   matches use the same owned snapshot conversion and stale checks.
 
+## Ghostty-native find UI (S2C5)
+
+With the `ghostty-vt` feature enabled, Ghostty-mode tabs use the native find
+UI while `zet-term` tabs keep the historical grid search behavior unchanged.
+There is still no default Ghostty dependency and no default engine switch.
+
+- **Interaction.** Ctrl+Shift+F enters empty find in the active tab. Printable
+  text edits the query, Backspace edits by Unicode scalar, Enter selects the
+  next/older match, Shift+Enter selects the previous/newer match, and Escape
+  exits find without moving the viewport. Find keys are swallowed locally and
+  never reach the PTY, the observer search state, or the ghost suggestion
+  notice. Native user selection and clipboard copy are not changed by find,
+  navigation, or exit.
+- **Query ownership.** Accepted find state is per tab and contains only UI
+  scalars/query text plus owned viewport-relative highlights. A proposed query
+  over 16 KiB of UTF-8 bytes is rejected before mutating the accepted query or
+  calling FFI. Changing the query invalidates old progress/spans before the
+  fallible setter call.
+- **Bounded active-tab progress.** Only the active open, nonempty, error-free
+  find session can be scheduled. Each continuation is paced (the current
+  scheduling interval is 16 ms, explicitly not a performance claim) and
+  performs at most the adapter budget of two feed/tick operations; when the
+  first automatic selection is pending the turn budget is one so that the
+  resulting automatic selection stays within the same bounded turn. Complete
+  searches, empty queries, failures, exit, background tabs and closed tabs
+  perform no scheduled work. Output, resize, scroll, alternate-screen changes,
+  tab switches/reactivation and close cancel or invalidate cached results and
+  require a fresh refresh; the next active turn is never spin-scheduled.
+- **Status and failure semantics.** The status strip is anchored to the visible
+  bottom row of the terminal viewport and clipped to viewport/window, drawing
+  only a bounded query preview (48 chars plus suffix) and never using observer
+  cursor geometry or the ghost notice. `no match` is shown only for a fresh
+  complete zero count; incomplete or stale zero counts say `searching`. Find
+  errors fail closed with content-free notices (`search: failed` or
+  `search: query too long`), discard highlights/progress and cancel further
+  scheduled work.
+- **Owned viewport highlights.** After a fresh complete search the active
+  viewport spans are fetched from the adapter as owned screen-relative spans
+  (inclusive endpoints). The selected match is kept separately from the other
+  matches. Highlights are used only when the overlay dimensions match both the
+  current terminal viewport and the authoritative Ghostty frame; stale,
+  error, dimension-mismatch or background state discards them. Navigation
+  refreshes the authoritative frame before extracting new viewport spans.
+- **Renderer composition.** `zet-gpu` consumes `ViewportSearchOverlay` spans
+  with nonzero viewport origins, clips rows/columns safely to the viewport and
+  window, merges/subtracts ranges deterministically, gives the current selected
+  match precedence over other matches, and draws search layers beneath glyphs,
+  cursor and native user-selection styling. The status strip is likewise
+  clipped and never depends on observer cells. The frame/overlay caps reject
+  oversized or overflowing inputs before iteration.
+
 ## Building the experimental engine
 
 There is **no default Ghostty dependency and no default library path**.
@@ -355,12 +405,12 @@ Pinned reference used for this slice:
 ## Known limitations (unchanged by F1)
 
 - Selection and clipboard copy are Ghostty-native (terminal-owned selection +
-  bounded plain/unwrapped/trimmed formatter). Search UI, search highlights and
-  drag auto-scroll remain unavailable in Ghostty mode (observer-backed state is
-  never presented or used); the private S2C4 search adapter exists behind the
-  feature but is not wired to any UI. Non-tracking primary-screen scrollback
-  navigation uses the authoritative Ghostty viewport; `zet-term` keeps its grid
-  selection, copy, search and scrollback behavior.
+  bounded plain/unwrapped/trimmed formatter). Native find UI, viewport
+  highlights and match navigation are enabled behind the `ghostty-vt` feature
+  through the S2C4 adapter; observer search state is never presented or used.
+  Drag auto-scroll remains unavailable in Ghostty mode. Non-tracking
+  primary-screen scrollback navigation uses the authoritative Ghostty viewport;
+  `zet-term` keeps its grid selection, copy, search and scrollback behavior.
 - Palette is the adapter's approximation, not Ghostty's configured theme.
 - Wide-character tails/graphemes are drawn one cell at a time.
 - Cell geometry passed to the library for pixel math is the fixed 8×16
@@ -382,8 +432,14 @@ Pinned reference used for this slice:
   and scrolled-viewport selections, private S2C4 search adapter lifecycle,
   bounded feed/tick progress, navigation/wrap, screen restore, owned-span
   clipping, bounded allocation/error seams and snapshot invalidation against
-  the pinned library, a self-contained headless PTY TUI fixture, and real-PTY
-  exact-stream-to-EOF checks.
+  the pinned library, S2C5 native find entry/edit/isolation, bounded
+  active-tab schedule/cancel, UTF-8 query limit, failure seams and content-free
+  status, mutation/scroll/resize/alternate-screen invalidation and refresh,
+  tab switch/close/reactivation, navigation frame/overlay refresh and exact
+  S2C2 copy-selection preservation, renderer viewport/window clipping,
+  selected-match and native-selection precedence, cursor/glyph preservation,
+  dense/overflow overlay safety, a self-contained headless PTY TUI fixture, and
+  real-PTY exact-stream-to-EOF checks.
 
 None of these is production-migration evidence. The engine stays opt-in and
 experimental until a separate, audited slice says otherwise.
