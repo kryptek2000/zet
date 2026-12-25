@@ -31,6 +31,7 @@ mod finalize;
 pub mod layout;
 mod mouse_report;
 pub mod panels;
+mod perf_stage;
 mod welcome;
 
 const HOOKS: [(&str, &str); 2] = [
@@ -8201,7 +8202,15 @@ impl ApplicationHandler for App {
                         .present(&self.tabs[self.active].term, gpu_vp.cols, gpu_vp.rows)
                         .cloned()
                 };
+                let perf_stage_enabled = self.perf_t0.is_some();
+                let stage_redraw_id = perf_stage_enabled.then(perf_stage::next_redraw_id);
+                let stage_total_start =
+                    perf_stage::enabled_timestamp(perf_stage_enabled, std::time::Instant::now);
+                let stage_engine =
+                    perf_stage_enabled.then(|| self.tabs[self.active].engine.kind().as_str());
                 if let (Some(r), Some(_)) = (&mut self.renderer, &self.window) {
+                    let stage_terminal_start =
+                        perf_stage::enabled_timestamp(perf_stage_enabled, std::time::Instant::now);
                     if let Some(err) = self.engine_error.clone() {
                         // Explicit failure surface. The legacy grid is never
                         // painted as if the selected engine were running.
@@ -8229,6 +8238,8 @@ impl ApplicationHandler for App {
                         #[cfg(not(feature = "ghostty-vt"))]
                         r.draw_terminal_in(&self.tabs[self.active].term, gpu_vp, sel);
                     }
+                    let stage_terminal_end =
+                        perf_stage::enabled_timestamp(perf_stage_enabled, std::time::Instant::now);
                     if self.focus == Focus::Terminal {
                         let (cw, ch) = r.cell_px();
                         let tx = gpu_vp.x.saturating_mul(cw);
@@ -8398,12 +8409,55 @@ impl ApplicationHandler for App {
                     if let Some(status) = &search_status {
                         r.draw_search_status(gpu_vp, status);
                     }
+                    let stage_total_end =
+                        perf_stage::enabled_timestamp(perf_stage_enabled, std::time::Instant::now);
                     if self.perf_t0.is_some() {
                         let render_t0 = std::time::Instant::now();
                         r.render();
                         eprintln!("perf: render_submit_us={}", render_t0.elapsed().as_micros());
                     } else {
                         r.render();
+                    }
+                    if let (
+                        Some(redraw_id),
+                        Some(total_start),
+                        Some(terminal_start),
+                        Some(terminal_end),
+                        Some(total_end),
+                        Some(stage_engine),
+                    ) = (
+                        stage_redraw_id,
+                        stage_total_start,
+                        stage_terminal_start,
+                        stage_terminal_end,
+                        stage_total_end,
+                        stage_engine,
+                    ) {
+                        #[cfg(feature = "ghostty-vt")]
+                        let has_ghostty_frame = self.tabs[self.active].ghostty_frame.is_some();
+                        #[cfg(not(feature = "ghostty-vt"))]
+                        let has_ghostty_frame = false;
+                        let outcome = perf_stage::classify_outcome(
+                            self.engine_error.is_some(),
+                            self.tabs[self.active].engine.is_ghostty(),
+                            has_ghostty_frame,
+                        );
+                        let durations = perf_stage::stage_durations(
+                            total_start,
+                            terminal_start,
+                            terminal_end,
+                            total_end,
+                        );
+                        eprintln!(
+                            "{}",
+                            (perf_stage::StageRecord {
+                                redraw_id,
+                                engine: stage_engine,
+                                outcome,
+                                durations,
+                            })
+                            .format()
+                        );
                     }
                     self.last_frame = std::time::Instant::now();
                     self.needs_draw = false;
