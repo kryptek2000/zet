@@ -728,11 +728,21 @@ fn ghostty_rich_cell_plan(
     }
 }
 
-fn ghostty_rich_text_style(cell: &GhosttyRichCell) -> UiTextStyle {
+fn ghostty_rich_text_style(
+    cell: &GhosttyRichCell,
+    font_size_px: f32,
+    line_height_px: f32,
+) -> UiTextStyle {
     UiTextStyle {
+        size_px: font_size_px,
+        line_height_px,
         weight: if cell.bold { 700 } else { 400 },
         ..crate::presentation::UI_BODY
     }
+}
+
+fn ui_text_baseline_px(row_top: f32, cell_h: f32, style: UiTextStyle) -> f32 {
+    row_top + ((cell_h - style.line_height_px).max(0.0) * 0.5) + style.baseline_offset()
 }
 
 /// Bottom-visible-row status strip geometry: anchored to the terminal
@@ -1972,6 +1982,7 @@ impl Renderer {
         row: u32,
         col: u32,
         max_cells: u32,
+        style: UiTextStyle,
     ) -> Option<(f32, f32, u32)> {
         if row >= vp.rows || col >= vp.cols {
             return None;
@@ -1981,12 +1992,9 @@ impl Renderer {
         if row >= clipped.rows || col >= clipped.cols || max_cells == 0 {
             return None;
         }
-        let style = crate::presentation::UI_BODY;
         let x = (clipped.x + col) as f32 * self.cell_w;
         let row_top = (clipped.y + row) as f32 * self.cell_h;
-        let baseline = row_top
-            + ((self.cell_h - style.line_height_px).max(0.0) * 0.5)
-            + style.baseline_offset();
+        let baseline = ui_text_baseline_px(row_top, self.cell_h, style);
         let max_width = clipped
             .cols
             .saturating_sub(col)
@@ -2004,11 +2012,12 @@ impl Renderer {
         ink: Rgba,
         max_cells: u32,
     ) {
-        let Some((x, baseline, max_width)) = self.text_row_draw_geometry(vp, row, col, max_cells)
+        let style = crate::presentation::UI_BODY;
+        let Some((x, baseline, max_width)) =
+            self.text_row_draw_geometry(vp, row, col, max_cells, style)
         else {
             return;
         };
-        let style = crate::presentation::UI_BODY;
         self.draw_ui_text_px(x, baseline, text, style, ink, Some(max_width));
     }
 
@@ -2023,12 +2032,14 @@ impl Renderer {
         let Some(width_cells) = plan.glyph_width else {
             return;
         };
-        let Some((x, baseline, max_width)) = self.text_row_draw_geometry(vp, row, col, width_cells)
+        let (font_size_px, line_height_px) = self.shaper.cell_size();
+        let style = ghostty_rich_text_style(cell, font_size_px, line_height_px);
+        let Some((x, baseline, max_width)) =
+            self.text_row_draw_geometry(vp, row, col, width_cells, style)
         else {
             return;
         };
         let text = cell.grapheme.to_string();
-        let style = ghostty_rich_text_style(cell);
         self.draw_ui_cluster_px(x, baseline, &text, style, plan.ink, Some(max_width));
     }
 
@@ -4078,14 +4089,18 @@ mod ghostty_frame_tests {
 mod ghostty_rich_frame_tests {
     use super::{
         ghostty_rich_cell_plan, ghostty_rich_glyph_width, ghostty_rich_text_style,
-        persist_ui_cluster_glyph, ui_cluster_key, GhosttyCellWide, GhosttyGrapheme,
-        GhosttyRichCell, GhosttyRichFrame, SearchMark, UiClusterKey, UiGlyph, GHOSTTY_CURSOR_RGBA,
-        GHOSTTY_SELECTION_BG, SEARCH_CUR_RGBA, SEARCH_RGBA,
+        persist_ui_cluster_glyph, ui_cluster_key, ui_text_baseline_px, GhosttyCellWide,
+        GhosttyGrapheme, GhosttyRichCell, GhosttyRichFrame, SearchMark, UiClusterKey, UiGlyph,
+        GHOSTTY_CURSOR_RGBA, GHOSTTY_SELECTION_BG, SEARCH_CUR_RGBA, SEARCH_RGBA,
     };
     use crate::atlas::Slot;
-    use crate::presentation::{UiTextStyle, UI_BODY};
+    use crate::presentation::{UiFontFamily, UiTextStyle, UI_BODY};
     use crate::quad::Rgba;
+    use crate::text::Shaper;
     use std::collections::HashMap;
+
+    const INJECTED_FONT_PX: f32 = 17.25;
+    const INJECTED_LINE_HEIGHT_PX: f32 = 21.5;
 
     fn rich_cell(
         ch: char,
@@ -4232,8 +4247,26 @@ mod ghostty_rich_frame_tests {
         let mut bold = reset.clone();
         bold.bold = true;
 
-        let reset_style = ghostty_rich_text_style(&reset);
-        let bold_style = ghostty_rich_text_style(&bold);
+        let reset_style =
+            ghostty_rich_text_style(&reset, INJECTED_FONT_PX, INJECTED_LINE_HEIGHT_PX);
+        let bold_style = ghostty_rich_text_style(&bold, INJECTED_FONT_PX, INJECTED_LINE_HEIGHT_PX);
+        assert_eq!(
+            reset_style.size_px, INJECTED_FONT_PX,
+            "rich style must use the injected font size, not UI_BODY's 15.5"
+        );
+        assert_eq!(
+            reset_style.line_height_px, INJECTED_LINE_HEIGHT_PX,
+            "rich style must use the injected line height, not UI_BODY's 20"
+        );
+        assert_eq!(
+            reset_style.family,
+            UiFontFamily::Monospace,
+            "rich cells keep the monospace family"
+        );
+        assert_eq!(
+            reset_style.tracking_px, UI_BODY.tracking_px,
+            "rich cells keep UI_BODY tracking"
+        );
         assert_eq!(bold_style.weight, 700, "bold rich cells request weight 700");
         assert_eq!(
             reset_style.weight, 400,
@@ -4242,18 +4275,22 @@ mod ghostty_rich_frame_tests {
         assert_eq!(
             bold_style,
             UiTextStyle {
+                size_px: INJECTED_FONT_PX,
+                line_height_px: INJECTED_LINE_HEIGHT_PX,
                 weight: 700,
                 ..UI_BODY
             },
-            "bold rich-cell style must preserve every UI_BODY field except weight"
+            "bold rich-cell style must preserve family/tracking and use injected metrics"
         );
         assert_eq!(
             reset_style,
             UiTextStyle {
+                size_px: INJECTED_FONT_PX,
+                line_height_px: INJECTED_LINE_HEIGHT_PX,
                 weight: 400,
                 ..UI_BODY
             },
-            "reset rich-cell style must preserve every UI_BODY field except weight"
+            "reset rich-cell style must preserve family/tracking and use injected metrics"
         );
         assert_eq!(
             UiTextStyle {
@@ -4262,6 +4299,79 @@ mod ghostty_rich_frame_tests {
             },
             reset_style,
             "bold and reset rich-cell styles must differ only in weight"
+        );
+    }
+
+    #[test]
+    fn ghostty_rich_text_style_uses_terminal_shaper_cell_size_metrics() {
+        let cell = rich_cell(
+            'b',
+            &[b'b' as u32],
+            GhosttyCellWide::Narrow,
+            Rgba::WHITE,
+            None,
+            false,
+            false,
+        );
+        let shaper = Shaper::new(17.0);
+        let (font_size, line_height) = shaper.cell_size();
+        assert_eq!(
+            (font_size, line_height),
+            (17.0, 21.25),
+            "fixture must exercise a non-default shaper metric pair"
+        );
+        let style = ghostty_rich_text_style(&cell, font_size, line_height);
+        assert_eq!(
+            style.size_px, font_size,
+            "rich style must use the terminal shaper's font_size"
+        );
+        assert_eq!(
+            style.line_height_px, line_height,
+            "rich style must use the terminal shaper's line_height"
+        );
+        assert_ne!(
+            style.size_px, UI_BODY.size_px,
+            "rich style must not fall back to UI_BODY's 15.5px font size"
+        );
+        assert_eq!(style.weight, 400);
+        assert_eq!(style.family, UiFontFamily::Monospace);
+        assert_eq!(style.tracking_px, UI_BODY.tracking_px);
+    }
+
+    #[test]
+    fn ghostty_rich_placement_baseline_uses_injected_metrics_and_preserves_legacy_body() {
+        let cell = rich_cell(
+            'b',
+            &[b'b' as u32],
+            GhosttyCellWide::Narrow,
+            Rgba::WHITE,
+            None,
+            false,
+            false,
+        );
+        let style = ghostty_rich_text_style(&cell, INJECTED_FONT_PX, INJECTED_LINE_HEIGHT_PX);
+        let baseline = ui_text_baseline_px(40.0, 30.0, style);
+        let expected = 40.0 + (30.0 - INJECTED_LINE_HEIGHT_PX) * 0.5 + INJECTED_FONT_PX * 0.82;
+        assert!(
+            (baseline - expected).abs() < 0.001,
+            "rich baseline {baseline} != expected {expected}"
+        );
+        assert!(
+            (baseline - 58.395).abs() < 0.001,
+            "rich baseline {baseline} must track injected metrics, not UI_BODY"
+        );
+
+        let legacy = ui_text_baseline_px(40.0, 30.0, UI_BODY);
+        assert!(
+            (legacy - 57.71).abs() < 0.001,
+            "legacy UI_BODY baseline changed: {legacy}"
+        );
+
+        let short = ui_text_baseline_px(40.0, 18.0, style);
+        let expected_short = 40.0 + INJECTED_FONT_PX * 0.82;
+        assert!(
+            (short - expected_short).abs() < 0.001,
+            "short-cell rich baseline {short} != expected {expected_short}"
         );
     }
 
@@ -4279,14 +4389,29 @@ mod ghostty_rich_frame_tests {
         let mut bold = reset.clone();
         bold.bold = true;
 
-        let reset_key = ui_cluster_key("g", ghostty_rich_text_style(&reset));
-        let bold_key = ui_cluster_key("g", ghostty_rich_text_style(&bold));
+        let reset_key = ui_cluster_key(
+            "g",
+            ghostty_rich_text_style(&reset, INJECTED_FONT_PX, INJECTED_LINE_HEIGHT_PX),
+        );
+        let bold_key = ui_cluster_key(
+            "g",
+            ghostty_rich_text_style(&bold, INJECTED_FONT_PX, INJECTED_LINE_HEIGHT_PX),
+        );
         assert_eq!(reset_key.cluster, bold_key.cluster);
-        assert_eq!(reset_key.size_bits, bold_key.size_bits);
-        assert_eq!(reset_key.line_height_bits, bold_key.line_height_bits);
-        assert_eq!(reset_key.family, bold_key.family);
+        assert_eq!(reset_key.size_bits, INJECTED_FONT_PX.to_bits());
+        assert_eq!(bold_key.size_bits, INJECTED_FONT_PX.to_bits());
+        assert_eq!(
+            reset_key.line_height_bits,
+            INJECTED_LINE_HEIGHT_PX.to_bits()
+        );
+        assert_eq!(reset_key.family, UiFontFamily::Monospace);
         assert_eq!(reset_key.weight, 400);
         assert_eq!(bold_key.weight, 700);
+        assert_ne!(
+            reset_key,
+            ui_cluster_key("g", UI_BODY),
+            "rich cluster cache keys must not reuse UI_BODY metrics"
+        );
         assert_ne!(
             reset_key, bold_key,
             "bold and reset rich cells must not share a UI cluster cache key"
