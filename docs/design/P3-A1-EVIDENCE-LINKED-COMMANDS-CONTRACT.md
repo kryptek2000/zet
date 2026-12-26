@@ -70,8 +70,15 @@ Important limitations:
 
 - `finish()` reconstructs output from the bounded terminal grid/scrollback, not a lossless streaming capture.
 - `duration_ms` is measured from the Exec marker to the Done marker.
-- `git_branch` is captured once when the block finishes.
-- `cwd` is captured when the block finishes.
+- `Block.cwd` and the CWD in `Recorder::drain_failed()` use `zet_blocks::Cwd`.
+  `ProcessAtPump` means the shell process directory sampled at recorder pump
+  time only. It establishes neither the execution nor the completion directory.
+  Multiple Done markers or an unavailable sample yield `Unknown`. The SQLite
+  `cwd_status` default preserves nonempty older paths as `Legacy` (unverified).
+  Empty paths always read as unknown.
+- Only a usable pump sample supports best-effort `git_branch` lookup. Neither
+  field establishes repository membership or a mission link. Branch timing
+  and provenance remain follow-up work.
 - There is no persisted timestamp beyond `duration_ms`.
 - `Store::recent_commands()` omits `output`, which is correct for list display.
 - Secret scrubbing is best-effort and happens only at the store write path.

@@ -1688,7 +1688,7 @@ mod tests {
             command: command.to_string(),
             output: output.to_string(),
             exit_status: zet_blocks::ExitStatus::Known(exit_code),
-            cwd: "/tmp".to_string(),
+            cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
             git_branch: "main".to_string(),
             duration: zet_blocks::Duration::Observed(ms),
         }

@@ -132,6 +132,7 @@ fn legacy_mission_links_survive_migration_and_reopen() {
         .mission_command_block(block_id, "s1")
         .unwrap()
         .unwrap();
+    assert_eq!(block.cwd.to_string(), "legacy/unverified: /tmp");
     assert_eq!(block.exit_status, zet_blocks::ExitStatus::Legacy(5));
     assert_eq!(block.exit_status, zet_blocks::ExitStatus::Legacy(5));
 
@@ -180,6 +181,7 @@ fn migration_rolls_back_exit_status_when_later_init_fails() {
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
+    assert!(!columns.iter().any(|c| c == "cwd_status"));
     assert!(
         !columns.iter().any(|c| c == "exit_status"),
         "exit_status leaked after failed migration: {columns:?}"
@@ -237,6 +239,7 @@ fn old_writer_after_migration_remains_readable() {
     let store = zet_blocks::Store::open(path.to_str().unwrap()).unwrap();
     let blocks = store.list("s1").unwrap();
     assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[1].cwd.to_string(), "legacy/unverified: /tmp");
     assert_eq!(blocks[1].exit_status, zet_blocks::ExitStatus::Legacy(9));
     drop(store);
 
@@ -282,6 +285,7 @@ fn concurrent_legacy_migration_succeeds() {
             let store = zet_blocks::Store::open(p.to_str().unwrap()).unwrap();
             let blocks = store.list("s1").unwrap();
             assert_eq!(blocks.len(), 2);
+            assert_eq!(blocks[0].cwd.to_string(), "legacy/unverified: /tmp");
             drop(store);
         }));
     }

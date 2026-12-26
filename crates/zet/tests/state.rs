@@ -157,7 +157,7 @@ fn the_block_store_lands_under_zet_home() {
             command: "echo alpha".to_string(),
             output: "alpha\n".to_string(),
             exit_status: zet_blocks::ExitStatus::Known(0),
-            cwd: "/tmp".to_string(),
+            cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
             git_branch: String::new(),
             duration: zet_blocks::Duration::Observed(3),
         })

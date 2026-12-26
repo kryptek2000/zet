@@ -1171,7 +1171,7 @@ mod tests {
                 command: "opencode run".to_string(),
                 output: String::new(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
-                cwd: "/tmp".to_string(),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
                 git_branch: String::new(),
                 duration: zet_blocks::Duration::Observed(1),
             })
@@ -1193,7 +1193,7 @@ mod tests {
                 command: "opencode run".to_string(),
                 output: String::new(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
-                cwd: "/tmp".to_string(),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
                 git_branch: String::new(),
                 duration: zet_blocks::Duration::Observed(1),
             })
@@ -1244,7 +1244,7 @@ mod tests {
                 command: "opencode run".to_string(),
                 output: String::new(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
-                cwd: "/tmp".to_string(),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
                 git_branch: String::new(),
                 duration: zet_blocks::Duration::Observed(1),
             })
@@ -1272,7 +1272,7 @@ mod tests {
                 command: "opencode run".to_string(),
                 output: String::new(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
-                cwd: "/tmp".to_string(),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
                 git_branch: String::new(),
                 duration: zet_blocks::Duration::Observed(1),
             })
@@ -1331,7 +1331,7 @@ mod tests {
                 command: "opencode run".to_string(),
                 output: String::new(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
-                cwd: "/tmp".to_string(),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
                 git_branch: String::new(),
                 duration: zet_blocks::Duration::Observed(1),
             })
@@ -1367,7 +1367,7 @@ mod tests {
                 command: "pwd".to_string(),
                 output: String::new(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
-                cwd: "/tmp".to_string(),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
                 git_branch: String::new(),
                 duration: zet_blocks::Duration::Observed(1),
             })
@@ -1399,7 +1399,7 @@ mod tests {
                 command: "opencode run".to_string(),
                 output: String::new(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
-                cwd: "/tmp".to_string(),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
                 git_branch: String::new(),
                 duration: zet_blocks::Duration::Observed(1),
             })
@@ -1434,7 +1434,7 @@ mod tests {
                 command: "opencode run".to_string(),
                 output: String::new(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
-                cwd: "/tmp".to_string(),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
                 git_branch: String::new(),
                 duration: zet_blocks::Duration::Observed(1),
             })
@@ -1653,7 +1653,7 @@ mod p4a3_tests {
                 command: "opencode run".to_string(),
                 output: String::new(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
-                cwd: "/tmp".to_string(),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
                 git_branch: String::new(),
                 duration: zet_blocks::Duration::Observed(1),
             })
@@ -1688,7 +1688,7 @@ mod p4a3_tests {
                 command: "opencode run".to_string(),
                 output: String::new(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
-                cwd: "/tmp".to_string(),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
                 git_branch: String::new(),
                 duration: zet_blocks::Duration::Observed(1),
             })

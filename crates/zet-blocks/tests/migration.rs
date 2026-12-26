@@ -47,7 +47,7 @@ fn block(session: &str, branch: &str) -> Block {
         command: "echo hi".to_string(),
         output: "hi\n".to_string(),
         exit_status: zet_blocks::ExitStatus::Known(0),
-        cwd: "/tmp".to_string(),
+        cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
         git_branch: branch.to_string(),
         duration: zet_blocks::Duration::Observed(3),
     }
@@ -220,4 +220,39 @@ fn blocked_legacy_migration_fails_fast_under_contention() {
     let store = Store::open(path.to_str().unwrap()).unwrap();
     assert_eq!(store.list("old").unwrap().len(), 1);
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn cwd_provenance_current_schema_upgrade_and_reopen() {
+    let path = temp_db("cwd");
+    // Keep all other columns, tables and indexes current to exercise
+    // the schema fast path when only cwd_status is missing.
+    let mut sample = block("s", "");
+    sample.cwd = zet_blocks::Cwd::ProcessAtPump("/old".into());
+    {
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+        store.append(&sample).unwrap();
+        sample.cwd = zet_blocks::Cwd::Unknown;
+        store.append(&sample).unwrap();
+    }
+    let store = Store::open(path.to_str().unwrap()).unwrap();
+    assert_eq!(
+        store.get(1).unwrap().cwd,
+        zet_blocks::Cwd::ProcessAtPump("/old".into())
+    );
+    assert_eq!(store.get(2).unwrap().cwd, zet_blocks::Cwd::Unknown);
+    drop(store);
+
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("ALTER TABLE blocks DROP COLUMN cwd_status")
+        .unwrap();
+    drop(db);
+    for _ in 0..2 {
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            store.get(1).unwrap().cwd.to_string(),
+            "legacy/unverified: /old"
+        );
+        assert_eq!(store.timeline(1).unwrap()[0].cwd.to_string(), "unknown");
+    }
 }

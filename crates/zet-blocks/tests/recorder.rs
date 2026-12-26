@@ -1,4 +1,4 @@
-use zet_blocks::{Recorder, Store};
+use zet_blocks::{Cwd, Recorder, Store};
 use zet_term::Terminal;
 
 fn feed_pump(t: &mut Terminal, rec: &mut Recorder, bytes: &[u8]) {
@@ -36,7 +36,7 @@ fn failed_blocks_drain_for_fix_offers() {
     );
     let (cmd, cwd, output, exit) = rec.drain_failed().expect("failed block");
     assert_eq!(cmd, "ls pictures/");
-    assert_eq!(cwd, "/tmp");
+    assert_eq!(cwd, Cwd::ProcessAtPump("/tmp".into()));
     assert!(output.contains("cannot access"), "{output}");
     assert_eq!(exit, 2);
     // Drained once.
@@ -57,7 +57,7 @@ fn records_command_with_output_and_exit() {
     assert_eq!(blocks[0].command, "echo hi");
     assert_eq!(blocks[0].exit_status, zet_blocks::ExitStatus::Known(2));
     assert_eq!(blocks[0].output, "hi");
-    assert_eq!(blocks[0].cwd, "/tmp");
+    assert_eq!(blocks[0].cwd, Cwd::ProcessAtPump("/tmp".into()));
     assert_eq!(blocks[0].session, "s1");
 }
 
@@ -87,6 +87,47 @@ fn scrolled_output_is_captured_whole() {
     assert_eq!(blocks.len(), 1);
     assert_eq!(blocks[0].command, "seq 1 6");
     assert_eq!(blocks[0].output, "1\n2\n3\n4\n5\n6");
+}
+
+#[test]
+fn cwd_provenance_single_completion_retains_pump_context() {
+    let (mut t, mut rec) = recorder();
+    t.feed(b"$ \x1b]133;B\x07pwd\r\n\x1b]133;C\x07\x1b]133;D;0\x07");
+    rec.pump(&mut t, "/synthetic/final");
+    let blocks = rec.blocks().unwrap();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].command, "pwd");
+    // Retention alone does not establish a completion-time observation.
+    assert_eq!(blocks[0].cwd, Cwd::ProcessAtPump("/synthetic/final".into()));
+}
+
+#[test]
+fn cwd_provenance_unavailable_shell_cwd_stays_unknown() {
+    let (mut t, mut rec) = recorder();
+    t.feed(b"$ \x1b]133;B\x07pwd\r\n\x1b]133;C\x07\x1b]133;D;0\x07");
+    rec.pump(&mut t, ""); // shell_cwd fallback when /proc is unavailable.
+    let blocks = rec.blocks().unwrap();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].cwd, Cwd::Unknown);
+}
+
+#[test]
+fn cwd_provenance_two_completions_in_one_pump_have_unknown_cwds() {
+    let (mut t, mut rec) = recorder();
+    t.feed(
+        b"$ \x1b]133;B\x07cd first\r\n\x1b]133;C\x07\x1b]133;D;0\x07\
+          $ \x1b]133;B\x07cd ../final\r\n\x1b]133;C\x07\x1b]133;D;0\x07",
+    );
+    rec.pump(&mut t, "/synthetic/final");
+    let blocks = rec.blocks().unwrap();
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[0].command, "cd first");
+    assert_eq!(blocks[1].command, "cd ../final");
+    assert_eq!(
+        [&blocks[0].cwd, &blocks[1].cwd],
+        [&Cwd::Unknown, &Cwd::Unknown],
+        "one pump-wide CWD cannot establish either completion-time CWD"
+    );
 }
 
 #[test]
@@ -408,4 +449,28 @@ fn duration_clock_regression_is_unknown() {
     let blocks = rec.blocks().unwrap();
     assert_eq!(blocks.len(), 1);
     assert_eq!(blocks[0].duration, zet_blocks::Duration::Unknown);
+}
+
+#[test]
+fn cwd_provenance_labels_process_sample_and_unknown_in_history_and_failure() {
+    for (sample, expected) in [("/sample", "process at pump: /sample"), ("", "unknown")] {
+        let (mut t, mut rec) = recorder();
+        t.feed(b"$ \x1b]133;B\x07false\r\n\x1b]133;C\x07\x1b]133;D;1\x07");
+        rec.pump(&mut t, sample);
+        assert_eq!(rec.blocks().unwrap()[0].cwd.to_string(), expected);
+        assert_eq!(rec.recent_commands(1).unwrap()[0].cwd.to_string(), expected);
+        assert_eq!(rec.drain_failed().unwrap().1.to_string(), expected);
+    }
+}
+
+#[test]
+fn cwd_provenance_stray_done_also_invalidates_sample_and_branch() {
+    let (mut t, mut rec) = recorder();
+    t.feed(b"$ \x1b]133;B\x07false\r\n\x1b]133;C\x07\x1b]133;D;1\x07\x1b]133;D;0\x07");
+    rec.pump(&mut t, env!("CARGO_MANIFEST_DIR"));
+    let block = &rec.blocks().unwrap()[0];
+    assert!(block.git_branch.is_empty());
+    assert_eq!(block.cwd.to_string(), "unknown");
+    assert_eq!(rec.drain_failed().unwrap().1.to_string(), "unknown");
+    assert!(zet_blocks::git_branch("").is_empty());
 }

@@ -1573,6 +1573,10 @@ mod tests {
     }
 }
 
+pub fn recorded_cwd(cwd: &zet_blocks::Cwd) -> String {
+    sanitize_inspector_text(&cwd.to_string(), 64)
+}
+
 /// Remove control and escape sequences, collapse line breaks, and bound
 /// the result to `max_cells`. This keeps untrusted terminal text from
 /// affecting Inspector layout or injecting control sequences.
@@ -3165,7 +3169,7 @@ mod p4a3_panels_tests {
                 command: "opencode run".to_string(),
                 output: "ok".to_string(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
-                cwd: "/tmp".to_string(),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
                 git_branch: String::new(),
                 duration: zet_blocks::Duration::Observed(5),
             })

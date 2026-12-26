@@ -12,7 +12,7 @@ fn unknown_exit_does_not_expose_internal_placeholder() {
             command: "echo hi".to_string(),
             output: "hi\n".to_string(),
             exit_status: zet_blocks::ExitStatus::Unknown,
-            cwd: "/tmp".to_string(),
+            cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
             git_branch: String::new(),
             duration: zet_blocks::Duration::Observed(3),
         })

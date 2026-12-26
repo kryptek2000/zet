@@ -59,7 +59,7 @@ fn blocks_lists_seeded_db() {
                 command: cmd.to_string(),
                 output: format!("out{i}"),
                 exit_status: zet_blocks::ExitStatus::Known(i as i32),
-                cwd: "/tmp".to_string(),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
                 git_branch: String::new(),
                 duration: zet_blocks::Duration::Observed(1),
             })
@@ -98,7 +98,7 @@ fn blocks_show_the_branch_when_one_was_recorded() {
             command: "git commit -m wip".to_string(),
             output: "ok".to_string(),
             exit_status: zet_blocks::ExitStatus::Known(0),
-            cwd: "/tmp".to_string(),
+            cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
             git_branch: "feat/mcp".to_string(),
             duration: zet_blocks::Duration::Observed(1),
         })
@@ -118,7 +118,7 @@ fn blocks_show_the_branch_when_one_was_recorded() {
             command: "ls /tmp".to_string(),
             output: String::new(),
             exit_status: zet_blocks::ExitStatus::Known(0),
-            cwd: "/tmp".to_string(),
+            cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
             git_branch: String::new(),
             duration: zet_blocks::Duration::Observed(1),
         })
@@ -153,7 +153,7 @@ fn replay_prints_the_transcript_and_fails_loudly_for_an_unknown_session() {
             command: "echo alpha".to_string(),
             output: "alpha\n".to_string(),
             exit_status: zet_blocks::ExitStatus::Known(0),
-            cwd: "/tmp".to_string(),
+            cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
             git_branch: String::new(),
             duration: zet_blocks::Duration::Observed(3),
         })
@@ -215,7 +215,7 @@ fn zet_session_env_names_the_session() {
             command: "echo nine".to_string(),
             output: "nine\n".to_string(),
             exit_status: zet_blocks::ExitStatus::Known(0),
-            cwd: "/tmp".to_string(),
+            cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
             git_branch: String::new(),
             duration: zet_blocks::Duration::Observed(7),
         })
@@ -228,7 +228,7 @@ fn zet_session_env_names_the_session() {
             command: "echo other".to_string(),
             output: "other\n".to_string(),
             exit_status: zet_blocks::ExitStatus::Known(0),
-            cwd: "/tmp".to_string(),
+            cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
             git_branch: String::new(),
             duration: zet_blocks::Duration::Observed(1),
         })
@@ -403,7 +403,7 @@ fn seed_block(home: &std::path::Path, cmd: &str) {
             command: cmd.to_string(),
             output: "out".to_string(),
             exit_status: zet_blocks::ExitStatus::Known(0),
-            cwd: "/tmp".to_string(),
+            cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
             git_branch: String::new(),
             duration: zet_blocks::Duration::Observed(1),
         })

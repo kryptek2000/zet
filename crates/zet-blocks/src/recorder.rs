@@ -11,7 +11,7 @@
 
 use zet_term::{MarkerKind, Terminal};
 
-use crate::{Block, Store};
+use crate::{Block, Cwd, Store};
 use std::collections::VecDeque;
 
 /// Branch checked out at `cwd`, or empty when there is none to name:
@@ -23,6 +23,9 @@ use std::collections::VecDeque;
 /// when the user switches it, and a subprocess per pump would cost more
 /// than the whole pump.
 pub fn git_branch(cwd: &str) -> String {
+    if cwd.is_empty() {
+        return String::new();
+    }
     std::process::Command::new("git")
         .arg("-C")
         .arg(cwd)
@@ -45,7 +48,7 @@ pub struct Recorder {
     cmd_names: Vec<String>,
     /// Last nonzero-exit block (command, cwd, output, exit), drained by
     /// the window for did-you-mean offers. Preview fuel only.
-    last_failed: Option<(String, String, String, i32)>,
+    last_failed: Option<(String, Cwd, String, i32)>,
     recorded_events: VecDeque<i64>,
     recorded_dropped: u64,
     /// Lifetime count of failed block appends. History only: callers that
@@ -81,7 +84,7 @@ impl Recorder {
     }
 
     /// Last failed block since the last call, for fix-it offers.
-    pub fn drain_failed(&mut self) -> Option<(String, String, String, i32)> {
+    pub fn drain_failed(&mut self) -> Option<(String, Cwd, String, i32)> {
         self.last_failed.take()
     }
 
@@ -190,7 +193,17 @@ impl Recorder {
     }
 
     pub fn pump(&mut self, term: &mut Terminal, cwd: &str) {
-        for m in term.drain_markers() {
+        let markers = term.drain_markers();
+        // Even an unmatched Done makes this single process sample ambiguous.
+        let mut done = markers
+            .iter()
+            .filter(|m| matches!(m.kind, MarkerKind::Done));
+        let cwd = if !cwd.is_empty() && done.next().is_some() && done.next().is_none() {
+            Cwd::ProcessAtPump(cwd.to_owned())
+        } else {
+            Cwd::Unknown
+        };
+        for m in markers {
             match m.kind {
                 MarkerKind::Input => {
                     self.cmd = Some((m.abs_row, m.col));
@@ -236,7 +249,7 @@ impl Recorder {
                     self.pending = Some((command, m.line.clone()));
                     self.exec_observed = m.observed_at;
                 }
-                MarkerKind::Done => self.finish(term, cwd, &m),
+                MarkerKind::Done => self.finish(term, &cwd, &m),
                 // X: shell-reported names; never a block, just vocab.
                 MarkerKind::Cmds => {
                     self.cmd_names
@@ -246,7 +259,7 @@ impl Recorder {
         }
     }
 
-    fn finish(&mut self, term: &Terminal, cwd: &str, done: &zet_term::Marker) {
+    fn finish(&mut self, term: &Terminal, cwd: &Cwd, done: &zet_term::Marker) {
         let (command, c_line) = self.pending.take().unwrap_or_default();
         let abs = match self.cmd.take() {
             Some((abs, _)) => abs,
@@ -281,7 +294,10 @@ impl Recorder {
         while lines.last().is_some_and(|l| l.is_empty()) {
             lines.pop();
         }
-        let branch = git_branch(cwd);
+        let branch = match cwd {
+            Cwd::ProcessAtPump(path) => git_branch(path),
+            _ => String::new(),
+        };
         let exit_status = match done.exit_code {
             Some(code) => crate::ExitStatus::Known(code),
             None => crate::ExitStatus::Unknown,
@@ -298,7 +314,7 @@ impl Recorder {
             command,
             output: lines.join("\n"),
             exit_status,
-            cwd: cwd.to_string(),
+            cwd: cwd.clone(),
             git_branch: branch,
             duration,
         };
