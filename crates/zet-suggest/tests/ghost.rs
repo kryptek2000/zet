@@ -12,7 +12,7 @@ fn seed(cmds: &[(&str, i32)]) -> Store {
                 output: String::new(),
                 exit_status: zet_blocks::ExitStatus::Known(*exit),
                 cwd: zet_blocks::Cwd::Unknown,
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();

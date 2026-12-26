@@ -1172,7 +1172,7 @@ mod tests {
                 output: String::new(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
@@ -1194,7 +1194,7 @@ mod tests {
                 output: String::new(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
@@ -1245,7 +1245,7 @@ mod tests {
                 output: String::new(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
@@ -1273,7 +1273,7 @@ mod tests {
                 output: String::new(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
@@ -1332,7 +1332,7 @@ mod tests {
                 output: String::new(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
@@ -1368,7 +1368,7 @@ mod tests {
                 output: String::new(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
@@ -1400,7 +1400,7 @@ mod tests {
                 output: String::new(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
@@ -1435,7 +1435,7 @@ mod tests {
                 output: String::new(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
@@ -1654,7 +1654,7 @@ mod p4a3_tests {
                 output: String::new(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
@@ -1689,7 +1689,7 @@ mod p4a3_tests {
                 output: String::new(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();

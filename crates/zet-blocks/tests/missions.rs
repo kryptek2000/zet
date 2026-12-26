@@ -8,7 +8,7 @@ fn sample(session: &str) -> Block {
         output: "hi\n".to_string(),
         exit_status: zet_blocks::ExitStatus::Known(0),
         cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-        git_branch: String::new(),
+        git_branch: zet_blocks::GitBranch::Unknown,
         duration: zet_blocks::Duration::Observed(3),
     }
 }

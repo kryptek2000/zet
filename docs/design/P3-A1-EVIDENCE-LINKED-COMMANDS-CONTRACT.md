@@ -23,7 +23,7 @@ A developer runs real commands in ZET, opens the Inspector, and sees the recent 
   - `output`
   - `exit_code`
   - `cwd`
-  - `git_branch`
+  - `git_branch: GitBranch`
   - `duration_ms`
 - `zet-blocks::Recorder`:
   - `blocks()` loads all session blocks.
@@ -76,12 +76,19 @@ Important limitations:
   Multiple Done markers or an unavailable sample yield `Unknown`. The SQLite
   `cwd_status` default preserves nonempty older paths as `Legacy` (unverified).
   Empty paths always read as unknown.
-- Only a usable pump sample supports best-effort `git_branch` lookup. Neither
-  field establishes repository membership or a mission link. Branch timing
-  and provenance remain follow-up work.
+- Only a usable `Cwd::ProcessAtPump` permits the single best-effort
+  `git -C <path> branch --show-current` query. A named result is displayed
+  as `Git query at pump: topic`. It cannot establish the branch at command
+  execution or completion, repository membership, a mission link or verification.
+  A skipped, failed, ambiguous or empty result is unknown. No detached HEAD
+  or non-repository state can be inferred from it.
+- SQLite stores the name with `git_branch_status`. Its additive `legacy`
+  default covers historical rows and older writers. Nonempty historical
+  names display as `legacy/unverified: topic`. Empty names remain unknown.
+  Live Git state gathered separately for model context has its own label.
 - There is no persisted timestamp beyond `duration_ms`.
 - `Store::recent_commands()` omits `output`, which is correct for list display.
-- Secret scrubbing is best-effort and happens only at the store write path.
+- Secret scrubbing is best-effort. Branch names are scrubbed on write and again on read and display for older rows.
 
 ## 4. Proposed first slice scope
 
@@ -276,6 +283,10 @@ cannot mistake an unknown outcome for success, but it may display that numeric
 placeholder. Existing capture is not lossless.
 
 ### API changes
+
+- `Block.git_branch` is the sole recorded branch field. The public
+  `zet_blocks::git_branch(&Cwd) -> GitBranch` helper and recorded views use
+  `GitBranch::{QueriedAtPump(String), Legacy(String), Unknown}`.
 
 - `Block`: `exit_status: ExitStatus` is the only public exit field.
 - `Marker` / shell integration: `D;code` reports a shell exit code; absent or

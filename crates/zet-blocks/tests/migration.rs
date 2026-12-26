@@ -48,7 +48,7 @@ fn block(session: &str, branch: &str) -> Block {
         output: "hi\n".to_string(),
         exit_status: zet_blocks::ExitStatus::Known(0),
         cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-        git_branch: branch.to_string(),
+        git_branch: zet_blocks::GitBranch::Legacy(branch.to_string()),
         duration: zet_blocks::Duration::Observed(3),
     }
 }
@@ -57,12 +57,24 @@ fn block(session: &str, branch: &str) -> Block {
 fn git_branch_round_trips_through_the_store() {
     let store = Store::open_in_memory().unwrap();
     let id = store.append(&block("s1", "feat/mcp")).unwrap();
-    assert_eq!(store.get(id).unwrap().git_branch, "feat/mcp");
-    assert_eq!(store.list("s1").unwrap()[0].git_branch, "feat/mcp");
-    assert_eq!(store.recent(5).unwrap()[0].git_branch, "feat/mcp");
+    assert_eq!(
+        store.get(id).unwrap().git_branch,
+        zet_blocks::GitBranch::Legacy("feat/mcp".into())
+    );
+    assert_eq!(
+        store.list("s1").unwrap()[0].git_branch,
+        zet_blocks::GitBranch::Legacy("feat/mcp".into())
+    );
+    assert_eq!(
+        store.recent(5).unwrap()[0].git_branch,
+        zet_blocks::GitBranch::Legacy("feat/mcp".into())
+    );
     // Empty stays empty: not a repo is a normal, common case.
     let id = store.append(&block("s1", "")).unwrap();
-    assert_eq!(store.get(id).unwrap().git_branch, "");
+    assert_eq!(
+        store.get(id).unwrap().git_branch,
+        zet_blocks::GitBranch::Unknown
+    );
 }
 
 #[test]
@@ -77,12 +89,18 @@ fn old_database_migrates_on_open_and_keeps_its_rows() {
     assert_eq!(legacy.len(), 1);
     assert_eq!(legacy[0].command, "echo legacy");
     assert_eq!(legacy[0].duration, zet_blocks::Duration::Legacy(7));
-    assert_eq!(legacy[0].git_branch, "", "unknown branch reads back empty");
+    assert_eq!(legacy[0].git_branch, zet_blocks::GitBranch::Unknown);
 
     // New rows write and read the column.
     let id = store.append(&block("new", "main")).unwrap();
-    assert_eq!(store.get(id).unwrap().git_branch, "main");
-    assert_eq!(store.list("new").unwrap()[0].git_branch, "main");
+    assert_eq!(
+        store.get(id).unwrap().git_branch,
+        zet_blocks::GitBranch::Legacy("main".into())
+    );
+    assert_eq!(
+        store.list("new").unwrap()[0].git_branch,
+        zet_blocks::GitBranch::Legacy("main".into())
+    );
     // And the replayed transcript is untouched by the migration.
     assert_eq!(
         store.replay("old").unwrap(),
@@ -92,7 +110,10 @@ fn old_database_migrates_on_open_and_keeps_its_rows() {
 
     // Reopening migrates again (idempotent: no error, no duplicate column).
     let store = Store::open(path.to_str().unwrap()).unwrap();
-    assert_eq!(store.get(id).unwrap().git_branch, "main");
+    assert_eq!(
+        store.get(id).unwrap().git_branch,
+        zet_blocks::GitBranch::Legacy("main".into())
+    );
     drop(store);
     std::fs::remove_file(&path).unwrap();
 }
@@ -108,7 +129,7 @@ fn branch_text_goes_through_the_scrub() {
             "leak/sk-or-v1-abcdefghijklmnopqrstuvwxyz0123456789",
         ))
         .unwrap();
-    let branch = store.get(id).unwrap().git_branch;
+    let branch = store.get(id).unwrap().git_branch.to_string();
     assert!(!branch.contains("sk-or-v1-"), "leaked: {branch}");
     assert!(branch.contains("[REDACTED]"), "{branch}");
 }
@@ -255,4 +276,87 @@ fn cwd_provenance_current_schema_upgrade_and_reopen() {
         );
         assert_eq!(store.timeline(1).unwrap()[0].cwd.to_string(), "unknown");
     }
+}
+
+#[test]
+fn branch_only_upgrade_and_old_writer_keep_unverified_names() {
+    let path = temp_db("branch-only");
+    let open = || {
+        Store::open_with_busy_timeout(path.to_str().unwrap(), std::time::Duration::from_millis(50))
+            .unwrap()
+    };
+    open().append(&block("s", "old")).unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("ALTER TABLE blocks DROP COLUMN git_branch_status")
+        .unwrap();
+    assert_eq!(
+        open().get(1).unwrap().git_branch.to_string(),
+        "legacy/unverified: old"
+    );
+    db.execute_batch(
+        "INSERT INTO blocks(session,command,git_branch) VALUES ('s','x','older'),('s','y','')",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let store = open();
+        assert_eq!(
+            store.timeline(1).unwrap()[0].git_branch.to_string(),
+            "unknown"
+        );
+        assert_eq!(
+            store
+                .mission_command_block(2, "s")
+                .unwrap()
+                .unwrap()
+                .git_branch
+                .to_string(),
+            "legacy/unverified: older"
+        );
+    }
+}
+
+#[test]
+fn queried_branch_is_scrubbed_before_storage_and_requires_pump_context() {
+    use zet_blocks::{Cwd, GitBranch};
+    let path = temp_db("branch-query");
+    let open = || Store::open(path.to_str().unwrap()).unwrap();
+    let mut sample = block("s", "");
+    sample.git_branch = GitBranch::QueriedAtPump("topic/ghp_fakebranch00000000".into());
+    sample.cwd = Cwd::ProcessAtPump("/project".into());
+    let id = open().append(&sample).unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let stored: (String, String) = db
+        .query_row(
+            "SELECT git_branch, git_branch_status FROM blocks WHERE id=?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        stored,
+        ("topic/[REDACTED]".into(), "queried_at_pump".into())
+    );
+    let store = open();
+    let expected = GitBranch::QueriedAtPump("topic/[REDACTED]".into());
+    assert_eq!(
+        store.recent_commands("s", 1).unwrap()[0].git_branch,
+        expected
+    );
+    assert_eq!(store.timeline(1).unwrap()[0].git_branch, expected);
+    assert_eq!(
+        store
+            .mission_command_block(id, "s")
+            .unwrap()
+            .unwrap()
+            .git_branch,
+        expected
+    );
+    sample.cwd = Cwd::Unknown;
+    let unknown = store.append(&sample).unwrap();
+    assert_eq!(store.get(unknown).unwrap().git_branch, GitBranch::Unknown);
+    db.execute("UPDATE blocks SET cwd_status='legacy' WHERE id=?1", [id])
+        .unwrap();
+    assert_eq!(store.get(id).unwrap().git_branch, GitBranch::Unknown);
+    db.execute("UPDATE blocks SET cwd_status='process_at_pump', git_branch_status='unexpected' WHERE id=?1", [id]).unwrap();
+    assert_eq!(store.get(id).unwrap().git_branch, GitBranch::Unknown);
 }

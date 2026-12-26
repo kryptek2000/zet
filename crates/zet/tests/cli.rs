@@ -60,7 +60,7 @@ fn blocks_lists_seeded_db() {
                 output: format!("out{i}"),
                 exit_status: zet_blocks::ExitStatus::Known(i as i32),
                 cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
@@ -78,8 +78,7 @@ fn blocks_lists_seeded_db() {
 
 #[test]
 fn blocks_show_the_branch_when_one_was_recorded() {
-    // The branch is metadata the recorder stamped; a command with no
-    // repo behind it shows no tag at all rather than an empty one.
+    // The branch is metadata the recorder stamped; an unknown branch shows no tag at all rather than an empty one.
     let dir = std::env::temp_dir().join(format!(
         "zet_blocks_branch_{}_{}",
         std::process::id(),
@@ -99,7 +98,7 @@ fn blocks_show_the_branch_when_one_was_recorded() {
             output: "ok".to_string(),
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-            git_branch: "feat/mcp".to_string(),
+            git_branch: zet_blocks::GitBranch::Legacy("feat/mcp".to_string()),
             duration: zet_blocks::Duration::Observed(1),
         })
         .unwrap();
@@ -109,7 +108,10 @@ fn blocks_show_the_branch_when_one_was_recorded() {
         .unwrap();
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("(s) [feat/mcp] git commit"), "{text}");
+    assert!(
+        text.contains("(s) [legacy/unverified: feat/mcp] git commit"),
+        "{text}"
+    );
 
     store
         .append(&zet_blocks::Block {
@@ -119,7 +121,7 @@ fn blocks_show_the_branch_when_one_was_recorded() {
             output: String::new(),
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-            git_branch: String::new(),
+            git_branch: zet_blocks::GitBranch::Unknown,
             duration: zet_blocks::Duration::Observed(1),
         })
         .unwrap();
@@ -154,7 +156,7 @@ fn replay_prints_the_transcript_and_fails_loudly_for_an_unknown_session() {
             output: "alpha\n".to_string(),
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-            git_branch: String::new(),
+            git_branch: zet_blocks::GitBranch::Unknown,
             duration: zet_blocks::Duration::Observed(3),
         })
         .unwrap();
@@ -216,7 +218,7 @@ fn zet_session_env_names_the_session() {
             output: "nine\n".to_string(),
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-            git_branch: String::new(),
+            git_branch: zet_blocks::GitBranch::Unknown,
             duration: zet_blocks::Duration::Observed(7),
         })
         .unwrap();
@@ -229,7 +231,7 @@ fn zet_session_env_names_the_session() {
             output: "other\n".to_string(),
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-            git_branch: String::new(),
+            git_branch: zet_blocks::GitBranch::Unknown,
             duration: zet_blocks::Duration::Observed(1),
         })
         .unwrap();
@@ -404,7 +406,7 @@ fn seed_block(home: &std::path::Path, cmd: &str) {
             output: "out".to_string(),
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-            git_branch: String::new(),
+            git_branch: zet_blocks::GitBranch::Unknown,
             duration: zet_blocks::Duration::Observed(1),
         })
         .unwrap();

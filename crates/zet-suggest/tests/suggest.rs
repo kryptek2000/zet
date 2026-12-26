@@ -17,7 +17,7 @@ fn seed(cmds: &[(&str, i32)]) -> Store {
                 output: String::new(),
                 exit_status: zet_blocks::ExitStatus::Known(*exit),
                 cwd: zet_blocks::Cwd::Unknown,
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
@@ -57,7 +57,7 @@ fn history_is_instant_on_10k_rows() {
                 output: String::new(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: zet_blocks::Cwd::Unknown,
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();

@@ -431,6 +431,7 @@ struct MissionLinkView {
     command: Option<String>,
     exit: Option<String>,
     duration: Option<zet_blocks::Duration>,
+    git_branch: zet_blocks::GitBranch,
 }
 
 /// Single-owner mission state for the native UI. `rusqlite::Connection` is
@@ -535,6 +536,8 @@ impl MissionState {
                             command: block.as_ref().map(|b| b.command.clone()),
                             exit: block.as_ref().map(|b| b.exit_status.to_string()),
                             duration: block.as_ref().map(|b| b.duration),
+                            git_branch: block
+                                .map_or(zet_blocks::GitBranch::Unknown, |b| b.git_branch),
                         }
                     })
                     .collect();
@@ -2862,7 +2865,7 @@ impl App {
                 exit: "—".to_string(),
                 duration: "—".to_string(),
                 cwd: "—".to_string(),
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 output: None,
                 output_truncated: false,
                 available: false,
@@ -2880,7 +2883,7 @@ impl App {
                     exit: "—".to_string(),
                     duration: "—".to_string(),
                     cwd: "—".to_string(),
-                    git_branch: String::new(),
+                    git_branch: zet_blocks::GitBranch::Unknown,
                     output: None,
                     output_truncated: false,
                     available: false,
@@ -2918,7 +2921,7 @@ impl App {
                         exit: block.exit_status.to_string(),
                         duration: format!("{}", block.duration),
                         cwd: panels::recorded_cwd(&block.cwd),
-                        git_branch: zet_blocks::scrub_secrets(&block.git_branch),
+                        git_branch: block.git_branch,
                         output,
                         output_truncated: truncated,
                         available: true,
@@ -2936,7 +2939,7 @@ impl App {
                 exit: "—".to_string(),
                 duration: "—".to_string(),
                 cwd: "—".to_string(),
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 output: None,
                 output_truncated: false,
                 available: false,
@@ -3096,7 +3099,7 @@ impl App {
                         exit_status: block.exit_status,
                         duration: format!("{}", block.duration),
                         cwd: panels::recorded_cwd(&block.cwd),
-                        git_branch: zet_blocks::scrub_secrets(&block.git_branch),
+                        git_branch: block.git_branch,
                         provenance: panels::Provenance::Observed,
                     })
                     .collect()
@@ -3124,7 +3127,7 @@ impl App {
                 exit_status: block.exit_status,
                 duration: format!("{}", block.duration),
                 cwd: panels::recorded_cwd(&block.cwd),
-                git_branch: zet_blocks::scrub_secrets(&block.git_branch),
+                git_branch: block.git_branch,
                 provenance: panels::Provenance::Observed,
             })
             .collect();
@@ -3267,7 +3270,7 @@ impl App {
                         exit_status: block.exit_status,
                         duration: format!("{}", block.duration),
                         cwd: panels::recorded_cwd(&block.cwd),
-                        git_branch: zet_blocks::scrub_secrets(&block.git_branch),
+                        git_branch: block.git_branch,
                         provenance: panels::Provenance::Observed,
                     })
                     .collect()
@@ -3902,7 +3905,7 @@ impl App {
             .saturating_sub(right_inset)
             .saturating_sub(status_cells);
         let text_budget = status_col.saturating_sub(text_col.saturating_add(1));
-        let command_text = panels::truncate_to_cells(&command.command, text_budget as usize);
+        let command_text = command.summary(text_budget as usize);
         if !command_text.is_empty() {
             Self::draw_ui_row(r, vp, row, text_col, &command_text, UI_BODY, command_ink);
         }
@@ -4190,12 +4193,13 @@ impl App {
                     r,
                     row_number + 1,
                     &format!(
-                        "{}   exit {}   {}",
+                        "{}   exit {}   {}{}",
                         link.session,
                         link.exit.clone().unwrap_or_else(|| "—".to_string()),
                         link.duration
                             .map(|v| v.to_string())
-                            .unwrap_or_else(|| "—".to_string())
+                            .unwrap_or_else(|| "—".to_string()),
+                        link.git_branch.tag()
                     ),
                     PANEL_SECONDARY,
                 );
@@ -4654,10 +4658,7 @@ impl App {
                             UI_META,
                             index_ink,
                         );
-                        let command_text = panels::truncate_to_cells(
-                            &command.command,
-                            content_cols.saturating_sub(5) as usize,
-                        );
+                        let command_text = command.summary(content_cols.saturating_sub(5) as usize);
                         Self::draw_ui_row(r, content, row, 5, &command_text, UI_BODY, line_ink);
                     }
                 }
@@ -5409,7 +5410,15 @@ impl App {
                         vp,
                         content.saturating_add(2),
                         2,
-                        &format!("EXIT {}  {}", command.exit_status, command.duration),
+                        &panels::truncate_to_cells(
+                            &format!(
+                                "EXIT {}  {}{}",
+                                command.exit_status,
+                                command.duration,
+                                command.git_branch.tag()
+                            ),
+                            vp.cols.saturating_sub(4) as usize,
+                        ),
                         UI_META,
                         panels::status_color(panels::status_tone(command.exit_status)),
                     );
@@ -6214,17 +6223,13 @@ impl App {
         }
         if context_branch < vp.rows {
             Self::draw_ui_row(r, vp, context_branch, 2, "BRANCH", UI_META, PANEL_MUTED);
-            let branch = if command.git_branch.is_empty() {
-                "—"
-            } else {
-                &command.git_branch
-            };
+            let branch = command.git_branch.to_string();
             Self::draw_ui_row(
                 r,
                 vp,
                 context_branch,
                 8,
-                &panels::truncate_to_cells(branch, vp.cols.saturating_sub(9) as usize),
+                &panels::truncate_to_cells(&branch, vp.cols.saturating_sub(9) as usize),
                 UI_BODY,
                 PANEL_SECONDARY,
             );
@@ -9533,7 +9538,7 @@ mod layout_fit_tests {
                 output: "hi".to_string(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
@@ -9561,7 +9566,7 @@ mod layout_fit_tests {
                 output: "a".to_string(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
@@ -9574,7 +9579,7 @@ mod layout_fit_tests {
                 output: "b".to_string(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
@@ -9931,7 +9936,7 @@ mod layout_fit_tests {
                 output: String::new(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(14),
             })
             .unwrap();
@@ -9983,11 +9988,14 @@ mod layout_fit_tests {
         assert_eq!(snapshot.commands.len(), 2);
         let legacy = &snapshot.commands[0];
         assert!(legacy.command == "echo [REDACTED]");
-        assert!(legacy.git_branch == "topic/[REDACTED]");
+        assert!(legacy.git_branch.to_string() == "legacy/unverified: topic/[REDACTED]");
         assert_eq!(legacy.cwd, "legacy/unverified: /project");
         assert_eq!((legacy.session.as_str(), legacy.id), ("rail", 1));
         assert_eq!(snapshot.commands[1].command, "git status");
-        assert_eq!(snapshot.commands[1].git_branch, "main");
+        assert_eq!(
+            snapshot.commands[1].git_branch,
+            zet_blocks::GitBranch::Legacy("main".into())
+        );
 
         let unchanged: bool = conn
             .query_row(
@@ -10016,7 +10024,7 @@ mod layout_fit_tests {
                     output: "output".to_string(),
                     exit_status: zet_blocks::ExitStatus::Known(i),
                     cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-                    git_branch: String::new(),
+                    git_branch: zet_blocks::GitBranch::Unknown,
                     duration: zet_blocks::Duration::Observed(i as u64),
                 })
                 .unwrap();
@@ -10030,7 +10038,7 @@ mod layout_fit_tests {
                 output: "other".to_string(),
                 exit_status: zet_blocks::ExitStatus::Known(7),
                 cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(9),
             })
             .unwrap();
@@ -10158,7 +10166,7 @@ mod layout_fit_tests {
                     output: String::new(),
                     exit_status: zet_blocks::ExitStatus::Known(0),
                     cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-                    git_branch: String::new(),
+                    git_branch: zet_blocks::GitBranch::Unknown,
                     duration: zet_blocks::Duration::Observed(1),
                 })
                 .unwrap();
@@ -10203,7 +10211,7 @@ mod layout_fit_tests {
                     output: String::new(),
                     exit_status: zet_blocks::ExitStatus::Known(0),
                     cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-                    git_branch: String::new(),
+                    git_branch: zet_blocks::GitBranch::Unknown,
                     duration: zet_blocks::Duration::Observed(1),
                 })
                 .unwrap();
@@ -10320,7 +10328,7 @@ mod layout_fit_tests {
                     output: String::new(),
                     exit_status: zet_blocks::ExitStatus::Known(0),
                     cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-                    git_branch: String::new(),
+                    git_branch: zet_blocks::GitBranch::Unknown,
                     duration: zet_blocks::Duration::Observed(1),
                 })
                 .unwrap();
@@ -10359,7 +10367,7 @@ mod layout_fit_tests {
                 output: String::new(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
@@ -10394,7 +10402,7 @@ mod layout_fit_tests {
                     output: String::new(),
                     exit_status: zet_blocks::ExitStatus::Known(0),
                     cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-                    git_branch: String::new(),
+                    git_branch: zet_blocks::GitBranch::Unknown,
                     duration: zet_blocks::Duration::Observed(1),
                 })
                 .unwrap();
@@ -10433,7 +10441,7 @@ mod layout_fit_tests {
                 output: "hi\n".to_string(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
@@ -10465,7 +10473,7 @@ mod layout_fit_tests {
                 output: String::new(),
                 exit_status: zet_blocks::ExitStatus::Known(1),
                 cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
@@ -10499,7 +10507,7 @@ mod layout_fit_tests {
                 output: "hi".to_string(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
@@ -10534,7 +10542,7 @@ mod layout_fit_tests {
                 output: "first output".to_string(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
@@ -10546,7 +10554,7 @@ mod layout_fit_tests {
                 output: "second output".to_string(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
@@ -10589,7 +10597,7 @@ mod layout_fit_tests {
                 output: "a".to_string(),
                 exit_status: zet_blocks::ExitStatus::Known(1),
                 cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(2),
             })
             .unwrap();
@@ -10601,7 +10609,7 @@ mod layout_fit_tests {
                 output: "b".to_string(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: zet_blocks::Cwd::Unknown,
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(3),
             })
             .unwrap();
@@ -10665,7 +10673,7 @@ mod layout_fit_tests {
                 output: "output a".to_string(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
@@ -10677,7 +10685,7 @@ mod layout_fit_tests {
                 output: "output b".to_string(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
@@ -10710,7 +10718,7 @@ mod layout_fit_tests {
                 output: "a".to_string(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
@@ -10731,7 +10739,7 @@ mod layout_fit_tests {
                 output: "b".to_string(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
@@ -10760,7 +10768,7 @@ mod layout_fit_tests {
                 output: "a".to_string(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
@@ -10826,7 +10834,7 @@ mod layout_fit_tests {
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 duration: "1ms".to_string(),
                 cwd: "/tmp".to_string(),
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 provenance: super::panels::Provenance::Observed,
             },
             super::panels::CommandRow {
@@ -10836,7 +10844,7 @@ mod layout_fit_tests {
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 duration: "1ms".to_string(),
                 cwd: "/tmp".to_string(),
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 provenance: super::panels::Provenance::Observed,
             },
             super::panels::CommandRow {
@@ -10846,7 +10854,7 @@ mod layout_fit_tests {
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 duration: "1ms".to_string(),
                 cwd: "/tmp".to_string(),
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 provenance: super::panels::Provenance::Observed,
             },
         ];
@@ -10870,7 +10878,7 @@ mod layout_fit_tests {
                 output: "output a".to_string(),
                 exit_status: zet_blocks::ExitStatus::Known(1),
                 cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(2),
             })
             .unwrap();
@@ -10882,7 +10890,7 @@ mod layout_fit_tests {
                 output: "output b".to_string(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(3),
             })
             .unwrap();
@@ -10959,7 +10967,7 @@ mod layout_fit_tests {
                         output: format!("line {i}\nsecond {i}\nthird {i}"),
                         exit_status: zet_blocks::ExitStatus::Known(0),
                         cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-                        git_branch: String::new(),
+                        git_branch: zet_blocks::GitBranch::Unknown,
                         duration: zet_blocks::Duration::Observed(1),
                     })
                     .unwrap(),
@@ -11031,7 +11039,7 @@ mod layout_fit_tests {
                         output: String::new(),
                         exit_status: zet_blocks::ExitStatus::Known(0),
                         cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-                        git_branch: String::new(),
+                        git_branch: zet_blocks::GitBranch::Unknown,
                         duration: zet_blocks::Duration::Observed(1),
                     })
                     .unwrap(),
@@ -11112,7 +11120,7 @@ mod layout_fit_tests {
                     output: String::new(),
                     exit_status: zet_blocks::ExitStatus::Known(0),
                     cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-                    git_branch: String::new(),
+                    git_branch: zet_blocks::GitBranch::Unknown,
                     duration: zet_blocks::Duration::Observed(1),
                 })
                 .unwrap();
@@ -15929,7 +15937,7 @@ mod p4a3_r3_acceptance {
                 output: output.to_string(),
                 exit_status: zet_blocks::ExitStatus::Known(exit),
                 cwd: zet_blocks::Cwd::Legacy("/tmp/work".to_string()),
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(ms),
             })
             .unwrap()
@@ -16016,12 +16024,26 @@ mod p4a3_r3_acceptance {
             exit: "0".to_string(),
             duration: "12ms".to_string(),
             cwd: "/tmp".to_string(),
-            git_branch: String::new(),
+            git_branch: zet_blocks::GitBranch::Unknown,
             output: output.map(str::to_string),
             output_truncated,
             available: true,
             unavailable_reason: None,
         }
+    }
+
+    #[test]
+    fn agent_evidence_qualifies_branch_in_metadata() {
+        let mut ev = evidence(None, false);
+        ev.git_branch = zet_blocks::GitBranch::Legacy("topic/ghp_fakebranch00000000".into());
+        let layout = panels::agent_evidence_layout(30, 100, Some(&ev), 0);
+        let row = layout.row(panels::AgentEvidenceRowKind::Duration).unwrap();
+        assert!(
+            row.text
+                .ends_with("[branch legacy/unverified: topic/[REDACTED]]"),
+            "{}",
+            row.text
+        );
     }
 
     fn evidence_layout(
@@ -16981,7 +17003,7 @@ mod p4a3_r3_acceptance {
             output: "hi\n".to_string(),
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-            git_branch: String::new(),
+            git_branch: zet_blocks::GitBranch::Legacy("topic".into()),
             duration: zet_blocks::Duration::Observed(3),
         };
         let block_id = store.append(&block).unwrap();
@@ -16999,6 +17021,10 @@ mod p4a3_r3_acceptance {
         state.reload_links();
         assert_eq!(state.links.len(), 1);
         assert!(state.links[0].available);
+        assert_eq!(
+            state.links[0].git_branch.to_string(),
+            "legacy/unverified: topic"
+        );
         assert_eq!(state.links[0].command.as_deref(), Some("echo hi"));
         let store = state.store.as_ref().unwrap();
         assert!(store.unlink_command(mission_id, block_id, "s1").unwrap());

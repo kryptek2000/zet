@@ -469,8 +469,11 @@ fn cwd_provenance_stray_done_also_invalidates_sample_and_branch() {
     t.feed(b"$ \x1b]133;B\x07false\r\n\x1b]133;C\x07\x1b]133;D;1\x07\x1b]133;D;0\x07");
     rec.pump(&mut t, env!("CARGO_MANIFEST_DIR"));
     let block = &rec.blocks().unwrap()[0];
-    assert!(block.git_branch.is_empty());
+    assert_eq!(block.git_branch, zet_blocks::GitBranch::Unknown);
     assert_eq!(block.cwd.to_string(), "unknown");
     assert_eq!(rec.drain_failed().unwrap().1.to_string(), "unknown");
-    assert!(zet_blocks::git_branch("").is_empty());
+    assert_eq!(
+        zet_blocks::git_branch(&zet_blocks::Cwd::Unknown),
+        zet_blocks::GitBranch::Unknown
+    );
 }

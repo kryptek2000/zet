@@ -11,30 +11,54 @@
 
 use zet_term::{MarkerKind, Terminal};
 
-use crate::{Block, Cwd, Store};
+use crate::{Block, Cwd, GitBranch, Store};
 use std::collections::VecDeque;
 
-/// Branch checked out at `cwd`, or empty when there is none to name:
-/// not a repo, no git binary, detached HEAD, or a repo with no commits
-/// yet. Best effort by construction — a recorded command must never be
-/// lost because git misbehaved, so every failure is an empty string.
-///
-/// Once per finished block (not per keystroke): the branch only moves
-/// when the user switches it, and a subprocess per pump would cost more
-/// than the whole pump.
-pub fn git_branch(cwd: &str) -> String {
-    if cwd.is_empty() {
-        return String::new();
+/// At most one query per completed block with usable process context.
+pub fn git_branch(cwd: &Cwd) -> GitBranch {
+    let Cwd::ProcessAtPump(path) = cwd else {
+        return GitBranch::Unknown;
+    };
+    if path.is_empty() {
+        return GitBranch::Unknown;
     }
-    std::process::Command::new("git")
+    let Ok(out) = std::process::Command::new("git")
         .arg("-C")
-        .arg(cwd)
+        .arg(path)
         .args(["branch", "--show-current"])
         .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
-        .unwrap_or_default()
+    else {
+        return GitBranch::Unknown;
+    };
+    if !out.status.success() {
+        return GitBranch::Unknown;
+    }
+    branch_output(&out.stdout)
+}
+
+fn branch_output(bytes: &[u8]) -> GitBranch {
+    let Ok(line) = std::str::from_utf8(bytes) else {
+        return GitBranch::Unknown;
+    };
+    let name = line.strip_suffix('\n').unwrap_or(line);
+    if name.is_empty() || name.contains(|c: char| c.is_ascii_control() || c == ' ') {
+        return GitBranch::Unknown;
+    }
+    GitBranch::QueriedAtPump(name.to_owned())
+}
+
+#[test]
+fn ambiguous_branch_output_is_unknown() {
+    for bytes in [
+        b"".as_slice(),
+        b"\n",
+        b"a\nb\n",
+        b"a\n\n",
+        b"\xff",
+        b"two names",
+    ] {
+        assert_eq!(branch_output(bytes), GitBranch::Unknown);
+    }
 }
 
 pub struct Recorder {
@@ -294,10 +318,7 @@ impl Recorder {
         while lines.last().is_some_and(|l| l.is_empty()) {
             lines.pop();
         }
-        let branch = match cwd {
-            Cwd::ProcessAtPump(path) => git_branch(path),
-            _ => String::new(),
-        };
+        let branch = git_branch(cwd);
         let exit_status = match done.exit_code {
             Some(code) => crate::ExitStatus::Known(code),
             None => crate::ExitStatus::Unknown,

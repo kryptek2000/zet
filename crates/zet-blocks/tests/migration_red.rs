@@ -182,6 +182,7 @@ fn migration_rolls_back_exit_status_when_later_init_fails() {
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     assert!(!columns.iter().any(|c| c == "cwd_status"));
+    assert!(!columns.iter().any(|c| c == "git_branch_status"));
     assert!(
         !columns.iter().any(|c| c == "exit_status"),
         "exit_status leaked after failed migration: {columns:?}"

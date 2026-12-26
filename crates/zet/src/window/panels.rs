@@ -137,8 +137,25 @@ pub struct CommandRow {
     pub exit_status: zet_blocks::ExitStatus,
     pub duration: String,
     pub cwd: String,
-    pub git_branch: String,
+    pub git_branch: zet_blocks::GitBranch,
     pub provenance: Provenance,
+}
+
+impl CommandRow {
+    pub fn summary(&self, cells: usize) -> String {
+        let command = single_line(&self.command);
+        if text_cells(&command) >= cells
+            || matches!(self.git_branch, zet_blocks::GitBranch::Unknown)
+        {
+            return truncate_to_cells(&command, cells);
+        }
+        let tag = self.git_branch.tag();
+        if text_cells(&command) + text_cells(&tag) <= cells {
+            format!("{command}{tag}")
+        } else {
+            command
+        }
+    }
 }
 
 /// Whether the cross-session timeline was actually readable from the
@@ -964,7 +981,7 @@ mod inspector_layout_tests {
             },
             duration: duration.to_string(),
             cwd: "/tmp".to_string(),
-            git_branch: String::new(),
+            git_branch: zet_blocks::GitBranch::Unknown,
             provenance: Provenance::Observed,
         }
     }
@@ -1113,6 +1130,17 @@ mod inspector_layout_tests {
         assert!(expanded.visible_commands <= compact.visible_commands);
         assert!(expanded.preview_rows <= 10);
         assert!(expanded.list_end <= expanded.footer_row);
+    }
+
+    #[test]
+    fn compact_rows_only_show_complete_branch_tags() {
+        let mut row = command(1, "s", "ls", "0", "7ms");
+        row.git_branch = zet_blocks::GitBranch::QueriedAtPump("topic".into());
+        assert_eq!(row.summary(12), "ls");
+        assert_eq!(row.summary(80), "ls [branch Git query at pump: topic]");
+        row.git_branch = zet_blocks::GitBranch::Legacy("old".into());
+        let rows = timeline_display_rows(&[row], 24, false, 100);
+        assert_eq!(rows[0].command_text, "ls [branch legacy/unverified: old]");
     }
 
     #[test]
@@ -1847,7 +1875,10 @@ pub fn timeline_display_rows(
                     .get(position)
                     .cloned()
                     .unwrap_or_else(|| "S?".to_string()),
-                command_text: row_layout.command_text(&command.command),
+                command_text: match command.git_branch {
+                    zet_blocks::GitBranch::Unknown => row_layout.command_text(&command.command),
+                    _ => command.summary(row_layout.command_budget),
+                },
                 command_col: row_layout.command_col,
                 status_text,
                 status_col: row_layout.status_col,
@@ -2319,7 +2350,7 @@ pub struct AgentRecordedEvidence {
     pub exit: String,
     pub duration: String,
     pub cwd: String,
-    pub git_branch: String,
+    pub git_branch: zet_blocks::GitBranch,
     pub output: Option<String>,
     pub output_truncated: bool,
     pub available: bool,
@@ -2497,7 +2528,7 @@ pub fn agent_evidence_layout(
                 (
                     metadata_start + 3,
                     AgentEvidenceRowKind::Duration,
-                    format!("DURATION: {}", ev.duration),
+                    format!("DURATION: {}{}", ev.duration, ev.git_branch.tag()),
                 ),
             ] {
                 if row < status_row {
@@ -3170,7 +3201,7 @@ mod p4a3_panels_tests {
                 output: "ok".to_string(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
-                git_branch: String::new(),
+                git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(5),
             })
             .unwrap();
