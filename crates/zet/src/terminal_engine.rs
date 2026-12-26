@@ -31,7 +31,7 @@
 //! An explicit `ghostty` request that cannot be honoured is an error. It is
 //! never silently demoted to `zet-term`.
 
-use zet_gpu::renderer::{GhosttyFrame, GhosttyRichFrame};
+use zet_gpu::renderer::{GhosttyCursorShape, GhosttyFrame, GhosttyRichFrame};
 use zet_term::Terminal;
 
 #[cfg(feature = "ghostty-vt")]
@@ -177,15 +177,23 @@ impl TerminalEngine {
         chunk: &[u8],
         observer: &mut Terminal,
     ) -> Result<Vec<Vec<u8>>, EngineError> {
+        self.feed_with_observation(chunk, observer, None)
+    }
+
+    pub fn feed_with_observation(
+        &mut self,
+        chunk: &[u8],
+        observer: &mut Terminal,
+        observed: Option<std::time::Instant>,
+    ) -> Result<Vec<Vec<u8>>, EngineError> {
         match self {
             TerminalEngine::ZetTerm => {
-                observer.feed(chunk);
+                observer.feed_observed(chunk, observed);
                 Ok(observer.drain_responses())
             }
             #[cfg(feature = "ghostty-vt")]
             TerminalEngine::Ghostty(ghostty) => {
-                // Passive observer: same bytes, recorder + shell state only.
-                observer.feed(chunk);
+                observer.feed_observed(chunk, observed);
                 let _ = observer.drain_responses();
                 ghostty.feed(chunk);
                 Ok(ghostty.take_replies())
@@ -462,15 +470,29 @@ impl TerminalEngine {
 
     /// Physical-cell rich frame with full grapheme clusters and wide tags.
     /// `zet-term` has no second surface and returns `None`; only the
-    /// experimental Ghostty engine supplies this snapshot.
+    /// experimental Ghostty engine supplies this snapshot. This legacy method
+    /// stays a two-value wrapper; shape-aware callers use
+    /// [`Self::frame_rich_snapshot_with_background`].
     pub fn frame_rich_with_background(
         &mut self,
     ) -> Result<Option<(GhosttyRichFrame, zet_gpu::quad::Rgba)>, EngineError> {
+        Ok(self
+            .frame_rich_snapshot_with_background()?
+            .map(|(frame, background, _shape)| (frame, background)))
+    }
+
+    /// Additive rich snapshot carrying the cursor shape atomically with the
+    /// frame and background. `zet-term` returns `None`; only the experimental
+    /// Ghostty engine supplies this snapshot.
+    pub fn frame_rich_snapshot_with_background(
+        &mut self,
+    ) -> Result<Option<(GhosttyRichFrame, zet_gpu::quad::Rgba, GhosttyCursorShape)>, EngineError>
+    {
         match self {
             TerminalEngine::ZetTerm => Ok(None),
             #[cfg(feature = "ghostty-vt")]
             TerminalEngine::Ghostty(ghostty) => ghostty
-                .frame_rich_with_background()
+                .frame_rich_snapshot_with_background()
                 .map(Some)
                 .map_err(|e: GhosttyError| EngineError::Runtime(e.to_string())),
         }

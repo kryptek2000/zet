@@ -419,7 +419,7 @@ fn osc133_markers_snapshot_position_and_exit() {
     assert_eq!((marks[0].abs_row, marks[0].col), (0, 2));
     assert_eq!(marks[1].kind, MarkerKind::Exec);
     assert_eq!(marks[2].kind, MarkerKind::Done);
-    assert_eq!(marks[2].exit_code, 3);
+    assert_eq!(marks[2].exit_code, Some(3));
     // Drained: second call is empty, Osc events still flow separately.
     assert!(t.drain_markers().is_empty());
     assert_eq!(t.drain_events().len(), 3);

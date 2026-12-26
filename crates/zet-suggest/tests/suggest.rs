@@ -15,10 +15,10 @@ fn seed(cmds: &[(&str, i32)]) -> Store {
                 session: "s".to_string(),
                 command: cmd.to_string(),
                 output: String::new(),
-                exit_code: *exit,
-                cwd: String::new(),
-                git_branch: String::new(),
-                duration_ms: 1,
+                exit_status: zet_blocks::ExitStatus::Known(*exit),
+                cwd: zet_blocks::Cwd::Unknown,
+                git_branch: zet_blocks::GitBranch::Unknown,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
     }
@@ -55,10 +55,10 @@ fn history_is_instant_on_10k_rows() {
                 session: "s".to_string(),
                 command: format!("run-{i:05} --flag value"),
                 output: String::new(),
-                exit_code: 0,
-                cwd: String::new(),
-                git_branch: String::new(),
-                duration_ms: 1,
+                exit_status: zet_blocks::ExitStatus::Known(0),
+                cwd: zet_blocks::Cwd::Unknown,
+                git_branch: zet_blocks::GitBranch::Unknown,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
     }

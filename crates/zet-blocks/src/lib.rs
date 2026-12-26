@@ -24,18 +24,303 @@ pub fn zet_home() -> std::path::PathBuf {
     std::path::PathBuf::from("/tmp/.zet")
 }
 
+/// Shared typed classification of an exit status for UI tone. Unknown and
+/// legacy statuses are always `Neutral`: they are neither successes nor
+/// failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusTone {
+    Success,
+    Failure,
+    Neutral,
+}
+
+/// Provenance of a recorded exit code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitStatus {
+    /// Exact parseable i32 reported by the completion marker.
+    Known(i32),
+    /// Absent/empty/malformed/overflow marker: no observed outcome.
+    Unknown,
+    /// Legacy stored integer with unrecoverable provenance.
+    Legacy(i32),
+}
+
+impl ExitStatus {
+    pub fn code(&self) -> Option<i32> {
+        match self {
+            ExitStatus::Known(c) | ExitStatus::Legacy(c) => Some(*c),
+            ExitStatus::Unknown => None,
+        }
+    }
+
+    pub fn is_known(&self) -> bool {
+        matches!(self, ExitStatus::Known(_))
+    }
+
+    pub fn is_unknown(&self) -> bool {
+        matches!(self, ExitStatus::Unknown)
+    }
+
+    pub fn is_legacy(&self) -> bool {
+        matches!(self, ExitStatus::Legacy(_))
+    }
+
+    pub fn tone(&self) -> StatusTone {
+        match self {
+            ExitStatus::Known(0) => StatusTone::Success,
+            ExitStatus::Known(_) => StatusTone::Failure,
+            ExitStatus::Unknown | ExitStatus::Legacy(_) => StatusTone::Neutral,
+        }
+    }
+
+    pub fn classification(&self) -> StatusTone {
+        self.tone()
+    }
+
+    pub fn is_success(&self) -> bool {
+        matches!(self, ExitStatus::Known(0))
+    }
+
+    /// Shell-reported success: a reported exit code of zero. This is not a
+    /// verified mission/agent result.
+    pub fn is_reported_success(&self) -> bool {
+        matches!(self, ExitStatus::Known(0))
+    }
+
+    pub fn is_shell_reported_success(&self) -> bool {
+        self.is_reported_success()
+    }
+
+    pub fn is_observed_success(&self) -> bool {
+        self.is_reported_success()
+    }
+
+    pub fn is_exit_success(&self) -> bool {
+        self.is_reported_success()
+    }
+
+    pub fn is_failure(&self) -> bool {
+        matches!(self, ExitStatus::Known(c) if *c != 0)
+    }
+
+    pub fn is_neutral(&self) -> bool {
+        !self.is_success() && !self.is_failure()
+    }
+
+    // method removed: is_verified_success (renamed to is_reported_success)
+
+    /// Internal placeholder used in the legacy non-null `exit_code` column
+    /// for unknown rows, so old `exit_code = 0` query paths cannot misread
+    /// them as successful.
+    pub(crate) const UNKNOWN_PLACEHOLDER: i32 = -1;
+
+    pub fn from_db(status: &str, code: i32) -> Self {
+        match status {
+            "known" => ExitStatus::Known(code),
+            "unknown" => ExitStatus::Unknown,
+            _ => ExitStatus::Legacy(code),
+        }
+    }
+
+    pub fn as_db(&self) -> &'static str {
+        match self {
+            ExitStatus::Known(_) => "known",
+            ExitStatus::Unknown => "unknown",
+            ExitStatus::Legacy(_) => "legacy",
+        }
+    }
+}
+
+impl std::fmt::Display for ExitStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ExitStatus::Known(c) => write!(f, "{}", c),
+            ExitStatus::Unknown => write!(f, "unknown"),
+            ExitStatus::Legacy(c) => write!(f, "{} (legacy/unverified)", c),
+        }
+    }
+}
+
+/// Provenance of a recorded command duration. `Observed` is an interval
+/// between two PTY read-completion observations only; it is not shell
+/// runtime. `Unknown` means no honest interval could be measured (missing,
+/// coalesced or non-increasing observations). `Legacy` preserves a
+/// historical numeric value with unrecoverable provenance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Duration {
+    /// Interval measured from PTY-read observations.
+    Observed(u64),
+    /// No honest observed interval.
+    Unknown,
+    /// Retained unverified historical value.
+    Legacy(u64),
+}
+
+impl Duration {
+    pub fn ms(&self) -> Option<u64> {
+        match self {
+            Duration::Observed(ms) | Duration::Legacy(ms) => Some(*ms),
+            Duration::Unknown => None,
+        }
+    }
+
+    pub fn is_observed(&self) -> bool {
+        matches!(self, Duration::Observed(_))
+    }
+
+    pub fn is_unknown(&self) -> bool {
+        matches!(self, Duration::Unknown)
+    }
+
+    pub fn is_legacy(&self) -> bool {
+        matches!(self, Duration::Legacy(_))
+    }
+
+    pub fn from_db(status: &str, ms: u64) -> Self {
+        match status {
+            "observed" => Duration::Observed(ms),
+            "unknown" => Duration::Unknown,
+            _ => Duration::Legacy(ms),
+        }
+    }
+
+    pub fn as_db(&self) -> &'static str {
+        match self {
+            Duration::Observed(_) => "observed",
+            Duration::Unknown => "unknown",
+            Duration::Legacy(_) => "legacy",
+        }
+    }
+}
+
+impl std::fmt::Display for Duration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Duration::Observed(ms) => write!(f, "{}ms", ms),
+            Duration::Unknown => write!(f, "unknown"),
+            Duration::Legacy(ms) => write!(f, "{}ms (legacy/unverified)", ms),
+        }
+    }
+}
+
+/// Shell process context only. Neither the execution nor the completion
+/// directory of a command can be established from a recorder pump.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cwd {
+    ProcessAtPump(String),
+    Legacy(String),
+    Unknown,
+}
+
+impl Cwd {
+    fn from_db(status: &str, path: String) -> Self {
+        match status {
+            _ if path.is_empty() => Self::Unknown,
+            "process_at_pump" => Self::ProcessAtPump(path),
+            "legacy" => Self::Legacy(path),
+            _ => Self::Unknown,
+        }
+    }
+
+    fn as_db(&self) -> (&str, &str) {
+        match self {
+            Self::ProcessAtPump(path) if !path.is_empty() => ("process_at_pump", path),
+            Self::Legacy(path) if !path.is_empty() => ("legacy", path),
+            _ => ("unknown", ""),
+        }
+    }
+}
+
+impl std::fmt::Display for Cwd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ProcessAtPump(path) if !path.is_empty() => {
+                write!(f, "process at pump: {}", scrub_secrets(path))
+            }
+            Self::Legacy(path) if !path.is_empty() => {
+                write!(f, "legacy/unverified: {}", scrub_secrets(path))
+            }
+            _ => f.write_str("unknown"),
+        }
+    }
+}
+
+/// Recorded context only. A pump-time query cannot establish the branch
+/// at execution, repository identity, or verification of an outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitBranch {
+    QueriedAtPump(String),
+    Legacy(String),
+    Unknown,
+}
+
+impl GitBranch {
+    /// Optional inline metadata, including its leading separator.
+    pub fn tag(&self) -> String {
+        match self {
+            Self::Legacy(name) | Self::QueriedAtPump(name) if !name.is_empty() => {
+                format!(" [branch {self}]")
+            }
+            _ => String::new(),
+        }
+    }
+
+    fn from_db(row: &rusqlite::Row<'_>, cwd: &Cwd) -> Result<Self> {
+        let name = row.get_ref("git_branch")?.as_str()?;
+        Ok(match row.get_ref("git_branch_status")?.as_str()? {
+            _ if name.is_empty() => Self::Unknown,
+            "queried_at_pump" if matches!(cwd, Cwd::ProcessAtPump(_)) => {
+                Self::QueriedAtPump(scrub_secrets(name))
+            }
+            "legacy" => Self::Legacy(scrub_secrets(name)),
+            _ => Self::Unknown,
+        })
+    }
+
+    fn as_db(&self, cwd: &Cwd) -> (&str, &str) {
+        match self {
+            Self::QueriedAtPump(name)
+                if !name.is_empty()
+                    && matches!(cwd, Cwd::ProcessAtPump(path) if !path.is_empty()) =>
+            {
+                ("queried_at_pump", name)
+            }
+            Self::Legacy(name) if !name.is_empty() => ("legacy", name),
+            _ => ("unknown", ""),
+        }
+    }
+}
+
+impl std::fmt::Display for GitBranch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::QueriedAtPump(name) if !name.is_empty() => {
+                write!(f, "Git query at pump: {}", scrub_secrets(name))
+            }
+            Self::Legacy(name) if !name.is_empty() => {
+                write!(f, "legacy/unverified: {}", scrub_secrets(name))
+            }
+            _ => f.write_str("unknown"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Block {
     pub id: i64,
     pub session: String,
     pub command: String,
     pub output: String,
-    pub exit_code: i32,
-    pub cwd: String,
-    /// Branch the command ran on. Empty when there is none to name: not
-    /// a repo, no git binary, detached HEAD, or a repo with no commits.
-    pub git_branch: String,
-    pub duration_ms: u64,
+    /// Canonical typed exit status. This is the only public exit field;
+    /// SQL storage code and provenance are derived from it in `append`.
+    pub exit_status: ExitStatus,
+    pub cwd: Cwd,
+    pub git_branch: GitBranch,
+    /// Typed provenance of the recorded duration. `Observed` is a PTY-read
+    /// observation interval only; `Unknown` means no honest interval could
+    /// be measured; `Legacy` preserves a historical numeric value with
+    /// unrecoverable provenance.
+    pub duration: Duration,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,6 +399,7 @@ impl Store {
 
     pub fn open(path: &str) -> Result<Self> {
         let conn = Connection::open(path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let store = Store { conn };
         store.init()?;
         Ok(store)
@@ -137,6 +423,30 @@ impl Store {
     }
 
     fn init(&self) -> Result<()> {
+        // Read-only fast path: if the schema is already current, do not
+        // acquire any write lock. This keeps latest-schema opens working
+        // under a reserved/exclusive lock held by another connection.
+        if self.schema_current() {
+            return Ok(());
+        }
+        // Initialization/migration may need to write: acquire the write lock.
+        self.conn.execute("BEGIN IMMEDIATE", [])?;
+        let result = (|| {
+            // Re-check under the lock; another connection may have migrated.
+            if self.schema_current() {
+                return Ok(());
+            }
+            self.init_inner()
+        })();
+        if result.is_ok() {
+            self.conn.execute("COMMIT", [])?;
+        } else {
+            let _ = self.conn.execute("ROLLBACK", []);
+        }
+        result
+    }
+
+    fn init_inner(&self) -> Result<()> {
         self.conn.execute(
             "CREATE TABLE IF NOT EXISTS blocks (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -144,9 +454,13 @@ impl Store {
                 command     TEXT NOT NULL,
                 output      TEXT NOT NULL DEFAULT '',
                 exit_code   INTEGER NOT NULL DEFAULT 0,
+                exit_status TEXT NOT NULL DEFAULT 'legacy',
                 cwd         TEXT NOT NULL DEFAULT '',
                 git_branch  TEXT NOT NULL DEFAULT '',
-                duration_ms INTEGER NOT NULL DEFAULT 0
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                duration_status TEXT NOT NULL DEFAULT 'legacy',
+                cwd_status TEXT NOT NULL DEFAULT 'legacy',
+                git_branch_status TEXT NOT NULL DEFAULT 'legacy'
             )",
             (),
         )?;
@@ -157,6 +471,30 @@ impl Store {
         if !self.has_column("git_branch")? {
             self.conn.execute(
                 "ALTER TABLE blocks ADD COLUMN git_branch TEXT NOT NULL DEFAULT ''",
+                (),
+            )?;
+        }
+        if !self.has_column("exit_status")? {
+            self.conn.execute(
+                "ALTER TABLE blocks ADD COLUMN exit_status TEXT NOT NULL DEFAULT 'legacy'",
+                (),
+            )?;
+        }
+        if !self.has_column("duration_status")? {
+            self.conn.execute(
+                "ALTER TABLE blocks ADD COLUMN duration_status TEXT NOT NULL DEFAULT 'legacy'",
+                (),
+            )?;
+        }
+        if !self.has_column("cwd_status")? {
+            self.conn.execute(
+                "ALTER TABLE blocks ADD COLUMN cwd_status TEXT NOT NULL DEFAULT 'legacy'",
+                (),
+            )?;
+        }
+        if !self.has_column("git_branch_status")? {
+            self.conn.execute(
+                "ALTER TABLE blocks ADD COLUMN git_branch_status TEXT NOT NULL DEFAULT 'legacy'",
                 (),
             )?;
         }
@@ -192,45 +530,148 @@ impl Store {
     }
 
     fn has_column(&self, name: &str) -> Result<bool> {
-        let mut stmt = self.conn.prepare("PRAGMA table_info(blocks)")?;
+        let cols = self.table_columns("blocks")?;
+        Ok(cols.iter().any(|c| c == name))
+    }
+
+    fn has_table(&self, name: &str) -> Result<bool> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1")?;
+        let exists = stmt.exists([name])?;
+        Ok(exists)
+    }
+
+    fn has_index(&self, name: &str) -> Result<bool> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1")?;
+        let exists = stmt.exists([name])?;
+        Ok(exists)
+    }
+
+    fn table_columns(&self, table: &str) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!("PRAGMA table_info({})", table))?;
         let mut rows = stmt.query([])?;
+        let mut cols = Vec::new();
         while let Some(row) = rows.next()? {
             let column: String = row.get(1)?;
-            if column == name {
-                return Ok(true);
-            }
+            cols.push(column);
         }
-        Ok(false)
+        Ok(cols)
+    }
+
+    fn has_columns(&self, table: &str, required: &[&str]) -> Result<bool> {
+        if !self.has_table(table)? {
+            return Ok(false);
+        }
+        let cols = self.table_columns(table)?;
+        Ok(required.iter().all(|c| cols.iter().any(|x| x == *c)))
+    }
+
+    /// Read-only check that every table/column/index required by the
+    /// current schema is present. Used as a fast path before taking any
+    /// write lock.
+    fn schema_current(&self) -> bool {
+        // blocks
+        if !self
+            .has_columns(
+                "blocks",
+                &[
+                    "id",
+                    "session",
+                    "command",
+                    "output",
+                    "exit_code",
+                    "exit_status",
+                    "cwd",
+                    "git_branch",
+                    "duration_ms",
+                    "duration_status",
+                    "cwd_status",
+                    "git_branch_status",
+                ],
+            )
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        if !self.has_index("idx_blocks_session").unwrap_or(false) {
+            return false;
+        }
+        // missions
+        if !self
+            .has_columns(
+                "missions",
+                &["id", "title", "description", "created_at", "updated_at"],
+            )
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        // mission_commands
+        if !self
+            .has_columns(
+                "mission_commands",
+                &[
+                    "mission_id",
+                    "block_id",
+                    "session",
+                    "provenance",
+                    "created_at",
+                ],
+            )
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        if !self
+            .has_index("idx_mission_commands_mission")
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        if !self
+            .has_index("idx_mission_commands_block")
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        true
     }
 
     pub fn append(&self, block: &Block) -> Result<i64> {
-        let duration_ms = i64::try_from(block.duration_ms)
-            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-        // Secrets must never reach the store: pasted keys echo through the
-        // PTY onto recorded rows (seen live with an OpenRouter key). Scrub
-        // command and output at the single write path. The branch goes
-        // through the same scrub: it is not a secret, but it is arbitrary
-        // user text and this is the one place rows are written.
+        // Secrets must never reach the store...
         let command = scrub_secrets(&block.command);
         let output = scrub_secrets(&block.output);
-        let git_branch = scrub_secrets(&block.git_branch);
-        // Working-directory metadata is arbitrary user text and may carry
-        // token-shaped secrets (e.g. a directory whose name embeds a key).
-        // Scrub it at the same single write path as the other fields. This
-        // is best-effort: a path containing a secret becomes unusable as a
-        // path, which is the intended tradeoff.
-        let cwd = scrub_secrets(&block.cwd);
+        let (git_branch_status, name) = block.git_branch.as_db(&block.cwd);
+        let git_branch = scrub_secrets(name);
+        let (cwd_status, path) = block.cwd.as_db();
+        let cwd = scrub_secrets(path);
+        let sql_exit_code = match block.exit_status {
+            ExitStatus::Known(code) | ExitStatus::Legacy(code) => code,
+            ExitStatus::Unknown => ExitStatus::UNKNOWN_PLACEHOLDER,
+        };
+        let sql_duration_ms = i64::try_from(block.duration.ms().unwrap_or(0))
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        let sql_duration_status = block.duration.as_db();
         self.conn.execute(
-            "INSERT INTO blocks (session, command, output, exit_code, cwd, git_branch, duration_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO blocks (session, command, output, exit_code, exit_status, cwd, git_branch, duration_ms, duration_status, cwd_status, git_branch_status)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 block.session,
                 command,
                 output,
-                block.exit_code,
+                sql_exit_code,
+                block.exit_status.as_db(),
                 cwd,
                 git_branch,
-                duration_ms,
+                sql_duration_ms,
+                sql_duration_status,
+                cwd_status,
+                git_branch_status,
             ],
         )?;
         Ok(self.conn.last_insert_rowid())
@@ -349,7 +790,7 @@ impl Store {
 
     pub fn get(&self, id: i64) -> Result<Block> {
         self.conn.query_row(
-            "SELECT id, session, command, output, exit_code, cwd, git_branch, duration_ms
+            "SELECT id, session, command, output, exit_code, exit_status, cwd, git_branch, duration_ms, duration_status, cwd_status, git_branch_status
              FROM blocks WHERE id = ?1",
             params![id],
             row_to_block,
@@ -358,7 +799,7 @@ impl Store {
 
     pub fn list(&self, session: &str) -> Result<Vec<Block>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, session, command, output, exit_code, cwd, git_branch, duration_ms
+            "SELECT id, session, command, output, exit_code, exit_status, cwd, git_branch, duration_ms, duration_status, cwd_status, git_branch_status
              FROM blocks WHERE session = ?1 ORDER BY id ASC",
         )?;
         let rows = stmt.query_map(params![session], row_to_block)?;
@@ -383,27 +824,31 @@ impl Store {
             return Ok(Vec::new());
         }
         let mut stmt = self.conn.prepare(
-            "SELECT id, session, command, exit_code, cwd, git_branch, duration_ms
+            "SELECT id, session, command, exit_code, exit_status, cwd, git_branch, duration_ms, duration_status, cwd_status, git_branch_status
              FROM blocks WHERE session = ?1 ORDER BY id DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![session, limit as i64], |row| {
-            let raw_duration: i64 = row.get(6)?;
+            let raw_duration: i64 = row.get(7)?;
             let duration_ms = u64::try_from(raw_duration).map_err(|e| {
                 rusqlite::Error::FromSqlConversionFailure(
-                    6,
+                    7,
                     rusqlite::types::Type::Integer,
                     Box::new(e),
                 )
             })?;
+            let duration_status: String = row.get(8)?;
+            let code: i32 = row.get(3)?;
+            let status = ExitStatus::from_db(&row.get::<_, String>(4)?, code);
+            let cwd = Cwd::from_db(row.get_ref(9)?.as_str()?, row.get(5)?);
             Ok(Block {
                 id: row.get(0)?,
                 session: row.get(1)?,
                 command: row.get(2)?,
                 output: String::new(),
-                exit_code: row.get(3)?,
-                cwd: row.get(4)?,
-                git_branch: row.get(5)?,
-                duration_ms,
+                exit_status: status,
+                git_branch: GitBranch::from_db(row, &cwd)?,
+                cwd,
+                duration: Duration::from_db(&duration_status, duration_ms),
             })
         })?;
         let mut blocks: Vec<Block> = rows.collect::<Result<Vec<_>>>()?;
@@ -424,27 +869,34 @@ impl Store {
             return Ok(Vec::new());
         }
         let mut stmt = self.conn.prepare(
-            "SELECT id, session, command, exit_code, cwd, git_branch, duration_ms
+            "SELECT id, session, command, exit_code, exit_status, cwd, git_branch, duration_ms, duration_status, cwd_status, git_branch_status
              FROM blocks ORDER BY id DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(rusqlite::params![limit as i64], |row| {
-            let raw_duration: i64 = row.get(6)?;
+            let raw_duration: i64 = row.get(7)?;
             let duration_ms = u64::try_from(raw_duration).map_err(|e| {
                 rusqlite::Error::FromSqlConversionFailure(
-                    6,
+                    7,
                     rusqlite::types::Type::Integer,
                     Box::new(e),
                 )
             })?;
+            let duration_status: String = row.get(8)?;
+            let code: i32 = row.get(3)?;
+            let status = ExitStatus::from_db(&row.get::<_, String>(4)?, code);
+            let cwd = Cwd::from_db(
+                row.get_ref(9)?.as_str()?,
+                scrub_secrets(&row.get::<_, String>(5)?),
+            );
             Ok(Block {
                 id: row.get(0)?,
                 session: row.get(1)?,
                 command: scrub_secrets(&row.get::<_, String>(2)?),
                 output: String::new(),
-                exit_code: row.get(3)?,
-                cwd: scrub_secrets(&row.get::<_, String>(4)?),
-                git_branch: scrub_secrets(&row.get::<_, String>(5)?),
-                duration_ms,
+                exit_status: status,
+                git_branch: GitBranch::from_db(row, &cwd)?,
+                cwd,
+                duration: Duration::from_db(&duration_status, duration_ms),
             })
         })?;
         let mut blocks: Vec<Block> = rows.collect::<Result<Vec<_>>>()?;
@@ -474,7 +926,7 @@ impl Store {
     /// Newest blocks across sessions, most recent last (display order).
     pub fn recent(&self, limit: usize) -> Result<Vec<Block>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, session, command, output, exit_code, cwd, git_branch, duration_ms
+            "SELECT id, session, command, output, exit_code, exit_status, cwd, git_branch, duration_ms, duration_status, cwd_status, git_branch_status
              FROM blocks ORDER BY id DESC LIMIT ?1",
         )?;
         let rows: Vec<Block> = stmt
@@ -500,7 +952,7 @@ impl Store {
         let pattern = format!("{escaped}%");
         let mut stmt = self.conn.prepare(
             "SELECT command FROM blocks
-             WHERE command LIKE ?1 ESCAPE '\\' AND command != ?2 AND exit_code = 0
+             WHERE command LIKE ?1 ESCAPE '\\' AND command != ?2 AND exit_code = 0 AND exit_status = 'known'
              ORDER BY id DESC LIMIT 1",
         )?;
         let mut rows = stmt.query_map(params![pattern, prefix], |row| row.get::<_, String>(0))?;
@@ -545,8 +997,8 @@ impl Store {
                 out.push('\n');
             }
             out.push_str(&format!(
-                "[exit {}, {}ms]\n",
-                block.exit_code, block.duration_ms
+                "[exit {}, {}]\n",
+                block.exit_status, block.duration
             ));
         }
         Ok(out)
@@ -792,7 +1244,7 @@ impl Store {
     }
 
     pub fn mission_command_block(&self, block_id: i64, session: &str) -> Result<Option<Block>> {
-        let mut stmt = self.conn.prepare("SELECT id, session, command, output, exit_code, cwd, git_branch, duration_ms FROM blocks WHERE id = ?1 AND session = ?2")?;
+        let mut stmt = self.conn.prepare("SELECT id, session, command, output, exit_code, exit_status, cwd, git_branch, duration_ms, duration_status, cwd_status, git_branch_status FROM blocks WHERE id = ?1 AND session = ?2")?;
         let mut rows = stmt.query(rusqlite::params![block_id, session])?;
         if let Some(row) = rows.next()? {
             Ok(Some(row_to_block(row)?))
@@ -803,19 +1255,23 @@ impl Store {
 }
 
 fn row_to_block(row: &rusqlite::Row<'_>) -> Result<Block> {
-    let raw_duration: i64 = row.get(7)?;
+    let raw_duration: i64 = row.get(8)?;
     let duration_ms = u64::try_from(raw_duration).map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Integer, Box::new(e))
+        rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Integer, Box::new(e))
     })?;
+    let duration_status: String = row.get(9)?;
+    let code: i32 = row.get(4)?;
+    let status = ExitStatus::from_db(&row.get::<_, String>(5)?, code);
+    let cwd = Cwd::from_db(row.get_ref(10)?.as_str()?, row.get(6)?);
     Ok(Block {
         id: row.get(0)?,
         session: row.get(1)?,
         command: row.get(2)?,
         output: row.get(3)?,
-        exit_code: row.get(4)?,
-        cwd: row.get(5)?,
-        git_branch: row.get(6)?,
-        duration_ms,
+        exit_status: status,
+        git_branch: GitBranch::from_db(row, &cwd)?,
+        cwd,
+        duration: Duration::from_db(&duration_status, duration_ms),
     })
 }
 

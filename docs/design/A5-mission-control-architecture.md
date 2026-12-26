@@ -328,7 +328,7 @@ This is the honesty contract. Every cell rendered in the rail or inspector maps 
 | `Observed` | Read directly from a live source | exit code from OSC 133 `D;<code>`; command text from a recorded `Block` |
 | `Inferred` | Derived by a local, stated rule | "failed" = `exit_code != 0`; "running" = `ShellState::phase == Running` |
 | `Linked` | An explicit user action created the association | **P2-A: none.** Mission linking lands in P3 |
-| `Unknown` | No source. Rendered `—`, never a value | `Block.git_branch` is `""` when not in a repo → render `—`, never "main" |
+| `Unknown` | No source. Rendered `—`, never a value | `GitBranch::Unknown` gives no repository or HEAD diagnosis |
 
 **Hard prohibitions for P2-A (each maps to a charter non-negotiable):**
 
@@ -613,8 +613,8 @@ there, exactly as `wrap_ghost` already is (`renderer.rs:678-704`).
 | Session exit code | `Option<u32>` | `zet_pty::shell::ShellState::last_exit()` — OSC 133 `D;<code>` | Observed |
 | Session phase | `zet_pty::shell::Phase` | `ShellState::phase()` — OSC 133 `B`/`C`/`D` | Observed |
 | Observed command | `zet_blocks::Block` | `Recorder::blocks()` → SQLite | Observed |
-| Command exit / duration / branch | `Block.exit_code` / `.duration_ms` / `.git_branch` | recorded at the `D` marker | Observed |
-| Branch when unknown | `""` | `Block.git_branch` is empty when there is no branch to name | Unknown → `—` |
+| Command exit / duration | `Block.exit_code` / `.duration_ms` | recorded at the `D` marker | Observed |
+| Recorded branch | `Block.git_branch` | Git query at pump, legacy/unverified, or unknown | Context only |
 | Decision row | `zet_agent::JournalEntry` | `Tab.last_journal` (loaded at spawn, updated per turn) | Observed |
 | Tier / approval / executed | `JournalEntry.tier` / `.approval` / `.approved` / `.executed` | `zet_policy` + the agent | Observed |
 | Undo availability | `Option<zet_agent::Checkpoint>` | `JournalEntry.checkpoint` | Observed |
@@ -808,7 +808,7 @@ over 10 % on any gate blocks the slice.
 | | `terminal_never_drops_below_the_minimum` | property test over `cols ∈ 20..=500` |
 | | `the_tab_bar_row_is_counted_exactly_once` | with `bar_rows = 1`, the terminal viewport's `y == 1` and its `rows == rows - 1`; with `bar_rows = 0`, `y == 0`. A pixel at the top of the grid maps to grid row 0 in both cases — the double-count guard (§4.1) |
 | | `mode_presets_round_trip` | `LayoutMode::next()` cycles exactly three states |
-| `panels.rs` | `empty_git_branch_renders_as_unknown` | `Block.git_branch == ""` → `Provenance::Unknown`, value `"—"` |
+| `panels.rs` | `empty_git_branch_renders_as_unknown` | `Block.git_branch == GitBranch::Unknown` → `Provenance::Unknown`, value `"—"` |
 | | `failed_command_is_inferred_from_the_exit_code` | `exit_code != 0` → `Provenance::Inferred` |
 | | `no_decisions_section_without_an_agent_turn` | empty journal → the section is absent, not "no decisions" |
 | | `no_verification_section_is_ever_produced` | the snapshot type has **no** verification field — a compile-time guarantee |

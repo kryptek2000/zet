@@ -9,6 +9,9 @@ use std::sync::Arc;
 use winit::window::Window;
 
 use crate::atlas::{Atlas, Slot};
+use crate::perf::{
+    account_if_enabled, acquisition_outcome, enabled_instant, lookup_cached, CacheKind, PerfAccount,
+};
 use crate::presentation::UiTextStyle;
 use crate::quad::{cell_quad, solid_rect_px, solid_triangle_px, textured_rect_px, Rgba, Vertex};
 use crate::text::Shaper;
@@ -35,6 +38,16 @@ struct UiClusterKey {
     line_height_bits: u32,
     weight: u16,
     family: crate::presentation::UiFontFamily,
+}
+
+fn ui_cluster_key(cluster: &str, style: UiTextStyle) -> UiClusterKey {
+    UiClusterKey {
+        cluster: cluster.into(),
+        size_bits: style.size_px.to_bits(),
+        line_height_bits: style.line_height_px.to_bits(),
+        weight: style.weight,
+        family: style.family,
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -220,6 +233,7 @@ struct UiAtlasState {
     glyphs: HashMap<UiGlyphKey, UiGlyph>,
     clusters: HashMap<UiClusterKey, UiGlyph>,
     reset_pending: bool,
+    solid_slot: Option<Slot>,
 }
 
 impl UiAtlasState {
@@ -229,7 +243,15 @@ impl UiAtlasState {
             glyphs: HashMap::new(),
             clusters: HashMap::new(),
             reset_pending: false,
+            solid_slot: None,
         }
+    }
+
+    fn reserve_solid(&mut self) -> Option<Slot> {
+        if self.solid_slot.is_none() {
+            self.solid_slot = self.packer.alloc(1, 1);
+        }
+        self.solid_slot
     }
 
     fn stage_raster(&mut self, raster: &crate::text::UiGlyphRaster) -> UiGlyph {
@@ -275,6 +297,9 @@ impl UiAtlasState {
         self.packer.reset();
         self.glyphs.clear();
         self.clusters.clear();
+        if self.solid_slot.is_some() {
+            self.solid_slot = self.packer.alloc(1, 1);
+        }
         ui_quads.clear();
         true
     }
@@ -715,6 +740,279 @@ fn ghostty_rich_cell_plan(
     }
 }
 
+const GHOSTTY_CURSOR_MAX_RECTS: usize = 4;
+
+/// Minimum shared UI vertex queue capacity: every fixed cursor-overlay rect
+/// emits six vertices, so a sparse/blank frame containing only a bar,
+/// underline, or hollow-block cursor never reallocates this queue. Ordinary UI
+/// text still shares the queue and may grow it.
+const GHOSTTY_CURSOR_OVERLAY_MAX_VERTICES: usize = GHOSTTY_CURSOR_MAX_RECTS * 6;
+
+fn new_ui_quads() -> Vec<Vertex> {
+    Vec::with_capacity(GHOSTTY_CURSOR_OVERLAY_MAX_VERTICES)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GhosttyCursorRect {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+}
+
+/// Inline, fixed-capacity cursor overlay rectangles. The draw path never
+/// allocates; the largest shape (a four-sided hollow block) fills all slots.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GhosttyCursorRects {
+    rects: [GhosttyCursorRect; GHOSTTY_CURSOR_MAX_RECTS],
+    len: usize,
+}
+
+impl GhosttyCursorRects {
+    const EMPTY: Self = Self {
+        rects: [GhosttyCursorRect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+        }; GHOSTTY_CURSOR_MAX_RECTS],
+        len: 0,
+    };
+
+    fn with_one(rect: GhosttyCursorRect) -> Self {
+        let mut rects = Self::EMPTY;
+        rects.push(rect);
+        rects
+    }
+
+    fn push(&mut self, rect: GhosttyCursorRect) {
+        debug_assert!(self.len < GHOSTTY_CURSOR_MAX_RECTS);
+        if let Some(slot) = self.rects.get_mut(self.len) {
+            *slot = rect;
+            self.len += 1;
+        }
+    }
+
+    fn as_slice(&self) -> &[GhosttyCursorRect] {
+        &self.rects[..self.len]
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct GhosttyCursorOverlayPlan {
+    cursor_x: usize,
+    cursor_y: usize,
+    block: bool,
+    overlays: GhosttyCursorRects,
+}
+
+fn ghostty_cursor_stroke_rects(
+    left: f32,
+    top: f32,
+    cell_w: f32,
+    cell_h: f32,
+    shape: GhosttyCursorShape,
+) -> GhosttyCursorRects {
+    if cell_w <= 0.0 || cell_h <= 0.0 {
+        return GhosttyCursorRects::EMPTY;
+    }
+    match shape {
+        GhosttyCursorShape::Block => GhosttyCursorRects::EMPTY,
+        GhosttyCursorShape::Bar => {
+            let width = (cell_w / 8.0).floor().max(1.0).min(cell_w);
+            GhosttyCursorRects::with_one(GhosttyCursorRect {
+                x: left,
+                y: top,
+                width,
+                height: cell_h,
+            })
+        }
+        GhosttyCursorShape::Underline => {
+            let height = (cell_h / 8.0).floor().max(1.0).min(cell_h);
+            GhosttyCursorRects::with_one(GhosttyCursorRect {
+                x: left,
+                y: top + cell_h - height,
+                width: cell_w,
+                height,
+            })
+        }
+        GhosttyCursorShape::HollowBlock => {
+            let min_dim = cell_w.min(cell_h);
+            let stroke = (min_dim / 8.0).floor().max(1.0).min(min_dim);
+            if cell_w <= 2.0 * stroke || cell_h <= 2.0 * stroke {
+                GhosttyCursorRects::with_one(GhosttyCursorRect {
+                    x: left,
+                    y: top,
+                    width: cell_w,
+                    height: cell_h,
+                })
+            } else {
+                let inner_height = cell_h - 2.0 * stroke;
+                let mut rects = GhosttyCursorRects::EMPTY;
+                rects.push(GhosttyCursorRect {
+                    x: left,
+                    y: top,
+                    width: cell_w,
+                    height: stroke,
+                });
+                rects.push(GhosttyCursorRect {
+                    x: left,
+                    y: top + cell_h - stroke,
+                    width: cell_w,
+                    height: stroke,
+                });
+                rects.push(GhosttyCursorRect {
+                    x: left,
+                    y: top + stroke,
+                    width: stroke,
+                    height: inner_height,
+                });
+                rects.push(GhosttyCursorRect {
+                    x: left + cell_w - stroke,
+                    y: top + stroke,
+                    width: stroke,
+                    height: inner_height,
+                });
+                rects
+            }
+        }
+    }
+}
+
+fn ghostty_cursor_overlay_plan(
+    frame: &GhosttyRichFrame,
+    draw_vp: Viewport,
+    cell_px: (u32, u32),
+    shape: GhosttyCursorShape,
+) -> Option<GhosttyCursorOverlayPlan> {
+    if !frame.cursor_visible
+        || !frame.cursor_in_bounds()
+        || cell_px.0 == 0
+        || cell_px.1 == 0
+        || draw_vp.cols == 0
+        || draw_vp.rows == 0
+    {
+        return None;
+    }
+    if frame.cursor_x >= draw_vp.cols as usize || frame.cursor_y >= draw_vp.rows as usize {
+        return None;
+    }
+    let cell = frame.cell(frame.cursor_x, frame.cursor_y)?;
+    // Orphan wide pieces have no complete partner: fail safe instead of
+    // drawing over a spacer or an incomplete wide lead.
+    let has_wide_partner = if cell.wide == GhosttyCellWide::SpacerTail {
+        frame.cursor_x > 0
+            && frame
+                .cell(frame.cursor_x - 1, frame.cursor_y)
+                .map(|partner| partner.wide == GhosttyCellWide::Wide)
+                .unwrap_or(false)
+    } else if cell.wide == GhosttyCellWide::Wide {
+        frame.cursor_x + 1 < frame.cols
+            && frame
+                .cell(frame.cursor_x + 1, frame.cursor_y)
+                .map(|partner| partner.wide == GhosttyCellWide::SpacerTail)
+                .unwrap_or(false)
+    } else {
+        true
+    };
+    if !has_wide_partner
+        && (cell.wide == GhosttyCellWide::Wide || cell.wide == GhosttyCellWide::SpacerTail)
+    {
+        return None;
+    }
+    // Infer a validated two-cell wide cursor from the existing frame. A lead
+    // cell is `Wide` with a `SpacerTail` partner; a tail cursor is the same
+    // pair viewed from its second cell. Malformed or orphan pairs stay on the
+    // safe non-wide path.
+    let (lead_x, wide) = if cell.wide == GhosttyCellWide::Wide
+        && frame.cursor_x + 1 < frame.cols
+        && frame
+            .cell(frame.cursor_x + 1, frame.cursor_y)
+            .map(|partner| partner.wide == GhosttyCellWide::SpacerTail)
+            .unwrap_or(false)
+    {
+        (frame.cursor_x, true)
+    } else if cell.wide == GhosttyCellWide::SpacerTail
+        && frame.cursor_x > 0
+        && frame
+            .cell(frame.cursor_x - 1, frame.cursor_y)
+            .map(|partner| partner.wide == GhosttyCellWide::Wide)
+            .unwrap_or(false)
+    {
+        (frame.cursor_x - 1, true)
+    } else {
+        (frame.cursor_x, false)
+    };
+
+    if wide {
+        if lead_x + 1 >= frame.cols {
+            return None;
+        }
+        if frame
+            .cell(lead_x, frame.cursor_y)
+            .map(|lead| lead.wide != GhosttyCellWide::Wide)
+            .unwrap_or(true)
+        {
+            return None;
+        }
+        if frame
+            .cell(lead_x + 1, frame.cursor_y)
+            .map(|tail| tail.wide != GhosttyCellWide::SpacerTail)
+            .unwrap_or(true)
+        {
+            return None;
+        }
+        if lead_x + 2 > frame.cols || lead_x + 2 > draw_vp.cols as usize {
+            return None;
+        }
+    }
+
+    if lead_x >= draw_vp.cols as usize || frame.cursor_y >= draw_vp.rows as usize {
+        return None;
+    }
+    let cursor_x = u32::try_from(lead_x).ok()?;
+    let cursor_y = u32::try_from(frame.cursor_y).ok()?;
+    let (cx, cy) = viewport_cell_origin(draw_vp, cursor_x, cursor_y)?;
+    let cell_w = cell_px.0 as f32;
+    let cell_h = cell_px.1 as f32;
+    let left = cx as f32 * cell_w;
+    let top = cy as f32 * cell_h;
+    let span_w = if wide { cell_w * 2.0 } else { cell_w };
+    let block = if wide {
+        shape == GhosttyCursorShape::Block
+    } else {
+        shape == GhosttyCursorShape::Block || cell.wide != GhosttyCellWide::Narrow
+    };
+    let overlays = if block {
+        GhosttyCursorRects::EMPTY
+    } else {
+        ghostty_cursor_stroke_rects(left, top, span_w, cell_h, shape)
+    };
+    Some(GhosttyCursorOverlayPlan {
+        cursor_x: lead_x,
+        cursor_y: frame.cursor_y,
+        block,
+        overlays,
+    })
+}
+
+fn ghostty_rich_text_style(
+    cell: &GhosttyRichCell,
+    font_size_px: f32,
+    line_height_px: f32,
+) -> UiTextStyle {
+    UiTextStyle {
+        size_px: font_size_px,
+        line_height_px,
+        weight: if cell.bold { 700 } else { 400 },
+        ..crate::presentation::UI_BODY
+    }
+}
+
+fn ui_text_baseline_px(row_top: f32, cell_h: f32, style: UiTextStyle) -> f32 {
+    row_top + ((cell_h - style.line_height_px).max(0.0) * 0.5) + style.baseline_offset()
+}
+
 /// Bottom-visible-row status strip geometry: anchored to the terminal
 /// viewport, clipped to both the viewport and the window cell grid.
 pub fn search_status_viewport(
@@ -841,6 +1139,27 @@ impl Renderer {
         search: Option<&ViewportSearchOverlay>,
         background: Rgba,
     ) {
+        self.draw_ghostty_rich_frame_with_search_background_and_cursor_shape(
+            frame,
+            vp,
+            search,
+            background,
+            GhosttyCursorShape::Block,
+        );
+    }
+
+    /// Shape-aware rich-frame draw path. Block keeps the existing fill and
+    /// inverted ink; non-block shapes overlay bounded cell-clipped strokes on
+    /// top of normal cell fill, selection/search styling and glyph ink.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_ghostty_rich_frame_with_search_background_and_cursor_shape(
+        &mut self,
+        frame: &GhosttyRichFrame,
+        vp: Viewport,
+        search: Option<&ViewportSearchOverlay>,
+        background: Rgba,
+        cursor_shape: GhosttyCursorShape,
+    ) {
         self.quads.clear();
         self.ui_quads.clear();
         let (window_cols, window_rows) = self.window_cell_dimensions();
@@ -864,10 +1183,7 @@ impl Renderer {
                 ));
             }
         }
-        let cursor_visible = frame.cursor_visible
-            && frame.cursor_in_bounds()
-            && frame.cursor_x < draw_vp.cols as usize
-            && frame.cursor_y < draw_vp.rows as usize;
+        let cursor_plan = ghostty_cursor_overlay_plan(frame, draw_vp, (cw, ch), cursor_shape);
         let max_y = frame.rows.min(draw_vp.rows as usize);
         let max_x = frame.cols.min(draw_vp.cols as usize);
         for y in 0..max_y {
@@ -878,13 +1194,28 @@ impl Renderer {
                 let Some((cx, cy)) = viewport_cell_origin(draw_vp, x as u32, y as u32) else {
                     continue;
                 };
-                let cursor_here = cursor_visible && x == frame.cursor_x && y == frame.cursor_y;
+                let cursor_wide = cursor_plan.as_ref().is_some_and(|plan| {
+                    plan.cursor_x + 1 < frame.cols
+                        && frame
+                            .cell(plan.cursor_x, plan.cursor_y)
+                            .map(|lead| lead.wide == GhosttyCellWide::Wide)
+                            .unwrap_or(false)
+                        && frame
+                            .cell(plan.cursor_x + 1, plan.cursor_y)
+                            .map(|tail| tail.wide == GhosttyCellWide::SpacerTail)
+                            .unwrap_or(false)
+                });
+                let block_cursor_here = cursor_plan.as_ref().is_some_and(|plan| {
+                    plan.block
+                        && plan.cursor_y == y
+                        && (x == plan.cursor_x || (cursor_wide && x == plan.cursor_x + 1))
+                });
                 let mark = plan.mark_at(y as u32, x as u32);
                 let cell_plan = ghostty_rich_cell_plan(
                     cell,
                     x,
                     draw_vp.cols as usize,
-                    cursor_here,
+                    block_cursor_here,
                     mark,
                     background,
                 );
@@ -901,18 +1232,41 @@ impl Renderer {
                         ));
                     }
                 }
-                if let Some(width_cells) = cell_plan.glyph_width {
-                    let text = cell.grapheme.to_string();
-                    self.draw_text_row_cluster_width(
-                        draw_vp,
-                        y as u32,
-                        x as u32,
-                        &text,
-                        cell_plan.ink,
-                        width_cells,
-                    );
-                }
+                self.draw_ghostty_rich_cell_glyph(draw_vp, y as u32, x as u32, cell, cell_plan);
             }
+        }
+        if let Some(cursor_plan) = &cursor_plan {
+            if !cursor_plan.block {
+                self.draw_ghostty_cursor_overlays(
+                    cursor_plan.overlays.as_slice(),
+                    GHOSTTY_CURSOR_RGBA,
+                );
+            }
+        }
+    }
+
+    fn draw_ghostty_cursor_overlays(&mut self, overlays: &[GhosttyCursorRect], color: Rgba) {
+        let Some(slot) = self.ui_atlas.solid_slot else {
+            return;
+        };
+        let uv = [
+            (slot.x as f32 + 0.5) / self.ui_atlas_size.0 as f32,
+            (slot.y as f32 + 0.5) / self.ui_atlas_size.1 as f32,
+        ];
+        for rect in overlays {
+            let x1 = rect.x + rect.width;
+            let y1 = rect.y + rect.height;
+            if !(rect.width > 0.0
+                && rect.height > 0.0
+                && rect.x.is_finite()
+                && rect.y.is_finite()
+                && x1.is_finite()
+                && y1.is_finite())
+            {
+                continue;
+            }
+            self.ui_quads
+                .extend(solid_rect_px(rect.x, rect.y, x1, y1, uv, color));
         }
     }
 
@@ -1026,6 +1380,7 @@ pub struct Renderer {
     ui_atlas_size: (u32, u32),
     ui_atlas: UiAtlasState,
     ui_quads: Vec<Vertex>,
+    perf: Option<PerfAccount>,
 }
 
 impl Renderer {
@@ -1271,7 +1626,8 @@ impl Renderer {
             ui_atlas_tex,
             ui_atlas_size: (UI_ATLAS_WIDTH, UI_ATLAS_HEIGHT),
             ui_atlas: UiAtlasState::new(UI_ATLAS_WIDTH, UI_ATLAS_HEIGHT),
-            ui_quads: Vec::new(),
+            ui_quads: new_ui_quads(),
+            perf: None,
         };
         renderer.write_uniform(size.width.max(1), size.height.max(1));
         // Reserve the first atlas slot as a solid-white texel for bg fills.
@@ -1279,6 +1635,9 @@ impl Renderer {
             let (cw, ch) = (renderer.cell_w as u32, renderer.cell_h as u32);
             renderer.write_slot(&slot, &vec![255u8; cw as usize * ch as usize * 4], cw, ch);
             renderer.bg_slot = Some(slot);
+        }
+        if let Some(slot) = renderer.ui_atlas.reserve_solid() {
+            renderer.write_ui_solid(slot);
         }
         Ok(renderer)
     }
@@ -1300,6 +1659,25 @@ impl Renderer {
         (self.cell_w as u32, self.cell_h as u32)
     }
 
+    /// Opt in to fixed-size ZET_PERF rendering-efficiency accounting. The
+    /// disabled state leaves `perf` as `None`: no counters, clock reads,
+    /// allocations, or logging happen in the existing draw/render path.
+    pub fn set_perf_enabled(&mut self, enabled: bool) {
+        self.perf = account_if_enabled(enabled);
+    }
+
+    pub fn note_needs_draw_request(&mut self) {
+        if let Some(perf) = self.perf.as_mut() {
+            perf.record_needs_draw_request();
+        }
+    }
+
+    pub fn note_heartbeat_only_request(&mut self) {
+        if let Some(perf) = self.perf.as_mut() {
+            perf.record_heartbeat_only_request();
+        }
+    }
+
     /// Configured default terminal colors as 8-bit RGB triples.
     pub fn default_colors(&self) -> ((u8, u8, u8), (u8, u8, u8)) {
         (
@@ -1313,7 +1691,12 @@ impl Renderer {
     }
 
     fn slot_for(&mut self, c: char) -> Option<Slot> {
-        if let Some(&slot) = self.slots.get(&c) {
+        if let Some(slot) = lookup_cached(
+            &self.slots,
+            &c,
+            self.perf.as_mut(),
+            CacheKind::TerminalGlyphSlot,
+        ) {
             return Some(slot);
         }
         let cov = self.coverage.entry(c).or_insert_with(|| {
@@ -1331,6 +1714,9 @@ impl Renderer {
             Some(s) => s,
             None => {
                 // Atlas full: reset and start over (LRU is a follow-up).
+                if let Some(perf) = &mut self.perf {
+                    perf.record_terminal_atlas_reset();
+                }
                 self.atlas_alloc = Atlas::new(
                     ATLAS_COLS,
                     ATLAS_ROWS,
@@ -1349,7 +1735,7 @@ impl Renderer {
         Some(slot)
     }
 
-    fn write_slot(&self, slot: &Slot, rgba: &[u8], cw: u32, ch: u32) {
+    fn write_slot(&mut self, slot: &Slot, rgba: &[u8], cw: u32, ch: u32) {
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.atlas_tex,
@@ -1373,9 +1759,12 @@ impl Renderer {
                 depth_or_array_layers: 1,
             },
         );
+        if let Some(perf) = &mut self.perf {
+            perf.record_terminal_texture_payload(rgba);
+        }
     }
 
-    fn write_ui_glyph(&self, slot: Slot, raster: &crate::text::UiGlyphRaster) {
+    fn write_ui_glyph(&mut self, slot: Slot, raster: &crate::text::UiGlyphRaster) {
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.ui_atlas_tex,
@@ -1399,6 +1788,35 @@ impl Renderer {
                 depth_or_array_layers: 1,
             },
         );
+        if let Some(perf) = &mut self.perf {
+            perf.record_ui_texture_payload(&raster.pixels);
+        }
+    }
+
+    fn write_ui_solid(&mut self, slot: Slot) {
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.ui_atlas_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: slot.x,
+                    y: slot.y,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[255u8; 4],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
     }
 
     fn ui_glyph(&mut self, character: char, style: UiTextStyle) -> UiGlyph {
@@ -1409,7 +1827,12 @@ impl Renderer {
             weight: style.weight,
             family: style.family,
         };
-        if let Some(&glyph) = self.ui_atlas.glyphs.get(&key) {
+        if let Some(glyph) = lookup_cached(
+            &self.ui_atlas.glyphs,
+            &key,
+            self.perf.as_mut(),
+            CacheKind::UiScalar,
+        ) {
             return glyph;
         }
 
@@ -1434,14 +1857,13 @@ impl Renderer {
     }
 
     fn ui_cluster_glyph(&mut self, cluster: &str, style: UiTextStyle) -> UiGlyph {
-        let key = UiClusterKey {
-            cluster: cluster.into(),
-            size_bits: style.size_px.to_bits(),
-            line_height_bits: style.line_height_px.to_bits(),
-            weight: style.weight,
-            family: style.family,
-        };
-        if let Some(&glyph) = self.ui_atlas.clusters.get(&key) {
+        let key = ui_cluster_key(cluster, style);
+        if let Some(glyph) = lookup_cached(
+            &self.ui_atlas.clusters,
+            &key,
+            self.perf.as_mut(),
+            CacheKind::UiCluster,
+        ) {
             return glyph;
         }
 
@@ -1923,6 +2345,7 @@ impl Renderer {
         row: u32,
         col: u32,
         max_cells: u32,
+        style: UiTextStyle,
     ) -> Option<(f32, f32, u32)> {
         if row >= vp.rows || col >= vp.cols {
             return None;
@@ -1932,12 +2355,9 @@ impl Renderer {
         if row >= clipped.rows || col >= clipped.cols || max_cells == 0 {
             return None;
         }
-        let style = crate::presentation::UI_BODY;
         let x = (clipped.x + col) as f32 * self.cell_w;
         let row_top = (clipped.y + row) as f32 * self.cell_h;
-        let baseline = row_top
-            + ((self.cell_h - style.line_height_px).max(0.0) * 0.5)
-            + style.baseline_offset();
+        let baseline = ui_text_baseline_px(row_top, self.cell_h, style);
         let max_width = clipped
             .cols
             .saturating_sub(col)
@@ -1955,29 +2375,35 @@ impl Renderer {
         ink: Rgba,
         max_cells: u32,
     ) {
-        let Some((x, baseline, max_width)) = self.text_row_draw_geometry(vp, row, col, max_cells)
+        let style = crate::presentation::UI_BODY;
+        let Some((x, baseline, max_width)) =
+            self.text_row_draw_geometry(vp, row, col, max_cells, style)
         else {
             return;
         };
-        let style = crate::presentation::UI_BODY;
         self.draw_ui_text_px(x, baseline, text, style, ink, Some(max_width));
     }
 
-    fn draw_text_row_cluster_width(
+    fn draw_ghostty_rich_cell_glyph(
         &mut self,
         vp: Viewport,
         row: u32,
         col: u32,
-        cluster: &str,
-        ink: Rgba,
-        max_cells: u32,
+        cell: &GhosttyRichCell,
+        plan: GhosttyRichCellPlan,
     ) {
-        let Some((x, baseline, max_width)) = self.text_row_draw_geometry(vp, row, col, max_cells)
+        let Some(width_cells) = plan.glyph_width else {
+            return;
+        };
+        let (font_size_px, line_height_px) = self.shaper.cell_size();
+        let style = ghostty_rich_text_style(cell, font_size_px, line_height_px);
+        let Some((x, baseline, max_width)) =
+            self.text_row_draw_geometry(vp, row, col, width_cells, style)
         else {
             return;
         };
-        let style = crate::presentation::UI_BODY;
-        self.draw_ui_cluster_px(x, baseline, cluster, style, ink, Some(max_width));
+        let text = cell.grapheme.to_string();
+        self.draw_ui_cluster_px(x, baseline, &text, style, plan.ink, Some(max_width));
     }
 
     /// A one-cell-wide vertical rule spanning rows `[y0, y1)` at column
@@ -2592,8 +3018,23 @@ impl Renderer {
     }
 
     pub fn render(&mut self) {
+        self.render_inner();
+        if let Some(now) = enabled_instant(self.perf.is_some(), std::time::Instant::now) {
+            if let Some(perf) = self.perf.as_mut() {
+                if let Some(window) = perf.finish_redraw(now) {
+                    eprintln!("{}", window.format());
+                }
+            }
+        }
+    }
+
+    fn render_inner(&mut self) {
         use wgpu::CurrentSurfaceTexture as Cst;
-        let frame = match self.surface.get_current_texture() {
+        let result = self.surface.get_current_texture();
+        if let Some(perf) = self.perf.as_mut() {
+            perf.record_acquisition(acquisition_outcome(&result));
+        }
+        let frame = match result {
             Cst::Success(frame) | Cst::Suboptimal(frame) => frame,
             Cst::Outdated | Cst::Lost => {
                 self.surface.configure(&self.device, &self.config);
@@ -2623,6 +3064,9 @@ impl Renderer {
                 (terminal_vertices * 32) as u64,
                 bytemuck::cast_slice(&self.ui_quads),
             );
+        }
+        if let Some(perf) = self.perf.as_mut() {
+            perf.record_vertex_uploads(terminal_vertices, ui_vertices);
         }
         let mut encoder = self
             .device
@@ -2661,6 +3105,11 @@ impl Renderer {
             }
         }
         self.queue.submit(Some(encoder.finish()));
+        if let Some(now) = enabled_instant(self.perf.is_some(), std::time::Instant::now) {
+            if let Some(perf) = self.perf.as_mut() {
+                perf.record_submission(now);
+            }
+        }
         self.queue.present(frame);
         self.ui_atlas.finish_frame(&mut self.ui_quads);
     }
@@ -3828,6 +4277,17 @@ pub enum GhosttyCellWide {
     SpacerHead,
 }
 
+/// Renderer-facing cursor shape reported by the Ghostty render-state cursor
+/// snapshot. Legacy draw paths default to [`Self::Block`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GhosttyCursorShape {
+    #[default]
+    Block,
+    Bar,
+    Underline,
+    HollowBlock,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct GhosttyCell {
     pub ch: char,
@@ -4002,11 +4462,21 @@ mod ghostty_frame_tests {
 #[cfg(test)]
 mod ghostty_rich_frame_tests {
     use super::{
-        ghostty_rich_cell_plan, ghostty_rich_glyph_width, GhosttyCellWide, GhosttyGrapheme,
-        GhosttyRichCell, GhosttyRichFrame, SearchMark, GHOSTTY_CURSOR_RGBA, GHOSTTY_SELECTION_BG,
-        SEARCH_CUR_RGBA, SEARCH_RGBA,
+        ghostty_cursor_overlay_plan, ghostty_rich_cell_plan, ghostty_rich_glyph_width,
+        ghostty_rich_text_style, new_ui_quads, persist_ui_cluster_glyph, ui_cluster_key,
+        ui_text_baseline_px, GhosttyCellWide, GhosttyCursorOverlayPlan, GhosttyCursorRect,
+        GhosttyCursorRects, GhosttyCursorShape, GhosttyGrapheme, GhosttyRichCell, GhosttyRichFrame,
+        SearchMark, UiClusterKey, UiGlyph, Viewport, GHOSTTY_CURSOR_MAX_RECTS, GHOSTTY_CURSOR_RGBA,
+        GHOSTTY_SELECTION_BG, SEARCH_CUR_RGBA, SEARCH_RGBA,
     };
-    use crate::quad::Rgba;
+    use crate::atlas::Slot;
+    use crate::presentation::{UiFontFamily, UiTextStyle, UI_BODY};
+    use crate::quad::{solid_rect_px, Rgba};
+    use crate::text::Shaper;
+    use std::collections::HashMap;
+
+    const INJECTED_FONT_PX: f32 = 17.25;
+    const INJECTED_LINE_HEIGHT_PX: f32 = 21.5;
 
     fn rich_cell(
         ch: char,
@@ -4140,6 +4610,220 @@ mod ghostty_rich_frame_tests {
     }
 
     #[test]
+    fn ghostty_rich_text_style_maps_bold_and_reset_to_only_weight() {
+        let reset = rich_cell(
+            'b',
+            &[b'b' as u32],
+            GhosttyCellWide::Narrow,
+            Rgba::WHITE,
+            None,
+            false,
+            false,
+        );
+        let mut bold = reset.clone();
+        bold.bold = true;
+
+        let reset_style =
+            ghostty_rich_text_style(&reset, INJECTED_FONT_PX, INJECTED_LINE_HEIGHT_PX);
+        let bold_style = ghostty_rich_text_style(&bold, INJECTED_FONT_PX, INJECTED_LINE_HEIGHT_PX);
+        assert_eq!(
+            reset_style.size_px, INJECTED_FONT_PX,
+            "rich style must use the injected font size, not UI_BODY's 15.5"
+        );
+        assert_eq!(
+            reset_style.line_height_px, INJECTED_LINE_HEIGHT_PX,
+            "rich style must use the injected line height, not UI_BODY's 20"
+        );
+        assert_eq!(
+            reset_style.family,
+            UiFontFamily::Monospace,
+            "rich cells keep the monospace family"
+        );
+        assert_eq!(
+            reset_style.tracking_px, UI_BODY.tracking_px,
+            "rich cells keep UI_BODY tracking"
+        );
+        assert_eq!(bold_style.weight, 700, "bold rich cells request weight 700");
+        assert_eq!(
+            reset_style.weight, 400,
+            "reset rich cells request weight 400"
+        );
+        assert_eq!(
+            bold_style,
+            UiTextStyle {
+                size_px: INJECTED_FONT_PX,
+                line_height_px: INJECTED_LINE_HEIGHT_PX,
+                weight: 700,
+                ..UI_BODY
+            },
+            "bold rich-cell style must preserve family/tracking and use injected metrics"
+        );
+        assert_eq!(
+            reset_style,
+            UiTextStyle {
+                size_px: INJECTED_FONT_PX,
+                line_height_px: INJECTED_LINE_HEIGHT_PX,
+                weight: 400,
+                ..UI_BODY
+            },
+            "reset rich-cell style must preserve family/tracking and use injected metrics"
+        );
+        assert_eq!(
+            UiTextStyle {
+                weight: reset_style.weight,
+                ..bold_style
+            },
+            reset_style,
+            "bold and reset rich-cell styles must differ only in weight"
+        );
+    }
+
+    #[test]
+    fn ghostty_rich_text_style_uses_terminal_shaper_cell_size_metrics() {
+        let cell = rich_cell(
+            'b',
+            &[b'b' as u32],
+            GhosttyCellWide::Narrow,
+            Rgba::WHITE,
+            None,
+            false,
+            false,
+        );
+        let shaper = Shaper::new(17.0);
+        let (font_size, line_height) = shaper.cell_size();
+        assert_eq!(
+            (font_size, line_height),
+            (17.0, 21.25),
+            "fixture must exercise a non-default shaper metric pair"
+        );
+        let style = ghostty_rich_text_style(&cell, font_size, line_height);
+        assert_eq!(
+            style.size_px, font_size,
+            "rich style must use the terminal shaper's font_size"
+        );
+        assert_eq!(
+            style.line_height_px, line_height,
+            "rich style must use the terminal shaper's line_height"
+        );
+        assert_ne!(
+            style.size_px, UI_BODY.size_px,
+            "rich style must not fall back to UI_BODY's 15.5px font size"
+        );
+        assert_eq!(style.weight, 400);
+        assert_eq!(style.family, UiFontFamily::Monospace);
+        assert_eq!(style.tracking_px, UI_BODY.tracking_px);
+    }
+
+    #[test]
+    fn ghostty_rich_placement_baseline_uses_injected_metrics_and_preserves_legacy_body() {
+        let cell = rich_cell(
+            'b',
+            &[b'b' as u32],
+            GhosttyCellWide::Narrow,
+            Rgba::WHITE,
+            None,
+            false,
+            false,
+        );
+        let style = ghostty_rich_text_style(&cell, INJECTED_FONT_PX, INJECTED_LINE_HEIGHT_PX);
+        let baseline = ui_text_baseline_px(40.0, 30.0, style);
+        let expected = 40.0 + (30.0 - INJECTED_LINE_HEIGHT_PX) * 0.5 + INJECTED_FONT_PX * 0.82;
+        assert!(
+            (baseline - expected).abs() < 0.001,
+            "rich baseline {baseline} != expected {expected}"
+        );
+        assert!(
+            (baseline - 58.395).abs() < 0.001,
+            "rich baseline {baseline} must track injected metrics, not UI_BODY"
+        );
+
+        let legacy = ui_text_baseline_px(40.0, 30.0, UI_BODY);
+        assert!(
+            (legacy - 57.71).abs() < 0.001,
+            "legacy UI_BODY baseline changed: {legacy}"
+        );
+
+        let short = ui_text_baseline_px(40.0, 18.0, style);
+        let expected_short = 40.0 + INJECTED_FONT_PX * 0.82;
+        assert!(
+            (short - expected_short).abs() < 0.001,
+            "short-cell rich baseline {short} != expected {expected_short}"
+        );
+    }
+
+    #[test]
+    fn ghostty_rich_bold_and_reset_styles_use_distinct_ui_cluster_cache_keys() {
+        let reset = rich_cell(
+            'g',
+            &[b'g' as u32],
+            GhosttyCellWide::Narrow,
+            Rgba::WHITE,
+            None,
+            false,
+            false,
+        );
+        let mut bold = reset.clone();
+        bold.bold = true;
+
+        let reset_key = ui_cluster_key(
+            "g",
+            ghostty_rich_text_style(&reset, INJECTED_FONT_PX, INJECTED_LINE_HEIGHT_PX),
+        );
+        let bold_key = ui_cluster_key(
+            "g",
+            ghostty_rich_text_style(&bold, INJECTED_FONT_PX, INJECTED_LINE_HEIGHT_PX),
+        );
+        assert_eq!(reset_key.cluster, bold_key.cluster);
+        assert_eq!(reset_key.size_bits, INJECTED_FONT_PX.to_bits());
+        assert_eq!(bold_key.size_bits, INJECTED_FONT_PX.to_bits());
+        assert_eq!(
+            reset_key.line_height_bits,
+            INJECTED_LINE_HEIGHT_PX.to_bits()
+        );
+        assert_eq!(reset_key.family, UiFontFamily::Monospace);
+        assert_eq!(reset_key.weight, 400);
+        assert_eq!(bold_key.weight, 700);
+        assert_ne!(
+            reset_key,
+            ui_cluster_key("g", UI_BODY),
+            "rich cluster cache keys must not reuse UI_BODY metrics"
+        );
+        assert_ne!(
+            reset_key, bold_key,
+            "bold and reset rich cells must not share a UI cluster cache key"
+        );
+
+        let mut cache: HashMap<UiClusterKey, UiGlyph> = HashMap::new();
+        let reset_glyph = UiGlyph {
+            slot: Some(Slot {
+                x: 1,
+                y: 2,
+                w: 3,
+                h: 4,
+            }),
+            offset_x: 0,
+            offset_y: 0,
+            advance: 5.0,
+        };
+        let bold_glyph = UiGlyph {
+            slot: Some(Slot {
+                x: 5,
+                y: 6,
+                w: 7,
+                h: 8,
+            }),
+            offset_x: 0,
+            offset_y: 0,
+            advance: 9.0,
+        };
+        persist_ui_cluster_glyph(&mut cache, reset_key.clone(), reset_glyph);
+        persist_ui_cluster_glyph(&mut cache, bold_key.clone(), bold_glyph);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get(&reset_key).unwrap().slot, reset_glyph.slot);
+        assert_eq!(cache.get(&bold_key).unwrap().slot, bold_glyph.slot);
+    }
+
+    #[test]
     fn ghostty_rich_cell_fills_and_overlays_stay_physical_and_ordered() {
         let fg = Rgba::from_hex(0x112233);
         let bg = Rgba::from_hex(0x445566);
@@ -4254,6 +4938,786 @@ mod ghostty_rich_frame_tests {
         assert_eq!(inverse.fill, Some(fg));
         assert_eq!(inverse.ink, bg);
         assert_eq!(inverse.glyph_width, Some(1));
+    }
+
+    fn cursor_plan_frame(
+        cursor_x: usize,
+        cursor_y: usize,
+        wide: GhosttyCellWide,
+    ) -> GhosttyRichFrame {
+        let cell = rich_cell(
+            'x',
+            &[b'x' as u32],
+            wide,
+            Rgba::rgb(0.85, 0.85, 0.85),
+            None,
+            false,
+            false,
+        );
+        GhosttyRichFrame {
+            cols: 6,
+            rows: 3,
+            cells: vec![cell; 18],
+            cursor_x,
+            cursor_y,
+            cursor_visible: true,
+        }
+    }
+
+    fn vp() -> Viewport {
+        Viewport {
+            x: 10,
+            y: 4,
+            cols: 6,
+            rows: 3,
+        }
+    }
+
+    #[test]
+    fn red_wide_cursor_spans_two_cells() {
+        let base = 6;
+        let mut cells = vec![
+            rich_cell(
+                'a',
+                &[b'a' as u32],
+                GhosttyCellWide::Narrow,
+                Rgba::rgb(0.8, 0.8, 0.8),
+                None,
+                false,
+                false
+            );
+            18
+        ];
+        cells[base + 2] = rich_cell(
+            'W',
+            &[b'W' as u32],
+            GhosttyCellWide::Wide,
+            Rgba::rgb(0.8, 0.8, 0.8),
+            None,
+            false,
+            false,
+        );
+        cells[base + 3] = rich_cell(
+            ' ',
+            &[],
+            GhosttyCellWide::SpacerTail,
+            Rgba::rgb(0.8, 0.8, 0.8),
+            None,
+            false,
+            false,
+        );
+
+        for cursor_x in [2usize, 3usize] {
+            let frame = GhosttyRichFrame {
+                cols: 6,
+                rows: 3,
+                cells: cells.clone(),
+                cursor_x,
+                cursor_y: 1,
+                cursor_visible: true,
+            };
+            let plan =
+                ghostty_cursor_overlay_plan(&frame, vp(), (8, 16), GhosttyCursorShape::Underline)
+                    .expect("wide cursor plan");
+            assert!(
+                !plan.overlays.as_slice().is_empty(),
+                "wide cursor must draw an underline across its span"
+            );
+            assert_eq!(plan.overlays.as_slice()[0].width, 16.0);
+        }
+    }
+
+    fn wide_pair_frame(lead_x: usize, cursor_x: usize) -> GhosttyRichFrame {
+        let base = 6;
+        let mut cells = vec![
+            rich_cell(
+                'a',
+                &[b'a' as u32],
+                GhosttyCellWide::Narrow,
+                Rgba::rgb(0.8, 0.8, 0.8),
+                None,
+                false,
+                false
+            );
+            18
+        ];
+        cells[base + lead_x] = rich_cell(
+            'W',
+            &[b'W' as u32],
+            GhosttyCellWide::Wide,
+            Rgba::rgb(0.8, 0.8, 0.8),
+            None,
+            false,
+            false,
+        );
+        cells[base + lead_x + 1] = rich_cell(
+            ' ',
+            &[],
+            GhosttyCellWide::SpacerTail,
+            Rgba::rgb(0.8, 0.8, 0.8),
+            None,
+            false,
+            false,
+        );
+        GhosttyRichFrame {
+            cols: 6,
+            rows: 3,
+            cells,
+            cursor_x,
+            cursor_y: 1,
+            cursor_visible: true,
+        }
+    }
+
+    #[test]
+    fn ghostty_cursor_overlay_plan_wide_lead_four_shapes() {
+        let frame = wide_pair_frame(2, 2);
+        let left = 12.0 * 8.0;
+        let top = 5.0 * 16.0;
+        let span_w = 16.0;
+        let ch = 16.0;
+        for shape in [
+            GhosttyCursorShape::Block,
+            GhosttyCursorShape::Bar,
+            GhosttyCursorShape::Underline,
+            GhosttyCursorShape::HollowBlock,
+        ] {
+            let plan = ghostty_cursor_overlay_plan(&frame, vp(), (8, 16), shape).unwrap();
+            assert_eq!(plan.cursor_x, 2);
+            if shape == GhosttyCursorShape::Block {
+                assert!(plan.block);
+                assert!(plan.overlays.as_slice().is_empty());
+            } else {
+                assert!(!plan.block);
+                assert!(!plan.overlays.as_slice().is_empty());
+                for rect in plan.overlays.as_slice() {
+                    assert!(rect.x >= left && rect.x + rect.width <= left + span_w + 0.001);
+                    assert!(rect.y >= top && rect.y + rect.height <= top + ch + 0.001);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ghostty_cursor_overlay_plan_wide_tail_four_shapes() {
+        let frame = wide_pair_frame(2, 3);
+        let left = 12.0 * 8.0;
+        let top = 5.0 * 16.0;
+        let span_w = 16.0;
+        let ch = 16.0;
+        for shape in [
+            GhosttyCursorShape::Block,
+            GhosttyCursorShape::Bar,
+            GhosttyCursorShape::Underline,
+            GhosttyCursorShape::HollowBlock,
+        ] {
+            let plan = ghostty_cursor_overlay_plan(&frame, vp(), (8, 16), shape).unwrap();
+            assert_eq!(plan.cursor_x, 2);
+            if shape == GhosttyCursorShape::Block {
+                assert!(plan.block);
+                assert!(plan.overlays.as_slice().is_empty());
+            } else {
+                assert!(!plan.block);
+                assert!(!plan.overlays.as_slice().is_empty());
+                for rect in plan.overlays.as_slice() {
+                    assert!(rect.x >= left && rect.x + rect.width <= left + span_w + 0.001);
+                    assert!(rect.y >= top && rect.y + rect.height <= top + ch + 0.001);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ghostty_cursor_overlay_plan_malformed_tail_fails_safe() {
+        // orphan tail without wide partner
+        let base = 6;
+        let mut cells = vec![
+            rich_cell(
+                'a',
+                &[b'a' as u32],
+                GhosttyCellWide::Narrow,
+                Rgba::rgb(0.8, 0.8, 0.8),
+                None,
+                false,
+                false
+            );
+            18
+        ];
+        cells[base + 3] = rich_cell(
+            ' ',
+            &[],
+            GhosttyCellWide::SpacerTail,
+            Rgba::rgb(0.8, 0.8, 0.8),
+            None,
+            false,
+            false,
+        );
+        let frame = GhosttyRichFrame {
+            cols: 6,
+            rows: 3,
+            cells,
+            cursor_x: 3,
+            cursor_y: 1,
+            cursor_visible: true,
+        };
+        assert!(
+            ghostty_cursor_overlay_plan(&frame, vp(), (8, 16), GhosttyCursorShape::Underline)
+                .is_none()
+        );
+
+        // wide lead without spacer tail
+        let mut cells = vec![
+            rich_cell(
+                'a',
+                &[b'a' as u32],
+                GhosttyCellWide::Narrow,
+                Rgba::rgb(0.8, 0.8, 0.8),
+                None,
+                false,
+                false
+            );
+            18
+        ];
+        cells[base + 2] = rich_cell(
+            'W',
+            &[b'W' as u32],
+            GhosttyCellWide::Wide,
+            Rgba::rgb(0.8, 0.8, 0.8),
+            None,
+            false,
+            false,
+        );
+        let frame = GhosttyRichFrame {
+            cols: 6,
+            rows: 3,
+            cells,
+            cursor_x: 2,
+            cursor_y: 1,
+            cursor_visible: true,
+        };
+        assert!(
+            ghostty_cursor_overlay_plan(&frame, vp(), (8, 16), GhosttyCursorShape::Underline)
+                .is_none()
+        );
+
+        // column-zero orphan tail cannot underflow
+        let base = 6;
+        let mut cells = vec![
+            rich_cell(
+                'a',
+                &[b'a' as u32],
+                GhosttyCellWide::Narrow,
+                Rgba::rgb(0.8, 0.8, 0.8),
+                None,
+                false,
+                false
+            );
+            18
+        ];
+        cells[base] = rich_cell(
+            ' ',
+            &[],
+            GhosttyCellWide::SpacerTail,
+            Rgba::rgb(0.8, 0.8, 0.8),
+            None,
+            false,
+            false,
+        );
+        let frame = GhosttyRichFrame {
+            cols: 6,
+            rows: 3,
+            cells,
+            cursor_x: 0,
+            cursor_y: 1,
+            cursor_visible: true,
+        };
+        assert!(
+            ghostty_cursor_overlay_plan(&frame, vp(), (8, 16), GhosttyCursorShape::Underline)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn ghostty_cursor_overlay_plan_clipping_last_cell_wide() {
+        let frame = wide_pair_frame(4, 4);
+        let plan =
+            ghostty_cursor_overlay_plan(&frame, vp(), (8, 16), GhosttyCursorShape::Underline)
+                .unwrap();
+        assert_eq!(plan.overlays.as_slice()[0].width, 16.0);
+
+        // viewport clipped so the tail cell is not visible
+        let clipped_vp = Viewport {
+            x: 10,
+            y: 4,
+            cols: 5,
+            rows: 3,
+        };
+        assert!(ghostty_cursor_overlay_plan(
+            &wide_pair_frame(4, 4),
+            clipped_vp,
+            (8, 16),
+            GhosttyCursorShape::Underline
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn ghostty_cursor_overlay_plan_hidden_and_missing() {
+        let mut frame = wide_pair_frame(2, 2);
+        frame.cursor_visible = false;
+        assert!(
+            ghostty_cursor_overlay_plan(&frame, vp(), (8, 16), GhosttyCursorShape::Bar).is_none()
+        );
+
+        frame.cursor_visible = true;
+        frame.cursor_x = 99;
+        assert!(
+            ghostty_cursor_overlay_plan(&frame, vp(), (8, 16), GhosttyCursorShape::Bar).is_none()
+        );
+
+        let short_frame = GhosttyRichFrame {
+            cols: 6,
+            rows: 3,
+            cells: Vec::new(),
+            cursor_x: 2,
+            cursor_y: 1,
+            cursor_visible: true,
+        };
+        assert!(
+            ghostty_cursor_overlay_plan(&short_frame, vp(), (8, 16), GhosttyCursorShape::Bar)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn ghostty_cursor_overlay_plan_preserves_search_selection_layers() {
+        let frame = cursor_plan_frame(2, 1, GhosttyCellWide::Narrow);
+        let plan =
+            ghostty_cursor_overlay_plan(&frame, vp(), (8, 16), GhosttyCursorShape::Bar).unwrap();
+        assert!(!plan.block);
+        assert_eq!(plan.overlays.as_slice().len(), 1);
+    }
+
+    #[test]
+    fn ghostty_cursor_overlay_plan_matches_all_pinned_shapes() {
+        let frame = cursor_plan_frame(2, 1, GhosttyCellWide::Narrow);
+        let left = 96.0;
+        let top = 80.0;
+        let cw = 8.0;
+        let ch = 16.0;
+
+        let block = ghostty_cursor_overlay_plan(&frame, vp(), (8, 16), GhosttyCursorShape::Block)
+            .expect("block cursor plan");
+        assert_eq!(
+            block,
+            GhosttyCursorOverlayPlan {
+                cursor_x: 2,
+                cursor_y: 1,
+                block: true,
+                overlays: GhosttyCursorRects::EMPTY,
+            }
+        );
+
+        let bar = ghostty_cursor_overlay_plan(&frame, vp(), (8, 16), GhosttyCursorShape::Bar)
+            .expect("bar cursor plan");
+        assert!(!bar.block, "bar cursor must not invert the cell");
+        assert_eq!(
+            bar.overlays.as_slice(),
+            &[GhosttyCursorRect {
+                x: left,
+                y: top,
+                width: 1.0,
+                height: ch,
+            }][..]
+        );
+
+        let underline =
+            ghostty_cursor_overlay_plan(&frame, vp(), (8, 16), GhosttyCursorShape::Underline)
+                .expect("underline cursor plan");
+        assert!(
+            !underline.block,
+            "underline cursor must not invert the cell"
+        );
+        assert_eq!(
+            underline.overlays.as_slice(),
+            &[GhosttyCursorRect {
+                x: left,
+                y: top + ch - 2.0,
+                width: cw,
+                height: 2.0,
+            }][..]
+        );
+
+        let hollow =
+            ghostty_cursor_overlay_plan(&frame, vp(), (8, 16), GhosttyCursorShape::HollowBlock)
+                .expect("hollow block cursor plan");
+        assert!(!hollow.block, "hollow block must not invert the cell");
+        assert_eq!(
+            hollow.overlays.as_slice(),
+            &[
+                GhosttyCursorRect {
+                    x: left,
+                    y: top,
+                    width: cw,
+                    height: 1.0,
+                },
+                GhosttyCursorRect {
+                    x: left,
+                    y: top + ch - 1.0,
+                    width: cw,
+                    height: 1.0,
+                },
+                GhosttyCursorRect {
+                    x: left,
+                    y: top + 1.0,
+                    width: 1.0,
+                    height: ch - 2.0,
+                },
+                GhosttyCursorRect {
+                    x: left + cw - 1.0,
+                    y: top + 1.0,
+                    width: 1.0,
+                    height: ch - 2.0,
+                },
+            ][..]
+        );
+    }
+
+    #[test]
+    fn ghostty_cursor_overlay_plan_fixed_capacity_counts_and_rects() {
+        assert_eq!(
+            std::mem::size_of::<GhosttyCursorRects>(),
+            std::mem::size_of::<[GhosttyCursorRect; GHOSTTY_CURSOR_MAX_RECTS]>()
+                + std::mem::size_of::<usize>(),
+            "cursor rectangles must stay inline; a Vec or other heap container changes this size"
+        );
+
+        let frame = cursor_plan_frame(2, 1, GhosttyCellWide::Narrow);
+        let left = 96.0;
+        let top = 80.0;
+        let cw = 8.0;
+        let ch = 16.0;
+
+        let block = ghostty_cursor_overlay_plan(&frame, vp(), (8, 16), GhosttyCursorShape::Block)
+            .expect("block cursor plan");
+        assert_eq!(block.overlays.as_slice().len(), 0);
+
+        let bar = ghostty_cursor_overlay_plan(&frame, vp(), (8, 16), GhosttyCursorShape::Bar)
+            .expect("bar cursor plan");
+        assert_eq!(
+            bar.overlays.as_slice(),
+            &[GhosttyCursorRect {
+                x: left,
+                y: top,
+                width: 1.0,
+                height: ch,
+            }][..]
+        );
+        assert_eq!(bar.overlays.as_slice().len(), 1);
+
+        let underline =
+            ghostty_cursor_overlay_plan(&frame, vp(), (8, 16), GhosttyCursorShape::Underline)
+                .expect("underline cursor plan");
+        assert_eq!(
+            underline.overlays.as_slice(),
+            &[GhosttyCursorRect {
+                x: left,
+                y: top + ch - 2.0,
+                width: cw,
+                height: 2.0,
+            }][..]
+        );
+        assert_eq!(underline.overlays.as_slice().len(), 1);
+
+        let hollow =
+            ghostty_cursor_overlay_plan(&frame, vp(), (8, 16), GhosttyCursorShape::HollowBlock)
+                .expect("hollow block cursor plan");
+        assert_eq!(
+            hollow.overlays.as_slice(),
+            &[
+                GhosttyCursorRect {
+                    x: left,
+                    y: top,
+                    width: cw,
+                    height: 1.0,
+                },
+                GhosttyCursorRect {
+                    x: left,
+                    y: top + ch - 1.0,
+                    width: cw,
+                    height: 1.0,
+                },
+                GhosttyCursorRect {
+                    x: left,
+                    y: top + 1.0,
+                    width: 1.0,
+                    height: ch - 2.0,
+                },
+                GhosttyCursorRect {
+                    x: left + cw - 1.0,
+                    y: top + 1.0,
+                    width: 1.0,
+                    height: ch - 2.0,
+                },
+            ][..]
+        );
+        assert_eq!(hollow.overlays.as_slice().len(), GHOSTTY_CURSOR_MAX_RECTS);
+
+        let tiny =
+            ghostty_cursor_overlay_plan(&frame, vp(), (2, 2), GhosttyCursorShape::HollowBlock)
+                .expect("tiny hollow block cursor plan");
+        assert_eq!(
+            tiny.overlays.as_slice(),
+            &[GhosttyCursorRect {
+                x: 12.0 * 2.0,
+                y: 5.0 * 2.0,
+                width: 2.0,
+                height: 2.0,
+            }][..]
+        );
+        assert_eq!(tiny.overlays.as_slice().len(), 1);
+    }
+
+    #[test]
+    fn ghostty_cursor_overlay_plan_tiny_cells_keep_minimum_nonzero_strokes() {
+        for (cell_w, cell_h) in [(1, 1), (1, 2), (2, 1), (2, 2), (3, 3)] {
+            let frame = cursor_plan_frame(2, 1, GhosttyCellWide::Narrow);
+            let left = 12.0 * cell_w as f32;
+            let top = 5.0 * cell_h as f32;
+            for shape in [
+                GhosttyCursorShape::Bar,
+                GhosttyCursorShape::Underline,
+                GhosttyCursorShape::HollowBlock,
+            ] {
+                let plan = ghostty_cursor_overlay_plan(&frame, vp(), (cell_w, cell_h), shape)
+                    .unwrap_or_else(|| panic!("{shape:?} plan for {cell_w}x{cell_h}"));
+                assert!(!plan.block, "{shape:?} must use an overlay");
+                assert!(
+                    !plan.overlays.as_slice().is_empty(),
+                    "{shape:?} must draw at least one stroke"
+                );
+                assert!(
+                    plan.overlays.as_slice().len() <= 4,
+                    "{shape:?} overlay count must stay bounded"
+                );
+                for rect in plan.overlays.as_slice() {
+                    assert!(rect.width > 0.0, "{shape:?} {:?} width", rect);
+                    assert!(rect.height > 0.0, "{shape:?} {:?} height", rect);
+                    assert!(
+                        rect.x >= left && rect.x + rect.width <= left + cell_w as f32 + 0.001,
+                        "{shape:?} {:?} clipped horizontally",
+                        rect
+                    );
+                    assert!(
+                        rect.y >= top && rect.y + rect.height <= top + cell_h as f32 + 0.001,
+                        "{shape:?} {:?} clipped vertically",
+                        rect
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ghostty_cursor_overlay_plan_clips_to_viewport_and_handles_hidden_or_missing_cursor() {
+        let mut frame = cursor_plan_frame(2, 1, GhosttyCellWide::Narrow);
+        frame.cursor_visible = false;
+        assert!(
+            ghostty_cursor_overlay_plan(&frame, vp(), (8, 16), GhosttyCursorShape::Bar).is_none(),
+            "hidden cursor must not draw an overlay"
+        );
+
+        frame.cursor_visible = true;
+        frame.cursor_x = 6;
+        assert!(
+            ghostty_cursor_overlay_plan(&frame, vp(), (8, 16), GhosttyCursorShape::Bar).is_none(),
+            "out-of-frame cursor must not draw an overlay"
+        );
+        frame.cursor_x = 2;
+        frame.cursor_y = 3;
+        assert!(
+            ghostty_cursor_overlay_plan(&frame, vp(), (8, 16), GhosttyCursorShape::Bar).is_none(),
+            "out-of-frame row must not draw an overlay"
+        );
+
+        frame.cursor_y = 1;
+        let clipped_vp = Viewport {
+            x: 10,
+            y: 4,
+            cols: 2,
+            rows: 2,
+        };
+        assert!(
+            ghostty_cursor_overlay_plan(&frame, clipped_vp, (8, 16), GhosttyCursorShape::Bar)
+                .is_none(),
+            "cursor outside the clipped viewport columns must not draw"
+        );
+        let clipped_rows = Viewport {
+            x: 10,
+            y: 4,
+            cols: 6,
+            rows: 1,
+        };
+        assert!(
+            ghostty_cursor_overlay_plan(&frame, clipped_rows, (8, 16), GhosttyCursorShape::Bar)
+                .is_none(),
+            "cursor outside the clipped viewport rows must not draw"
+        );
+
+        let zero_vp = Viewport {
+            x: 10,
+            y: 4,
+            cols: 0,
+            rows: 3,
+        };
+        assert!(
+            ghostty_cursor_overlay_plan(&frame, zero_vp, (8, 16), GhosttyCursorShape::Bar)
+                .is_none()
+        );
+        assert!(
+            ghostty_cursor_overlay_plan(&frame, vp(), (0, 16), GhosttyCursorShape::Bar).is_none()
+        );
+
+        frame.cursor_x = 5;
+        frame.cursor_y = 2;
+        let last = ghostty_cursor_overlay_plan(&frame, vp(), (8, 16), GhosttyCursorShape::Bar)
+            .expect("cursor at the last visible cell");
+        assert_eq!(
+            last.overlays.as_slice(),
+            &[GhosttyCursorRect {
+                x: 15.0 * 8.0,
+                y: 6.0 * 16.0,
+                width: 1.0,
+                height: 16.0,
+            }][..]
+        );
+
+        let short_frame = GhosttyRichFrame {
+            cols: 6,
+            rows: 3,
+            cells: Vec::new(),
+            cursor_x: 2,
+            cursor_y: 1,
+            cursor_visible: true,
+        };
+        assert!(
+            ghostty_cursor_overlay_plan(&short_frame, vp(), (8, 16), GhosttyCursorShape::Bar)
+                .is_none(),
+            "a missing physical cursor cell must not draw an overlay"
+        );
+    }
+
+    #[test]
+    fn ghostty_cursor_overlay_plan_preserves_normal_ink_and_selection_search_precedence() {
+        let default_bg = Rgba::from_hex(0x080C14);
+        let fg = Rgba::from_srgb8(0x12, 0x34, 0x56);
+        let bg = Rgba::from_srgb8(0x65, 0x43, 0x21);
+        let frame = cursor_plan_frame(2, 1, GhosttyCellWide::Narrow);
+
+        for shape in [
+            GhosttyCursorShape::Bar,
+            GhosttyCursorShape::Underline,
+            GhosttyCursorShape::HollowBlock,
+        ] {
+            let plan = ghostty_cursor_overlay_plan(&frame, vp(), (8, 16), shape).unwrap();
+            assert!(!plan.block, "{shape:?} keeps the cell's normal background");
+            let normal = rich_cell(
+                'x',
+                &[b'x' as u32],
+                GhosttyCellWide::Narrow,
+                fg,
+                None,
+                false,
+                false,
+            );
+            let cell_plan = ghostty_rich_cell_plan(&normal, 2, 6, false, None, default_bg);
+            assert_eq!(cell_plan.fill, None);
+            assert_eq!(cell_plan.ink, fg, "normal glyph ink must be preserved");
+
+            let searched =
+                ghostty_rich_cell_plan(&normal, 2, 6, false, Some(SearchMark::Match), default_bg);
+            assert_eq!(searched.fill, Some(SEARCH_RGBA));
+            assert_eq!(searched.ink, Rgba::WHITE);
+            let current = ghostty_rich_cell_plan(
+                &normal,
+                2,
+                6,
+                false,
+                Some(SearchMark::Selected),
+                default_bg,
+            );
+            assert_eq!(current.fill, Some(SEARCH_CUR_RGBA));
+            assert_eq!(current.ink, Rgba::WHITE);
+
+            let selected = rich_cell(
+                'x',
+                &[b'x' as u32],
+                GhosttyCellWide::Narrow,
+                fg,
+                Some(bg),
+                false,
+                true,
+            );
+            let selection = ghostty_rich_cell_plan(
+                &selected,
+                2,
+                6,
+                false,
+                Some(SearchMark::Selected),
+                default_bg,
+            );
+            assert_eq!(
+                selection.fill,
+                Some(bg),
+                "native selection wins over search"
+            );
+            assert_eq!(selection.ink, fg);
+
+            let block =
+                ghostty_cursor_overlay_plan(&frame, vp(), (8, 16), GhosttyCursorShape::Block)
+                    .unwrap();
+            assert!(block.block);
+            let block_plan =
+                ghostty_rich_cell_plan(&normal, 2, 6, true, Some(SearchMark::Selected), default_bg);
+            assert_eq!(block_plan.fill, Some(GHOSTTY_CURSOR_RGBA));
+            assert_eq!(block_plan.ink, default_bg);
+        }
+    }
+
+    #[test]
+    fn ghostty_cursor_overlay_queue_minimum_capacity_is_preallocated_and_cleared_in_place() {
+        let minimum_vertices = GHOSTTY_CURSOR_MAX_RECTS * 6;
+        let mut ui_quads = new_ui_quads();
+        let initial_capacity = ui_quads.capacity();
+        let initial_ptr = ui_quads.as_ptr();
+        assert!(
+            initial_capacity >= minimum_vertices,
+            "cursor overlay queue must start with at least {minimum_vertices} vertex slots"
+        );
+
+        // The existing per-frame clear must retain the reserved capacity.
+        ui_quads.clear();
+        assert_eq!(ui_quads.capacity(), initial_capacity);
+        assert_eq!(ui_quads.as_ptr(), initial_ptr);
+
+        // The largest cursor shape (four stroke rects) appends 24 vertices.
+        for index in 0..GHOSTTY_CURSOR_MAX_RECTS {
+            let offset = index as f32;
+            ui_quads.extend(solid_rect_px(
+                10.0 + offset,
+                20.0 + offset,
+                11.0 + offset,
+                21.0 + offset,
+                [0.5, 0.5],
+                Rgba::WHITE,
+            ));
+        }
+        assert_eq!(ui_quads.len(), minimum_vertices);
+        assert_eq!(ui_quads.capacity(), initial_capacity);
+        assert_eq!(ui_quads.as_ptr(), initial_ptr);
+
+        ui_quads.clear();
+        assert_eq!(ui_quads.capacity(), initial_capacity);
     }
 }
 
@@ -4727,5 +6191,126 @@ mod search_overlay_tests {
             ),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod perf_cache_tests {
+    use super::{
+        persist_ui_cluster_glyph, persist_ui_glyph, UiAtlasState, UiClusterKey, UiGlyphKey,
+    };
+    use crate::atlas::Slot;
+    use crate::perf::{lookup_cached, CacheKind, PerfAccount};
+    use crate::presentation::UiFontFamily;
+    use crate::text::UiGlyphRaster;
+    use std::collections::HashMap;
+
+    fn scalar_key(character: char) -> UiGlyphKey {
+        UiGlyphKey {
+            character,
+            size_bits: 15.5f32.to_bits(),
+            line_height_bits: 20.0f32.to_bits(),
+            weight: 400,
+            family: UiFontFamily::Monospace,
+        }
+    }
+
+    fn cluster_key(cluster: &str) -> UiClusterKey {
+        UiClusterKey {
+            cluster: cluster.into(),
+            size_bits: 15.5f32.to_bits(),
+            line_height_bits: 20.0f32.to_bits(),
+            weight: 400,
+            family: UiFontFamily::Monospace,
+        }
+    }
+
+    fn empty_raster() -> UiGlyphRaster {
+        UiGlyphRaster {
+            pixels: Vec::new(),
+            width: 4,
+            height: 4,
+            offset_x: 1,
+            offset_y: -2,
+            advance: 8.0,
+        }
+    }
+
+    #[test]
+    fn slotless_ui_scalar_and_cluster_failures_stay_misses() {
+        let mut perf = PerfAccount::new();
+        let mut atlas = UiAtlasState::new(10, 10);
+
+        let scalar = scalar_key('X');
+        assert!(
+            lookup_cached(&atlas.glyphs, &scalar, Some(&mut perf), CacheKind::UiScalar).is_none()
+        );
+        let staged = atlas.stage_raster(&empty_raster());
+        assert!(staged.slot.is_none());
+        persist_ui_glyph(&mut atlas.glyphs, scalar, staged);
+        assert!(
+            lookup_cached(&atlas.glyphs, &scalar, Some(&mut perf), CacheKind::UiScalar).is_none()
+        );
+
+        let cluster = cluster_key("failed-cluster");
+        assert!(lookup_cached(
+            &atlas.clusters,
+            &cluster,
+            Some(&mut perf),
+            CacheKind::UiCluster
+        )
+        .is_none());
+        let staged = atlas.stage_raster(&empty_raster());
+        assert!(staged.slot.is_none());
+        persist_ui_cluster_glyph(&mut atlas.clusters, cluster.clone(), staged);
+        assert!(lookup_cached(
+            &atlas.clusters,
+            &cluster,
+            Some(&mut perf),
+            CacheKind::UiCluster
+        )
+        .is_none());
+
+        let counts = perf.counts();
+        assert_eq!(counts.ui_scalar_hits, 0);
+        assert_eq!(counts.ui_scalar_misses, 2);
+        assert_eq!(counts.ui_cluster_hits, 0);
+        assert_eq!(counts.ui_cluster_misses, 2);
+        assert_eq!(counts.term_glyph_hits, 0);
+        assert_eq!(counts.term_glyph_misses, 0);
+    }
+
+    #[test]
+    fn terminal_slot_miss_is_counted_until_a_slot_is_cached_then_hits() {
+        let mut perf = PerfAccount::new();
+        let mut slots: HashMap<char, Slot> = HashMap::new();
+
+        assert!(
+            lookup_cached(&slots, &'x', Some(&mut perf), CacheKind::TerminalGlyphSlot).is_none()
+        );
+        // A slotless/failed glyph is never inserted, so the next lookup misses too.
+        assert!(
+            lookup_cached(&slots, &'x', Some(&mut perf), CacheKind::TerminalGlyphSlot).is_none()
+        );
+
+        let slot = Slot {
+            x: 0,
+            y: 0,
+            w: 8,
+            h: 16,
+        };
+        slots.insert('a', slot);
+        assert_eq!(
+            lookup_cached(&slots, &'a', Some(&mut perf), CacheKind::TerminalGlyphSlot),
+            Some(slot)
+        );
+
+        let counts = perf.counts();
+        assert_eq!(counts.term_glyph_hits, 1);
+        assert_eq!(counts.term_glyph_misses, 2);
+        assert_eq!(counts.ui_scalar_hits, 0);
+        assert_eq!(counts.ui_scalar_misses, 0);
+        assert_eq!(counts.ui_cluster_hits, 0);
+        assert_eq!(counts.ui_cluster_misses, 0);
     }
 }

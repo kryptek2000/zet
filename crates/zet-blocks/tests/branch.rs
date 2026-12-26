@@ -1,7 +1,4 @@
-// Branch capture: the recorder stamps every finished block with the
-// branch it ran on. Best effort, so the failure cases matter as much as
-// the happy one — a missing git must never cost a recorded command.
-
+// A pump-time query cannot establish the branch at execution.
 use std::path::Path;
 use std::process::Command;
 
@@ -51,26 +48,78 @@ fn branch_is_read_from_the_repo_at_the_blocks_cwd() {
     git(&dir, &["add", "."]);
     git(&dir, &["commit", "-qm", "v1"]);
 
-    assert_eq!(zet_blocks::git_branch(dir.to_str().unwrap()), "testbranch");
-    // Detached HEAD has no branch name: empty, not a stale one.
+    assert_eq!(
+        zet_blocks::git_branch(&zet_blocks::Cwd::ProcessAtPump(
+            dir.to_str().unwrap().into()
+        )),
+        zet_blocks::GitBranch::QueriedAtPump("testbranch".into())
+    );
+    // Detached HEAD has no branch name: the result is unknown.
     git(&dir, &["checkout", "-q", "--detach"]);
-    assert_eq!(zet_blocks::git_branch(dir.to_str().unwrap()), "");
+    assert_eq!(
+        zet_blocks::git_branch(&zet_blocks::Cwd::ProcessAtPump(
+            dir.to_str().unwrap().into()
+        )),
+        zet_blocks::GitBranch::Unknown
+    );
     git(&dir, &["checkout", "-q", "testbranch"]);
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
-fn outside_a_repo_the_branch_is_empty() {
+fn outside_a_repo_the_branch_is_unknown() {
     if !git_available() {
         eprintln!("git missing, skipping");
         return;
     }
     // A plain temp dir: no .git anywhere above it, and nothing to record.
     let dir = temp_dir("plain");
-    assert_eq!(zet_blocks::git_branch(dir.to_str().unwrap()), "");
+    assert_eq!(
+        zet_blocks::git_branch(&zet_blocks::Cwd::ProcessAtPump(
+            dir.to_str().unwrap().into()
+        )),
+        zet_blocks::GitBranch::Unknown
+    );
     // A path that does not exist at all is equally fine (deleted cwd).
     let gone = dir.join("nope");
-    assert_eq!(zet_blocks::git_branch(gone.to_str().unwrap()), "");
+    assert_eq!(
+        zet_blocks::git_branch(&zet_blocks::Cwd::ProcessAtPump(
+            gone.to_str().unwrap().into()
+        )),
+        zet_blocks::GitBranch::Unknown
+    );
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn tag_empty_legacy_matches_unknown() {
+    use zet_blocks::GitBranch;
+    assert_eq!(
+        GitBranch::Legacy(String::new()).tag(),
+        GitBranch::Unknown.tag()
+    );
+}
+
+#[test]
+fn tag_empty_query_matches_unknown() {
+    use zet_blocks::GitBranch;
+    assert_eq!(
+        GitBranch::QueriedAtPump(String::new()).tag(),
+        GitBranch::Unknown.tag()
+    );
+}
+
+#[test]
+fn tag_preserves_provenance_and_omits_unknown() {
+    use zet_blocks::GitBranch;
+    assert_eq!(GitBranch::Unknown.tag(), "");
+    assert_eq!(
+        GitBranch::Legacy("main".into()).tag(),
+        " [branch legacy/unverified: main]"
+    );
+    assert_eq!(
+        GitBranch::QueriedAtPump("main".into()).tag(),
+        " [branch Git query at pump: main]"
+    );
 }

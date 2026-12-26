@@ -478,16 +478,14 @@ fn blocks(argv: &[&str]) {
         list
     };
     for b in list {
-        // The branch rides along when the recorder knew one; a command
-        // from outside a repo shows no tag at all rather than `[]`.
-        let branch = if b.git_branch.is_empty() {
+        let branch = if matches!(b.git_branch, zet_blocks::GitBranch::Unknown) {
             String::new()
         } else {
             format!("[{}] ", b.git_branch)
         };
         println!(
             "#{} [exit {}] ({}) {}{}",
-            b.id, b.exit_code, b.session, branch, b.command
+            b.id, b.exit_status, b.session, branch, b.command
         );
         for line in b.output.lines() {
             println!("  {line}");
@@ -694,7 +692,12 @@ fn mission(argv: &[&str]) {
                                 }
                             };
                             if let Some(b) = block {
-                                println!("    {} [exit {}]", b.command, b.exit_code);
+                                println!(
+                                    "    {} [exit {}]{}",
+                                    b.command,
+                                    b.exit_status,
+                                    b.git_branch.tag()
+                                );
                             }
                         }
                     }
@@ -1651,7 +1654,13 @@ fn journal(argv: &[&str]) {
             if !list.is_empty() {
                 println!("recent commands:");
                 for b in &list {
-                    println!("#{} [exit {}] {}", b.id, b.exit_code, b.command);
+                    println!(
+                        "#{} [exit {}] {}{}",
+                        b.id,
+                        b.exit_status,
+                        b.command,
+                        b.git_branch.tag()
+                    );
                 }
             }
         }
@@ -1687,10 +1696,10 @@ mod tests {
             session: session.to_string(),
             command: command.to_string(),
             output: output.to_string(),
-            exit_code,
-            cwd: "/tmp".to_string(),
-            git_branch: "main".to_string(),
-            duration_ms: ms,
+            exit_status: zet_blocks::ExitStatus::Known(exit_code),
+            cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            git_branch: zet_blocks::GitBranch::Legacy("main".to_string()),
+            duration: zet_blocks::Duration::Observed(ms),
         }
     }
 

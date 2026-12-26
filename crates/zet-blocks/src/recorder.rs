@@ -9,31 +9,56 @@
 // lines after the command row through D's row, edge-trimmed). D without a
 // preceding C (aborted prompt) records nothing.
 
-use std::time::Instant;
-
 use zet_term::{MarkerKind, Terminal};
 
-use crate::{Block, Store};
+use crate::{Block, Cwd, GitBranch, Store};
 use std::collections::VecDeque;
 
-/// Branch checked out at `cwd`, or empty when there is none to name:
-/// not a repo, no git binary, detached HEAD, or a repo with no commits
-/// yet. Best effort by construction — a recorded command must never be
-/// lost because git misbehaved, so every failure is an empty string.
-///
-/// Once per finished block (not per keystroke): the branch only moves
-/// when the user switches it, and a subprocess per pump would cost more
-/// than the whole pump.
-pub fn git_branch(cwd: &str) -> String {
-    std::process::Command::new("git")
+/// At most one query per completed block with usable process context.
+pub fn git_branch(cwd: &Cwd) -> GitBranch {
+    let Cwd::ProcessAtPump(path) = cwd else {
+        return GitBranch::Unknown;
+    };
+    if path.is_empty() {
+        return GitBranch::Unknown;
+    }
+    let Ok(out) = std::process::Command::new("git")
         .arg("-C")
-        .arg(cwd)
+        .arg(path)
         .args(["branch", "--show-current"])
         .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
-        .unwrap_or_default()
+    else {
+        return GitBranch::Unknown;
+    };
+    if !out.status.success() {
+        return GitBranch::Unknown;
+    }
+    branch_output(&out.stdout)
+}
+
+fn branch_output(bytes: &[u8]) -> GitBranch {
+    let Ok(line) = std::str::from_utf8(bytes) else {
+        return GitBranch::Unknown;
+    };
+    let name = line.strip_suffix('\n').unwrap_or(line);
+    if name.is_empty() || name.contains(|c: char| c.is_ascii_control() || c == ' ') {
+        return GitBranch::Unknown;
+    }
+    GitBranch::QueriedAtPump(name.to_owned())
+}
+
+#[test]
+fn ambiguous_branch_output_is_unknown() {
+    for bytes in [
+        b"".as_slice(),
+        b"\n",
+        b"a\nb\n",
+        b"a\n\n",
+        b"\xff",
+        b"two names",
+    ] {
+        assert_eq!(branch_output(bytes), GitBranch::Unknown);
+    }
 }
 
 pub struct Recorder {
@@ -41,13 +66,13 @@ pub struct Recorder {
     session: String,
     cmd: Option<(usize, usize)>,
     pending: Option<(String, String)>,
-    t0: Option<Instant>,
+    exec_observed: Option<std::time::Instant>,
     /// Shell-reported command names (133;X markers), drained by the
     /// window into its KnownCommands set.
     cmd_names: Vec<String>,
     /// Last nonzero-exit block (command, cwd, output, exit), drained by
     /// the window for did-you-mean offers. Preview fuel only.
-    last_failed: Option<(String, String, String, i32)>,
+    last_failed: Option<(String, Cwd, String, i32)>,
     recorded_events: VecDeque<i64>,
     recorded_dropped: u64,
     /// Lifetime count of failed block appends. History only: callers that
@@ -66,7 +91,7 @@ impl Recorder {
             session: session.to_string(),
             cmd: None,
             pending: None,
-            t0: None,
+            exec_observed: None,
             cmd_names: Vec::new(),
             last_failed: None,
             recorded_events: VecDeque::new(),
@@ -83,7 +108,7 @@ impl Recorder {
     }
 
     /// Last failed block since the last call, for fix-it offers.
-    pub fn drain_failed(&mut self) -> Option<(String, String, String, i32)> {
+    pub fn drain_failed(&mut self) -> Option<(String, Cwd, String, i32)> {
         self.last_failed.take()
     }
 
@@ -192,12 +217,22 @@ impl Recorder {
     }
 
     pub fn pump(&mut self, term: &mut Terminal, cwd: &str) {
-        for m in term.drain_markers() {
+        let markers = term.drain_markers();
+        // Even an unmatched Done makes this single process sample ambiguous.
+        let mut done = markers
+            .iter()
+            .filter(|m| matches!(m.kind, MarkerKind::Done));
+        let cwd = if !cwd.is_empty() && done.next().is_some() && done.next().is_none() {
+            Cwd::ProcessAtPump(cwd.to_owned())
+        } else {
+            Cwd::Unknown
+        };
+        for m in markers {
             match m.kind {
                 MarkerKind::Input => {
                     self.cmd = Some((m.abs_row, m.col));
                     self.pending = None;
-                    self.t0 = None;
+                    self.exec_observed = None;
                 }
                 MarkerKind::Exec => {
                     let Some((b_abs, b_col)) = self.cmd else {
@@ -236,9 +271,9 @@ impl Recorder {
                         continue;
                     }
                     self.pending = Some((command, m.line.clone()));
-                    self.t0 = Some(Instant::now());
+                    self.exec_observed = m.observed_at;
                 }
-                MarkerKind::Done => self.finish(term, cwd, &m),
+                MarkerKind::Done => self.finish(term, &cwd, &m),
                 // X: shell-reported names; never a block, just vocab.
                 MarkerKind::Cmds => {
                     self.cmd_names
@@ -248,12 +283,13 @@ impl Recorder {
         }
     }
 
-    fn finish(&mut self, term: &Terminal, cwd: &str, done: &zet_term::Marker) {
+    fn finish(&mut self, term: &Terminal, cwd: &Cwd, done: &zet_term::Marker) {
         let (command, c_line) = self.pending.take().unwrap_or_default();
-        let (abs, t0) = match (self.cmd.take(), self.t0.take()) {
-            (Some((abs, _)), Some(t0)) => (abs, t0),
-            _ => return,
+        let abs = match self.cmd.take() {
+            Some((abs, _)) => abs,
+            None => return,
         };
+        let exec_observed = self.exec_observed.take();
         if command.is_empty() {
             return;
         }
@@ -283,23 +319,35 @@ impl Recorder {
             lines.pop();
         }
         let branch = git_branch(cwd);
+        let exit_status = match done.exit_code {
+            Some(code) => crate::ExitStatus::Known(code),
+            None => crate::ExitStatus::Unknown,
+        };
+        let duration = match (exec_observed, done.observed_at) {
+            (Some(start), Some(end)) if end > start => {
+                crate::Duration::Observed(end.duration_since(start).as_millis() as u64)
+            }
+            _ => crate::Duration::Unknown,
+        };
         let block = Block {
             id: 0,
             session: self.session.clone(),
             command,
             output: lines.join("\n"),
-            exit_code: done.exit_code,
-            cwd: cwd.to_string(),
+            exit_status,
+            cwd: cwd.clone(),
             git_branch: branch,
-            duration_ms: t0.elapsed().as_millis() as u64,
+            duration,
         };
-        if done.exit_code != 0 {
-            self.last_failed = Some((
-                block.command.clone(),
-                block.cwd.clone(),
-                block.output.clone(),
-                block.exit_code,
-            ));
+        if let crate::ExitStatus::Known(code) = exit_status {
+            if code != 0 {
+                self.last_failed = Some((
+                    block.command.clone(),
+                    block.cwd.clone(),
+                    block.output.clone(),
+                    code,
+                ));
+            }
         }
         match self.store.append(&block) {
             Ok(id) => {

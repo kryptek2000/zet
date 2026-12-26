@@ -10,10 +10,10 @@ fn sample(session: &str) -> Block {
         session: session.to_string(),
         command: "echo hi".to_string(),
         output: "hi\n".to_string(),
-        exit_code: 0,
-        cwd: "/tmp".to_string(),
-        git_branch: String::new(),
-        duration_ms: 3,
+        exit_status: zet_blocks::ExitStatus::Known(0),
+        cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+        git_branch: zet_blocks::GitBranch::Unknown,
+        duration: zet_blocks::Duration::Observed(3),
     }
 }
 
@@ -24,8 +24,8 @@ fn append_and_get_roundtrip() {
     let got = store.get(id).unwrap();
     assert_eq!(got.command, "echo hi");
     assert_eq!(got.output, "hi\n");
-    assert_eq!(got.exit_code, 0);
-    assert_eq!(got.cwd, "/tmp");
+    assert_eq!(got.exit_status, zet_blocks::ExitStatus::Known(0));
+    assert_eq!(got.cwd, zet_blocks::Cwd::Legacy("/tmp".into()));
 }
 
 #[test]
@@ -35,7 +35,7 @@ fn list_returns_session_blocks_in_order() {
     first.command = "one".to_string();
     let mut second = sample("s1");
     second.command = "two".to_string();
-    second.exit_code = 1;
+    second.exit_status = zet_blocks::ExitStatus::Known(1);
     let other = sample("s2");
     let id1 = store.append(&first).unwrap();
     store.append(&other).unwrap();
@@ -45,7 +45,7 @@ fn list_returns_session_blocks_in_order() {
     assert_eq!(listed.len(), 2);
     assert_eq!(listed[0].id, id1);
     assert_eq!(listed[1].id, id2);
-    assert_eq!(listed[1].exit_code, 1);
+    assert_eq!(listed[1].exit_status, zet_blocks::ExitStatus::Known(1));
     assert_eq!(store.list("s2").unwrap().len(), 1);
     assert!(store.list("nope").unwrap().is_empty());
 }
@@ -74,8 +74,8 @@ fn replay_renders_ordered_transcript() {
     let mut second = sample("s1");
     second.command = "boom".to_string();
     second.output = "kaboom\n".to_string();
-    second.exit_code = 1;
-    second.duration_ms = 12;
+    second.exit_status = zet_blocks::ExitStatus::Known(1);
+    second.duration = zet_blocks::Duration::Observed(12);
     store.append(&first).unwrap();
     store.append(&second).unwrap();
 
@@ -104,7 +104,7 @@ fn replay_separates_marker_from_unterminated_output() {
 fn absurd_duration_errors_instead_of_wrapping() {
     let store = Store::open_in_memory().unwrap();
     let mut block = sample("s1");
-    block.duration_ms = u64::MAX;
+    block.duration = zet_blocks::Duration::Observed(u64::MAX);
     assert!(store.append(&block).is_err());
 }
 
@@ -123,15 +123,15 @@ fn record_live_command_as_block() {
             session: "live".to_string(),
             command: "echo hi; exit 3".to_string(),
             output: String::from_utf8_lossy(&out).into_owned(),
-            exit_code: code as i32,
-            cwd: "/tmp".to_string(),
-            git_branch: String::new(),
-            duration_ms: 0,
+            exit_status: zet_blocks::ExitStatus::Known(code as i32),
+            cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            git_branch: zet_blocks::GitBranch::Unknown,
+            duration: zet_blocks::Duration::Observed(0),
         })
         .unwrap();
     let got = store.get(id).unwrap();
     assert!(got.output.contains("hi"), "output was: {:?}", got.output);
-    assert_eq!(got.exit_code, 3);
+    assert_eq!(got.exit_status, zet_blocks::ExitStatus::Known(3));
 }
 
 #[test]
@@ -145,10 +145,10 @@ fn append_scrubs_key_material() {
             session: "s".to_string(),
             command: raw_cmd.to_string(),
             output: raw_out.to_string(),
-            exit_code: 0,
-            cwd: "/tmp".to_string(),
-            git_branch: String::new(),
-            duration_ms: 0,
+            exit_status: zet_blocks::ExitStatus::Known(0),
+            cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            git_branch: zet_blocks::GitBranch::Unknown,
+            duration: zet_blocks::Duration::Observed(0),
         })
         .unwrap();
     let got = store.get(id).unwrap();
@@ -180,10 +180,10 @@ fn append_scrubs_key_material() {
             session: "s".to_string(),
             command: "ls sk-folders run-09999".to_string(),
             output: "ok".to_string(),
-            exit_code: 0,
-            cwd: "/tmp".to_string(),
-            git_branch: String::new(),
-            duration_ms: 0,
+            exit_status: zet_blocks::ExitStatus::Known(0),
+            cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            git_branch: zet_blocks::GitBranch::Unknown,
+            duration: zet_blocks::Duration::Observed(0),
         })
         .unwrap();
     let got2 = store.get(id2).unwrap();
@@ -200,10 +200,10 @@ fn count_and_recent_commands_are_session_scoped() {
                 session: session.to_string(),
                 command: format!("echo {session}"),
                 output: "secret output".to_string(),
-                exit_code: 0,
-                cwd: "/tmp".to_string(),
-                git_branch: String::new(),
-                duration_ms: 3,
+                exit_status: zet_blocks::ExitStatus::Known(0),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                git_branch: zet_blocks::GitBranch::Unknown,
+                duration: zet_blocks::Duration::Observed(3),
             })
             .unwrap();
     }
@@ -229,10 +229,10 @@ fn recent_commands_selects_newest_eight_in_display_order() {
                 session: "s".to_string(),
                 command: format!("cmd {i}"),
                 output: "output".to_string(),
-                exit_code: i,
-                cwd: "/tmp".to_string(),
-                git_branch: String::new(),
-                duration_ms: i as u64,
+                exit_status: zet_blocks::ExitStatus::Known(i),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                git_branch: zet_blocks::GitBranch::Unknown,
+                duration: zet_blocks::Duration::Observed(i as u64),
             })
             .unwrap();
     }
@@ -255,11 +255,14 @@ fn recent_commands_empty_history_and_zero_limit() {
 fn append_scrubs_secret_shaped_cwd() {
     let store = Store::open_in_memory().unwrap();
     let mut b = sample("s1");
-    b.cwd = "/tmp/sk-abcdefghijklmnopqrstuvwxyz012345".to_string();
+    b.cwd = zet_blocks::Cwd::ProcessAtPump("/tmp/sk-abcdefghijklmnopqrstuvwxyz012345".into());
     let id = store.append(&b).unwrap();
     let got = store.get(id).unwrap();
-    assert_eq!(got.cwd, "/tmp/[REDACTED]");
-    assert!(!got.cwd.contains("abcdefghijklmnopqrstuvwxyz"));
+    assert_eq!(
+        got.cwd,
+        zet_blocks::Cwd::ProcessAtPump("/tmp/[REDACTED]".into())
+    );
+    assert!(!got.cwd.to_string().contains("abcdefghijklmnopqrstuvwxyz"));
 }
 
 #[test]
@@ -302,7 +305,8 @@ fn legacy_raw_cwd_survives_read() {
     let got = store.list("s1").unwrap();
     assert_eq!(got.len(), 1);
     // Legacy rows are returned as-is; UI layer is responsible for scrubbing.
-    assert!(got[0].cwd.contains("sk-"));
+    assert!(matches!(&got[0].cwd, zet_blocks::Cwd::Legacy(path) if path.contains("sk-")));
+    assert_eq!(got[0].cwd.to_string(), "legacy/unverified: /tmp/[REDACTED]");
     let _ = std::fs::remove_file(&path);
 }
 
@@ -316,10 +320,10 @@ fn output_preview_is_session_scoped_and_bounded() {
             session: "session-a".to_string(),
             command: "echo long".to_string(),
             output: long.clone(),
-            exit_code: 0,
-            cwd: "/tmp".to_string(),
-            git_branch: String::new(),
-            duration_ms: 1,
+            exit_status: zet_blocks::ExitStatus::Known(0),
+            cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            git_branch: zet_blocks::GitBranch::Unknown,
+            duration: zet_blocks::Duration::Observed(1),
         })
         .unwrap();
 
@@ -331,10 +335,10 @@ fn output_preview_is_session_scoped_and_bounded() {
             session: "session-b".to_string(),
             command: "echo other".to_string(),
             output: "other output".to_string(),
-            exit_code: 0,
-            cwd: "/tmp".to_string(),
-            git_branch: String::new(),
-            duration_ms: 1,
+            exit_status: zet_blocks::ExitStatus::Known(0),
+            cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            git_branch: zet_blocks::GitBranch::Unknown,
+            duration: zet_blocks::Duration::Observed(1),
         })
         .unwrap();
     assert_eq!(other_id, id);
@@ -359,10 +363,10 @@ fn silent_false_and_true_commands_are_valid_empty_previews() {
             session: "session-a".to_string(),
             command: "false".to_string(),
             output: String::new(),
-            exit_code: 1,
-            cwd: "/tmp".to_string(),
-            git_branch: String::new(),
-            duration_ms: 1,
+            exit_status: zet_blocks::ExitStatus::Known(1),
+            cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            git_branch: zet_blocks::GitBranch::Unknown,
+            duration: zet_blocks::Duration::Observed(1),
         })
         .unwrap();
     let true_id = store
@@ -371,10 +375,10 @@ fn silent_false_and_true_commands_are_valid_empty_previews() {
             session: "session-a".to_string(),
             command: "true".to_string(),
             output: String::new(),
-            exit_code: 0,
-            cwd: "/tmp".to_string(),
-            git_branch: String::new(),
-            duration_ms: 1,
+            exit_status: zet_blocks::ExitStatus::Known(0),
+            cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            git_branch: zet_blocks::GitBranch::Unknown,
+            duration: zet_blocks::Duration::Observed(1),
         })
         .unwrap();
 
@@ -395,10 +399,10 @@ fn failed_command_with_output_remains_a_bounded_preview() {
             session: "session-a".to_string(),
             command: "false --explain".to_string(),
             output: "error: observed failure\n".to_string(),
-            exit_code: 1,
-            cwd: "/tmp".to_string(),
-            git_branch: String::new(),
-            duration_ms: 4,
+            exit_status: zet_blocks::ExitStatus::Known(1),
+            cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            git_branch: zet_blocks::GitBranch::Unknown,
+            duration: zet_blocks::Duration::Observed(4),
         })
         .unwrap();
 
@@ -453,10 +457,10 @@ fn output_preview_preserves_unicode_and_scrubs_legacy_rows() {
             session: "session-a".to_string(),
             command: "echo unicode".to_string(),
             output: "a😀b\nc\0d".to_string(),
-            exit_code: 0,
-            cwd: "/tmp".to_string(),
-            git_branch: String::new(),
-            duration_ms: 1,
+            exit_status: zet_blocks::ExitStatus::Known(0),
+            cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            git_branch: zet_blocks::GitBranch::Unknown,
+            duration: zet_blocks::Duration::Observed(1),
         })
         .unwrap();
     let preview = store.output_preview("session-a", id, 10).unwrap().unwrap();
@@ -482,10 +486,10 @@ fn output_preview_handles_multimegabyte_output() {
             session: "session-a".to_string(),
             command: "cat big".to_string(),
             output: big,
-            exit_code: 0,
-            cwd: "/tmp".to_string(),
-            git_branch: String::new(),
-            duration_ms: 1,
+            exit_status: zet_blocks::ExitStatus::Known(0),
+            cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            git_branch: zet_blocks::GitBranch::Unknown,
+            duration: zet_blocks::Duration::Observed(1),
         })
         .unwrap();
     let preview = store.output_preview("session-a", id, 100).unwrap().unwrap();
@@ -502,10 +506,10 @@ fn output_preview_handles_oversized_budget() {
             session: "session-a".to_string(),
             command: "echo hi".to_string(),
             output: "hi".to_string(),
-            exit_code: 0,
-            cwd: "/tmp".to_string(),
-            git_branch: String::new(),
-            duration_ms: 1,
+            exit_status: zet_blocks::ExitStatus::Known(0),
+            cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            git_branch: zet_blocks::GitBranch::Unknown,
+            duration: zet_blocks::Duration::Observed(1),
         })
         .unwrap();
     let preview = store
@@ -528,10 +532,10 @@ fn output_preview_scrubs_secret_crossing_boundary() {
             session: "session-a".to_string(),
             command: "echo secret".to_string(),
             output,
-            exit_code: 0,
-            cwd: "/tmp".to_string(),
-            git_branch: String::new(),
-            duration_ms: 1,
+            exit_status: zet_blocks::ExitStatus::Known(0),
+            cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            git_branch: zet_blocks::GitBranch::Unknown,
+            duration: zet_blocks::Duration::Observed(1),
         })
         .unwrap();
     let preview = store.output_preview("session-a", id, 20).unwrap().unwrap();
@@ -593,10 +597,10 @@ fn output_preview_handles_embedded_nul() {
             session: "session-a".to_string(),
             command: "echo nul".to_string(),
             output: "a\0b\nc".to_string(),
-            exit_code: 0,
-            cwd: "/tmp".to_string(),
-            git_branch: String::new(),
-            duration_ms: 1,
+            exit_status: zet_blocks::ExitStatus::Known(0),
+            cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            git_branch: zet_blocks::GitBranch::Unknown,
+            duration: zet_blocks::Duration::Observed(1),
         })
         .unwrap();
     let preview = store.output_preview("session-a", id, 10).unwrap().unwrap();
@@ -614,10 +618,10 @@ fn output_preview_preserves_embedded_nul_content() {
             session: "session-a".to_string(),
             command: "echo nul".to_string(),
             output: "a\0b\nc".to_string(),
-            exit_code: 0,
-            cwd: "/tmp".to_string(),
-            git_branch: String::new(),
-            duration_ms: 1,
+            exit_status: zet_blocks::ExitStatus::Known(0),
+            cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            git_branch: zet_blocks::GitBranch::Unknown,
+            duration: zet_blocks::Duration::Observed(1),
         })
         .unwrap();
     let preview = store.output_preview("session-a", id, 10).unwrap().unwrap();
@@ -634,10 +638,10 @@ fn output_preview_truncates_embedded_nul_content() {
             session: "session-a".to_string(),
             command: "echo nul".to_string(),
             output: "a\0bcdefghijklmnop".to_string(),
-            exit_code: 0,
-            cwd: "/tmp".to_string(),
-            git_branch: String::new(),
-            duration_ms: 1,
+            exit_status: zet_blocks::ExitStatus::Known(0),
+            cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            git_branch: zet_blocks::GitBranch::Unknown,
+            duration: zet_blocks::Duration::Observed(1),
         })
         .unwrap();
     let preview = store.output_preview("session-a", id, 3).unwrap().unwrap();
@@ -654,13 +658,86 @@ fn output_preview_unicode_boundary_remains_valid() {
             session: "session-a".to_string(),
             command: "echo unicode".to_string(),
             output: "😀😀😀".to_string(),
-            exit_code: 0,
-            cwd: "/tmp".to_string(),
-            git_branch: String::new(),
-            duration_ms: 1,
+            exit_status: zet_blocks::ExitStatus::Known(0),
+            cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            git_branch: zet_blocks::GitBranch::Unknown,
+            duration: zet_blocks::Duration::Observed(1),
         })
         .unwrap();
     let preview = store.output_preview("session-a", id, 2).unwrap().unwrap();
     assert_eq!(preview.text, "😀😀");
     assert!(preview.truncated);
+}
+
+#[test]
+fn open_completes_before_lock_release_under_contention() {
+    use std::time::{Duration, Instant};
+
+    let path = temp_db("open_contention");
+    let _ = std::fs::remove_file(&path);
+
+    // Fully initialize the database first so open only has to take the lock.
+    {
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+        store.append(&sample("s1")).unwrap();
+    }
+
+    let blocker = rusqlite::Connection::open(&path).unwrap();
+    blocker.execute("BEGIN IMMEDIATE", []).unwrap();
+
+    let started = Instant::now();
+    let result = Store::open_with_busy_timeout(path.to_str().unwrap(), Duration::from_millis(0));
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(1000),
+        "open did not return promptly: {elapsed:?}"
+    );
+    // Opening a fully initialized database must not need the held write lock.
+    let store = result.expect("open should complete before lock release");
+    assert_eq!(store.count("s1").unwrap(), 1);
+
+    drop(blocker);
+
+    let store2 = Store::open(path.to_str().unwrap()).unwrap();
+    assert_eq!(store2.count("s1").unwrap(), 1);
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn open_default_ui_path_completes_before_lock_release_under_contention() {
+    use std::time::{Duration, Instant};
+
+    let base = std::env::temp_dir().join(format!("zet-blocks-open-default-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let db_path = base.join("blocks.sqlite");
+    let _ = std::fs::remove_file(&db_path);
+    {
+        let store = Store::open(db_path.to_str().unwrap()).unwrap();
+        store.append(&sample("s1")).unwrap();
+    }
+
+    let blocker = rusqlite::Connection::open(&db_path).unwrap();
+    blocker.execute("BEGIN IMMEDIATE", []).unwrap();
+
+    let started = Instant::now();
+    let result = Store::open_with_busy_timeout(db_path.to_str().unwrap(), Duration::from_millis(0));
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(1000),
+        "UI open path did not return promptly: {elapsed:?}"
+    );
+    let store = result.expect("UI open path should complete before lock release");
+    assert_eq!(store.count("s1").unwrap(), 1);
+
+    drop(blocker);
+
+    let store2 =
+        Store::open_with_busy_timeout(db_path.to_str().unwrap(), Duration::from_millis(50))
+            .unwrap();
+    assert_eq!(store2.count("s1").unwrap(), 1);
+
+    let _ = std::fs::remove_dir_all(&base);
 }

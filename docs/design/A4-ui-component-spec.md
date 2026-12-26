@@ -111,7 +111,7 @@ pub struct BlockView {
     pub command: String,                // scrubbed (zet_blocks::scrub_secrets already ran)
     pub exit_code: i32,
     pub duration_ms: u64,
-    pub git_branch: String,
+    pub git_branch: zet_blocks::GitBranch,
     pub cwd: String,
     /// Agent trace handle: the JournalEntry span this block belongs to, if
     /// it was agent-typed (zet_agent::JournalEntry.command == this command).

@@ -23,7 +23,7 @@ A developer runs real commands in ZET, opens the Inspector, and sees the recent 
   - `output`
   - `exit_code`
   - `cwd`
-  - `git_branch`
+  - `git_branch: GitBranch`
   - `duration_ms`
 - `zet-blocks::Recorder`:
   - `blocks()` loads all session blocks.
@@ -70,11 +70,25 @@ Important limitations:
 
 - `finish()` reconstructs output from the bounded terminal grid/scrollback, not a lossless streaming capture.
 - `duration_ms` is measured from the Exec marker to the Done marker.
-- `git_branch` is captured once when the block finishes.
-- `cwd` is captured when the block finishes.
+- `Block.cwd` and the CWD in `Recorder::drain_failed()` use `zet_blocks::Cwd`.
+  `ProcessAtPump` means the shell process directory sampled at recorder pump
+  time only. It establishes neither the execution nor the completion directory.
+  Multiple Done markers or an unavailable sample yield `Unknown`. The SQLite
+  `cwd_status` default preserves nonempty older paths as `Legacy` (unverified).
+  Empty paths always read as unknown.
+- Only a usable `Cwd::ProcessAtPump` permits the single best-effort
+  `git -C <path> branch --show-current` query. A named result is displayed
+  as `Git query at pump: topic`. It cannot establish the branch at command
+  execution or completion, repository membership, a mission link or verification.
+  A skipped, failed, ambiguous or empty result is unknown. No detached HEAD
+  or non-repository state can be inferred from it.
+- SQLite stores the name with `git_branch_status`. Its additive `legacy`
+  default covers historical rows and older writers. Nonempty historical
+  names display as `legacy/unverified: topic`. Empty names remain unknown.
+  Live Git state gathered separately for model context has its own label.
 - There is no persisted timestamp beyond `duration_ms`.
 - `Store::recent_commands()` omits `output`, which is correct for list display.
-- Secret scrubbing is best-effort and happens only at the store write path.
+- Secret scrubbing is best-effort. Branch names are scrubbed on write and again on read and display for older rows.
 
 ## 4. Proposed first slice scope
 
@@ -236,6 +250,59 @@ The auditor should verify:
 6. Add deterministic tests.
 7. Open a draft PR from current master.
 
-Do not implement command detail, file attribution, CI linkage, approvals or verification claims in this slice.
+## 14. Exit status provenance (P3-B3 remediation)
 
-Implementation and validation are authorized for this bounded slice. Command-to-file attribution, CI receipts, approvals, timelines and full output replay remain deferred.
+### Signed reported observation
+
+An exit status is a shell-reported observation. `OSC 133/633 D` may carry a
+numeric exit code, but that code is reported evidence, not a verified mission
+or agent result. `ExitStatus::Known(code)` means the marker carried a
+parseable `i32`; `Unknown` means absent/empty/malformed/overflow; `Legacy(code)`
+means a pre-migration integer with unrecoverable provenance. Shell-reported
+success is `Known(0)` only. Unknown and Legacy are never successes and never
+failures.
+
+### Legacy/unverified
+
+Legacy rows are displayed with the `(legacy/unverified)` suffix. A legacy zero
+is not a verified success and is not a failure.
+
+### Additive atomic migration and graceful older writer
+
+Migration adds `exit_status` additively inside the transactional `Store::init`
+path; a later init failure rolls back so `exit_status` does not leak.
+Concurrent migrators both succeed. Older writers inserting only
+pre-migration columns still work because `exit_status` defaults to `'legacy'`;
+their rows read back as `ExitStatus::Legacy(code)`.
+
+### Explicit downgrade limitation
+
+Old readers that do not understand `exit_status` read only `exit_code`. Unknown
+rows store `UNKNOWN_PLACEHOLDER` (`-1`) in `exit_code`, so an old reader
+cannot mistake an unknown outcome for success, but it may display that numeric
+placeholder. Existing capture is not lossless.
+
+### API changes
+
+- `Block.git_branch` is the sole recorded branch field. The public
+  `zet_blocks::git_branch(&Cwd) -> GitBranch` helper and recorded views use
+  `GitBranch::{QueriedAtPump(String), Legacy(String), Unknown}`.
+
+- `Block`: `exit_status: ExitStatus` is the only public exit field.
+- `Marker` / shell integration: `D;code` reports a shell exit code; absent or
+  malformed markers yield `ExitStatus::Unknown`.
+- `ShellState`: tracks `last_exit: Option<i32>` (reported code only) and a
+  separate `completed` flag. `completed` clears and `last_exit` resets when a
+  new command enters phase `B` or `C`; `D -> A` preserves the reported result.
+  Shell-reported completion is not a verified process-death or mission result.
+- View types: `CommandRow` carries `exit_status: ExitStatus` only; the
+  redundant `exit: String` field is removed and display text is formatted at
+  presentation time. `TimelineRowModel.failed` and all rail/Inspector/detail
+  tone decisions use the shared `StatusTone` classification, which never
+  classifies Unknown or Legacy as success or failure.
+
+### Existing capture is not lossless
+
+Recorded blocks capture reported exit codes, command text, output, cwd, branch,
+duration, and session identity. They do not capture a verified mission result,
+agent outcome, or independently checked test/CI status. Unknown stays unknown.

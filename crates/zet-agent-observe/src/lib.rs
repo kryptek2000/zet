@@ -1170,10 +1170,10 @@ mod tests {
                 session: "s".to_string(),
                 command: "opencode run".to_string(),
                 output: String::new(),
-                exit_code: 0,
-                cwd: "/tmp".to_string(),
-                git_branch: String::new(),
-                duration_ms: 1,
+                exit_status: zet_blocks::ExitStatus::Known(0),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                git_branch: zet_blocks::GitBranch::Unknown,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
         let mut obs_store = AgentObservationStore::new(8);
@@ -1192,10 +1192,10 @@ mod tests {
                 session: "other".to_string(),
                 command: "opencode run".to_string(),
                 output: String::new(),
-                exit_code: 0,
-                cwd: "/tmp".to_string(),
-                git_branch: String::new(),
-                duration_ms: 1,
+                exit_status: zet_blocks::ExitStatus::Known(0),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                git_branch: zet_blocks::GitBranch::Unknown,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
         let mut obs_store = AgentObservationStore::new(8);
@@ -1243,10 +1243,10 @@ mod tests {
                 session: "s".to_string(),
                 command: "opencode run".to_string(),
                 output: String::new(),
-                exit_code: 0,
-                cwd: "/tmp".to_string(),
-                git_branch: String::new(),
-                duration_ms: 1,
+                exit_status: zet_blocks::ExitStatus::Known(0),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                git_branch: zet_blocks::GitBranch::Unknown,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
         let mut obs_store = AgentObservationStore::new(1);
@@ -1271,10 +1271,10 @@ mod tests {
                 session: "s".to_string(),
                 command: "opencode run".to_string(),
                 output: String::new(),
-                exit_code: 0,
-                cwd: "/tmp".to_string(),
-                git_branch: String::new(),
-                duration_ms: 1,
+                exit_status: zet_blocks::ExitStatus::Known(0),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                git_branch: zet_blocks::GitBranch::Unknown,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
         let mut obs_store = AgentObservationStore::new(8);
@@ -1330,10 +1330,10 @@ mod tests {
                 session: "s".to_string(),
                 command: "opencode run".to_string(),
                 output: String::new(),
-                exit_code: 0,
-                cwd: "/tmp".to_string(),
-                git_branch: String::new(),
-                duration_ms: 1,
+                exit_status: zet_blocks::ExitStatus::Known(0),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                git_branch: zet_blocks::GitBranch::Unknown,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
         let dto = AgentObservationDto {
@@ -1366,10 +1366,10 @@ mod tests {
                 session: "s".to_string(),
                 command: "pwd".to_string(),
                 output: String::new(),
-                exit_code: 0,
-                cwd: "/tmp".to_string(),
-                git_branch: String::new(),
-                duration_ms: 1,
+                exit_status: zet_blocks::ExitStatus::Known(0),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                git_branch: zet_blocks::GitBranch::Unknown,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
         let dto = AgentObservationDto {
@@ -1398,10 +1398,10 @@ mod tests {
                 session: "s".to_string(),
                 command: "opencode run".to_string(),
                 output: String::new(),
-                exit_code: 0,
-                cwd: "/tmp".to_string(),
-                git_branch: String::new(),
-                duration_ms: 1,
+                exit_status: zet_blocks::ExitStatus::Known(0),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                git_branch: zet_blocks::GitBranch::Unknown,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
         let mut dto = AgentObservationDto {
@@ -1433,10 +1433,10 @@ mod tests {
                 session: "s".to_string(),
                 command: "opencode run".to_string(),
                 output: String::new(),
-                exit_code: 0,
-                cwd: "/tmp".to_string(),
-                git_branch: String::new(),
-                duration_ms: 1,
+                exit_status: zet_blocks::ExitStatus::Known(0),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                git_branch: zet_blocks::GitBranch::Unknown,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
         let mut obs_store = AgentObservationStore::new(8);
@@ -1652,10 +1652,10 @@ mod p4a3_tests {
                 session: "s".to_string(),
                 command: "opencode run".to_string(),
                 output: String::new(),
-                exit_code: 0,
-                cwd: "/tmp".to_string(),
-                git_branch: String::new(),
-                duration_ms: 1,
+                exit_status: zet_blocks::ExitStatus::Known(0),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                git_branch: zet_blocks::GitBranch::Unknown,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
         let mut obs_store = AgentObservationStore::new(8);
@@ -1687,10 +1687,10 @@ mod p4a3_tests {
                 session: "s".to_string(),
                 command: "opencode run".to_string(),
                 output: String::new(),
-                exit_code: 0,
-                cwd: "/tmp".to_string(),
-                git_branch: String::new(),
-                duration_ms: 1,
+                exit_status: zet_blocks::ExitStatus::Known(0),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                git_branch: zet_blocks::GitBranch::Unknown,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
         let mut obs_store = AgentObservationStore::new(8);

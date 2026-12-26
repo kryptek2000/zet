@@ -2,7 +2,7 @@
 // scrubbed of secrets, capped by budget. See docs/ZET-DESIGN.md §8 (M1).
 
 use std::sync::OnceLock;
-use zet_blocks::Block;
+use zet_blocks::{Block, ExitStatus};
 
 /// Default render budget (chars). Enough for ~10 recent steps; the
 /// caller (agent turn, NL request) pays it once per request.
@@ -19,7 +19,8 @@ pub struct GitState {
 
 struct Entry {
     command: String,
-    exit_code: i32,
+    exit_code: ExitStatus,
+    branch_tag: String,
     output: String,
 }
 
@@ -93,6 +94,9 @@ fn truncate_chars(text: &str, cap: usize) -> String {
 /// None outside repos or when git fails. Fast local calls; failures
 /// are silent (context degrades, the turn still runs).
 pub fn git_state(cwd: &std::path::Path) -> Option<GitState> {
+    if cwd.as_os_str().is_empty() {
+        return None;
+    }
     let branch = git_out(cwd, &["branch", "--show-current"])?;
     if branch.is_empty() {
         return None;
@@ -125,14 +129,16 @@ pub fn gather(blocks: &[Block], cwd: &str, git: Option<GitState>, budget: usize)
     for b in blocks.iter().rev().take(MAX_ENTRIES) {
         let command = scrub(&b.command);
         let output = truncate_chars(&scrub(&b.output), PER_OUTPUT_CAP);
-        let cost = command.len() + output.len() + 32;
+        let branch_tag = scrub(&b.git_branch.tag());
+        let cost = command.len() + output.len() + branch_tag.len() + 32;
         if spent + cost > budget {
             break;
         }
         spent += cost;
         entries.push(Entry {
             command,
-            exit_code: b.exit_code,
+            exit_code: b.exit_status,
+            branch_tag,
             output,
         });
     }
@@ -152,10 +158,17 @@ impl Context {
     pub fn render(&self) -> String {
         let mut out = format!("cwd: {}\n", self.cwd);
         if let Some(g) = &self.git {
-            out.push_str(&format!("git: {} (dirty: {})\n", g.branch, g.dirty));
+            out.push_str(&format!(
+                "live git: {} (dirty: {})\n",
+                scrub(&zet_blocks::scrub_secrets(&g.branch)),
+                g.dirty
+            ));
         }
         for e in &self.entries {
-            out.push_str(&format!("$ {} (exit {})\n", e.command, e.exit_code));
+            out.push_str(&format!(
+                "$ {} (exit {}){}\n",
+                e.command, e.exit_code, e.branch_tag
+            ));
             let trimmed = e.output.trim_end();
             if !trimmed.is_empty() {
                 out.push_str(trimmed);
