@@ -15,6 +15,87 @@ pub enum Provenance {
     Unknown,
 }
 
+pub type StatusTone = zet_blocks::StatusTone;
+
+pub fn status_color(tone: StatusTone) -> zet_gpu::quad::Rgba {
+    match tone {
+        StatusTone::Success => zet_gpu::renderer::PANEL_TEAL,
+        StatusTone::Failure => zet_gpu::renderer::PANEL_RED,
+        StatusTone::Neutral => zet_gpu::renderer::PANEL_MUTED,
+    }
+}
+
+pub fn status_ink(tone: StatusTone) -> zet_gpu::quad::Rgba {
+    status_color(tone)
+}
+
+pub fn tone_color(tone: StatusTone) -> zet_gpu::quad::Rgba {
+    status_color(tone)
+}
+
+pub fn color_for_status(tone: StatusTone) -> zet_gpu::quad::Rgba {
+    status_color(tone)
+}
+
+pub fn status_tone_color(tone: StatusTone) -> zet_gpu::quad::Rgba {
+    status_color(tone)
+}
+
+pub fn status_tone(status: zet_blocks::ExitStatus) -> StatusTone {
+    status.tone()
+}
+
+pub fn exit_status_color(status: zet_blocks::ExitStatus) -> zet_gpu::quad::Rgba {
+    status_color(status.tone())
+}
+
+/// Color for a selected rail command's status-bearing text. Neutral uses
+/// the shared `status_color` even when selected; focus chrome may stay cyan.
+pub fn rail_command_status_ink(tone: StatusTone, selected: bool) -> zet_gpu::quad::Rgba {
+    if tone == StatusTone::Failure {
+        zet_gpu::renderer::PANEL_RED
+    } else if selected && tone != StatusTone::Neutral {
+        zet_gpu::renderer::PANEL_CYAN
+    } else {
+        status_color(tone)
+    }
+}
+
+/// Alias for `rail_command_status_ink`.
+pub fn rail_command_exit_ink(tone: StatusTone, selected: bool) -> zet_gpu::quad::Rgba {
+    rail_command_status_ink(tone, selected)
+}
+
+/// Alias for `rail_command_status_ink`.
+pub fn expanded_exit_ink(tone: StatusTone, selected: bool) -> zet_gpu::quad::Rgba {
+    rail_command_status_ink(tone, selected)
+}
+
+/// Alias for `rail_command_status_ink`.
+pub fn selected_rail_command_status_ink(tone: StatusTone, selected: bool) -> zet_gpu::quad::Rgba {
+    rail_command_status_ink(tone, selected)
+}
+
+pub fn command_status_color(status: zet_blocks::ExitStatus) -> zet_gpu::quad::Rgba {
+    status_color(status.tone())
+}
+
+pub fn status_classification(status: zet_blocks::ExitStatus) -> StatusTone {
+    status.tone()
+}
+
+pub fn classify_status(status: zet_blocks::ExitStatus) -> StatusTone {
+    status.tone()
+}
+
+pub fn exit_status_tone(status: zet_blocks::ExitStatus) -> StatusTone {
+    status.tone()
+}
+
+pub fn command_status_tone(status: zet_blocks::ExitStatus) -> StatusTone {
+    status.tone()
+}
+
 /// One row in a panel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PanelRow {
@@ -53,7 +134,7 @@ pub struct CommandRow {
     pub id: i64,
     pub session: String,
     pub command: String,
-    pub exit: String,
+    pub exit_status: zet_blocks::ExitStatus,
     pub duration: String,
     pub cwd: String,
     pub git_branch: String,
@@ -869,7 +950,18 @@ mod inspector_layout_tests {
             id,
             session: session.to_string(),
             command: text.to_string(),
-            exit: exit.to_string(),
+            exit_status: if exit == "—" {
+                zet_blocks::ExitStatus::Unknown
+            } else if let Some(code) = exit.strip_suffix(" (legacy/unverified)") {
+                code.trim()
+                    .parse::<i32>()
+                    .map(zet_blocks::ExitStatus::Legacy)
+                    .unwrap_or(zet_blocks::ExitStatus::Unknown)
+            } else {
+                exit.parse::<i32>()
+                    .map(zet_blocks::ExitStatus::Known)
+                    .unwrap_or(zet_blocks::ExitStatus::Unknown)
+            },
             duration: duration.to_string(),
             cwd: "/tmp".to_string(),
             git_branch: String::new(),
@@ -1737,7 +1829,8 @@ pub fn timeline_display_rows(
         .take(layout.visible_commands)
         .enumerate()
         .map(|(position, command)| {
-            let row_layout = timeline_row_layout(cols, &command.exit, &command.duration);
+            let row_layout =
+                timeline_row_layout(cols, &command.exit_status.to_string(), &command.duration);
             let status_text = row_layout
                 .status_col
                 .map(|_| row_layout.status.clone())
@@ -1754,7 +1847,7 @@ pub fn timeline_display_rows(
                 command_col: row_layout.command_col,
                 status_text,
                 status_col: row_layout.status_col,
-                failed: !matches!(command.exit.as_str(), "0" | "—"),
+                failed: status_tone(command.exit_status) == StatusTone::Failure,
             }
         })
         .collect()
@@ -3071,7 +3164,7 @@ mod p4a3_panels_tests {
                 session: "s".to_string(),
                 command: "opencode run".to_string(),
                 output: "ok".to_string(),
-                exit_code: 0,
+                exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
                 duration_ms: 5,

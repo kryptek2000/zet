@@ -6,7 +6,7 @@ fn sample(session: &str) -> Block {
         session: session.to_string(),
         command: "echo hi".to_string(),
         output: "hi\n".to_string(),
-        exit_code: 0,
+        exit_status: zet_blocks::ExitStatus::Known(0),
         cwd: "/tmp".to_string(),
         git_branch: String::new(),
         duration_ms: 3,
@@ -211,13 +211,13 @@ fn transaction_rollback_on_failed_commit() {
         mission_id = store.create_mission("M", "").unwrap();
         block_id = store.append(&sample("s1")).unwrap();
     }
+    let store = Store::open(path.to_str().unwrap()).unwrap();
     let blocker = rusqlite::Connection::open(&path).unwrap();
     blocker.execute("BEGIN", []).unwrap();
     let _: i64 = blocker
         .query_row("SELECT COUNT(*) FROM missions", [], |r| r.get(0))
         .unwrap();
 
-    let store = Store::open(path.to_str().unwrap()).unwrap();
     let res = store.link_command(mission_id, block_id, "s1", "user");
     assert!(res.is_err(), "expected failed COMMIT, got {:?}", res);
 

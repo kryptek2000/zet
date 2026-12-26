@@ -283,23 +283,29 @@ impl Recorder {
             lines.pop();
         }
         let branch = git_branch(cwd);
+        let exit_status = match done.exit_code {
+            Some(code) => crate::ExitStatus::Known(code),
+            None => crate::ExitStatus::Unknown,
+        };
         let block = Block {
             id: 0,
             session: self.session.clone(),
             command,
             output: lines.join("\n"),
-            exit_code: done.exit_code,
+            exit_status,
             cwd: cwd.to_string(),
             git_branch: branch,
             duration_ms: t0.elapsed().as_millis() as u64,
         };
-        if done.exit_code != 0 {
-            self.last_failed = Some((
-                block.command.clone(),
-                block.cwd.clone(),
-                block.output.clone(),
-                block.exit_code,
-            ));
+        if let crate::ExitStatus::Known(code) = exit_status {
+            if code != 0 {
+                self.last_failed = Some((
+                    block.command.clone(),
+                    block.cwd.clone(),
+                    block.output.clone(),
+                    code,
+                ));
+            }
         }
         match self.store.append(&block) {
             Ok(id) => {

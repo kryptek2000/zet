@@ -7,7 +7,7 @@ fn block(cmd: &str, output: &str, exit_code: i32) -> Block {
         session: "s".to_string(),
         command: cmd.to_string(),
         output: output.to_string(),
-        exit_code,
+        exit_status: zet_blocks::ExitStatus::Known(exit_code),
         cwd: "/home/bandit/zet".to_string(),
         git_branch: String::new(),
         duration_ms: 1,

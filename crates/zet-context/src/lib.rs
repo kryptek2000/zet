@@ -2,7 +2,7 @@
 // scrubbed of secrets, capped by budget. See docs/ZET-DESIGN.md §8 (M1).
 
 use std::sync::OnceLock;
-use zet_blocks::Block;
+use zet_blocks::{Block, ExitStatus};
 
 /// Default render budget (chars). Enough for ~10 recent steps; the
 /// caller (agent turn, NL request) pays it once per request.
@@ -19,7 +19,7 @@ pub struct GitState {
 
 struct Entry {
     command: String,
-    exit_code: i32,
+    exit_code: ExitStatus,
     output: String,
 }
 
@@ -132,7 +132,7 @@ pub fn gather(blocks: &[Block], cwd: &str, git: Option<GitState>, budget: usize)
         spent += cost;
         entries.push(Entry {
             command,
-            exit_code: b.exit_code,
+            exit_code: b.exit_status,
             output,
         });
     }

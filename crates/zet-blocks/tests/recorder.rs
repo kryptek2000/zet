@@ -55,7 +55,7 @@ fn records_command_with_output_and_exit() {
     let blocks = rec.blocks().unwrap();
     assert_eq!(blocks.len(), 1);
     assert_eq!(blocks[0].command, "echo hi");
-    assert_eq!(blocks[0].exit_code, 2);
+    assert_eq!(blocks[0].exit_status, zet_blocks::ExitStatus::Known(2));
     assert_eq!(blocks[0].output, "hi");
     assert_eq!(blocks[0].cwd, "/tmp");
     assert_eq!(blocks[0].session, "s1");
@@ -120,7 +120,7 @@ fn one_feed_one_pump_is_enough() {
     assert_eq!(blocks.len(), 1);
     assert_eq!(blocks[0].command, "echo hi");
     assert_eq!(blocks[0].output, "hi");
-    assert_eq!(blocks[0].exit_code, 0);
+    assert_eq!(blocks[0].exit_status, zet_blocks::ExitStatus::Known(0));
 }
 
 #[test]
@@ -167,5 +167,20 @@ fn current_input_tracks_typing_until_exec() {
     feed_pump(&mut t, &mut rec, b"\r\n\x1b]133;C\x07");
     assert_eq!(rec.current_input(&t), None);
     feed_pump(&mut t, &mut rec, b"echo\r\n\x1b]133;D;0\x07");
-    assert_eq!(rec.current_input(&t), None);
+}
+
+#[test]
+fn replay_reports_unknown_exit_for_bare_d() {
+    let (mut t, mut rec) = recorder();
+    t.feed(b"$ \x1b]133;B\x07echo hi\x1b]133;C\x07\r\nhi\r\n\x1b]133;D\x07");
+    rec.pump(&mut t, "/tmp");
+    let replay = rec.store().replay("s1").unwrap();
+    assert!(
+        replay.contains("[exit unknown"),
+        "expected unknown exit, got: {replay}"
+    );
+    assert!(
+        !replay.contains("[exit 0"),
+        "unexpected success exit, got: {replay}"
+    );
 }

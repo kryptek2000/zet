@@ -112,7 +112,10 @@ pub struct Marker {
     pub kind: MarkerKind,
     pub abs_row: usize,
     pub col: usize,
-    pub exit_code: i32,
+    /// `Some(code)` when the `D` marker carried a parseable i32 in its
+    /// first semicolon-delimited field; `None` for bare/malformed/overflow/
+    /// empty markers (unknown outcome).
+    pub exit_code: Option<i32>,
     /// Grid row text at parse time (Exec/Done only). The Done row later
     /// gains the next prompt, so lazy reads would leak it into output;
     /// the snapshot predates the prompt. The Exec snapshot lets same-row
@@ -518,11 +521,14 @@ impl Terminal {
         let exit_code = if kind == MarkerKind::Done {
             body.split(';')
                 .nth(1)
-                .unwrap_or("0")
-                .parse::<i32>()
-                .unwrap_or(0)
+                .filter(|s| !s.is_empty())
+                .and_then(|s| {
+                    // Only the first semicolon-delimited field is the exit code;
+                    // trailing fields are ignored.
+                    s.split(';').next().unwrap_or(s).parse::<i32>().ok()
+                })
         } else {
-            0
+            None
         };
         let line = match kind {
             MarkerKind::Exec | MarkerKind::Done => self.line_text(self.cy),

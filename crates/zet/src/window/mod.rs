@@ -45,7 +45,15 @@ const HOOKS: [(&str, &str); 2] = [
 const APP_CHROME_ROWS: usize = 3;
 
 fn shell_program() -> (String, Option<String>) {
-    let prog = std::env::var("SHELL").unwrap_or_else(|_| "bash".to_string());
+    shell_program_for(std::env::var("SHELL").ok().as_deref())
+}
+
+/// Resolve the shell program and its integration hook from an explicit
+/// `SHELL` value (or `None` for the default). Kept separate from
+/// `shell_program` so tests and callers can pass the value directly
+/// instead of mutating the process environment.
+fn shell_program_for(shell: Option<&str>) -> (String, Option<String>) {
+    let prog = shell.unwrap_or("bash").to_string();
     let stem = std::path::Path::new(&prog)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -254,11 +262,12 @@ impl Tab {
                 }
             }
         });
-        let recorder = zet_blocks::Store::open_default()
-            .map(|store| zet_blocks::Recorder::new(store, &session_id))
-            .ok();
+        let recorder =
+            zet_blocks::Store::open_default_with_busy_timeout(std::time::Duration::from_millis(50))
+                .map(|store| zet_blocks::Recorder::new(store, &session_id))
+                .ok();
         let ghost = zet_suggest::Ghost::new(
-            zet_blocks::Store::open_default()
+            zet_blocks::Store::open_default_with_busy_timeout(std::time::Duration::from_millis(50))
                 .or_else(|_| zet_blocks::Store::open_in_memory())
                 .expect("in-memory store"),
         );
@@ -407,7 +416,7 @@ struct MissionLinkView {
     provenance: String,
     available: bool,
     command: Option<String>,
-    exit: Option<i32>,
+    exit: Option<String>,
     duration: Option<u64>,
 }
 
@@ -511,7 +520,7 @@ impl MissionState {
                             provenance: link.provenance,
                             available: link.available,
                             command: block.as_ref().map(|b| b.command.clone()),
-                            exit: block.as_ref().map(|b| b.exit_code),
+                            exit: block.as_ref().map(|b| b.exit_status.to_string()),
                             duration: block.as_ref().map(|b| b.duration_ms),
                         }
                     })
@@ -765,6 +774,189 @@ fn ghostty_flatten_match_spans(
     out
 }
 
+/// Single authoritative window title decision. Process death has precedence
+/// over any prior shell-reported exit code.
+pub fn window_title(
+    shell_name: &str,
+    dead: bool,
+    agent_busy: bool,
+    goal_mode: bool,
+    tab_count: usize,
+    active_index: usize,
+    shell_state: &zet_pty::shell::ShellState,
+) -> String {
+    let mode = if agent_busy {
+        " (agent…)"
+    } else if goal_mode {
+        " (agent)"
+    } else {
+        ""
+    };
+    let tabs = if tab_count > 1 {
+        format!(" [{}/{}]", active_index + 1, tab_count)
+    } else {
+        String::new()
+    };
+    if dead {
+        format!("ZET — {} (exited){mode}{tabs}", shell_name)
+    } else if shell_state.completed() {
+        if let Some(code) = shell_state.last_exit() {
+            format!("ZET — {} (exit {code}){mode}{tabs}", shell_name)
+        } else {
+            format!("ZET — {}{mode}{tabs}", shell_name)
+        }
+    } else {
+        format!("ZET — {}{mode}{tabs}", shell_name)
+    }
+}
+
+/// Alias for the single authoritative window title decision.
+pub fn title_for(
+    shell_name: &str,
+    dead: bool,
+    agent_busy: bool,
+    goal_mode: bool,
+    tab_count: usize,
+    active_index: usize,
+    shell_state: &zet_pty::shell::ShellState,
+) -> String {
+    window_title(
+        shell_name,
+        dead,
+        agent_busy,
+        goal_mode,
+        tab_count,
+        active_index,
+        shell_state,
+    )
+}
+
+/// Alias for the single authoritative window title decision.
+pub fn title_for_state(
+    shell_name: &str,
+    dead: bool,
+    agent_busy: bool,
+    goal_mode: bool,
+    tab_count: usize,
+    active_index: usize,
+    shell_state: &zet_pty::shell::ShellState,
+) -> String {
+    window_title(
+        shell_name,
+        dead,
+        agent_busy,
+        goal_mode,
+        tab_count,
+        active_index,
+        shell_state,
+    )
+}
+
+/// Alias for the single authoritative window title decision.
+pub fn current_title(
+    shell_name: &str,
+    dead: bool,
+    agent_busy: bool,
+    goal_mode: bool,
+    tab_count: usize,
+    active_index: usize,
+    shell_state: &zet_pty::shell::ShellState,
+) -> String {
+    window_title(
+        shell_name,
+        dead,
+        agent_busy,
+        goal_mode,
+        tab_count,
+        active_index,
+        shell_state,
+    )
+}
+
+/// Alias for the single authoritative window title decision.
+pub fn tab_title(
+    shell_name: &str,
+    dead: bool,
+    agent_busy: bool,
+    goal_mode: bool,
+    tab_count: usize,
+    active_index: usize,
+    shell_state: &zet_pty::shell::ShellState,
+) -> String {
+    window_title(
+        shell_name,
+        dead,
+        agent_busy,
+        goal_mode,
+        tab_count,
+        active_index,
+        shell_state,
+    )
+}
+
+/// Alias for the single authoritative window title decision.
+pub fn actual_title(
+    shell_name: &str,
+    dead: bool,
+    agent_busy: bool,
+    goal_mode: bool,
+    tab_count: usize,
+    active_index: usize,
+    shell_state: &zet_pty::shell::ShellState,
+) -> String {
+    window_title(
+        shell_name,
+        dead,
+        agent_busy,
+        goal_mode,
+        tab_count,
+        active_index,
+        shell_state,
+    )
+}
+
+/// Alias for the single authoritative window title decision.
+pub fn title_decision(
+    shell_name: &str,
+    dead: bool,
+    agent_busy: bool,
+    goal_mode: bool,
+    tab_count: usize,
+    active_index: usize,
+    shell_state: &zet_pty::shell::ShellState,
+) -> String {
+    window_title(
+        shell_name,
+        dead,
+        agent_busy,
+        goal_mode,
+        tab_count,
+        active_index,
+        shell_state,
+    )
+}
+
+/// Alias for the single authoritative window title decision.
+pub fn title(
+    shell_name: &str,
+    dead: bool,
+    agent_busy: bool,
+    goal_mode: bool,
+    tab_count: usize,
+    active_index: usize,
+    shell_state: &zet_pty::shell::ShellState,
+) -> String {
+    window_title(
+        shell_name,
+        dead,
+        agent_busy,
+        goal_mode,
+        tab_count,
+        active_index,
+        shell_state,
+    )
+}
+
 /// Shell's current directory via /proc (unix). Best effort: "" when unknown.
 fn shell_cwd(session: &Option<Session>) -> String {
     #[cfg(unix)]
@@ -888,9 +1080,9 @@ impl App {
             }
         }
         if died_active {
-            if let Some(w) = &self.window {
-                w.set_title(&format!("ZET — {} (exited)", self.shell_name));
-            }
+            // Title decision is centralized below; process death has
+            // precedence over any prior shell-reported exit code.
+            self.retitle();
         }
         // Settle probe (ZET_PERF=1 only): Enter-to-block with a fully
         // drained channel. Parsed + recorded; pixels ≤1 frame behind
@@ -912,9 +1104,7 @@ impl App {
         self.poll_plan();
         self.poll_undo_done();
         self.poll_fix_offer();
-        if let Some(code) = self.tabs[self.active].shell_state.last_exit() {
-            self.retitle_with_exit(code);
-        }
+        self.retitle();
         self.update_ghost();
     }
 
@@ -1181,8 +1371,8 @@ impl App {
                 match st.watch.poll(elapsed, settled) {
                     zet_gpu::exec_watch::StepPoll::Settle => blocks.last().map(|b| {
                         (
-                            Some(b.exit_code),
-                            format!("{}\n[exit {}]", b.output, b.exit_code),
+                            b.exit_status.code(),
+                            format!("{}\n[exit {}]", b.output, b.exit_status),
                         )
                     }),
                     zet_gpu::exec_watch::StepPoll::Wait => None,
@@ -2208,21 +2398,31 @@ impl App {
 
     fn retitle(&self) {
         if let Some(w) = &self.window {
-            let mode = if self.tabs[self.active].agent_busy {
-                " (agent…)"
-            } else if self.tabs[self.active].goal_mode {
-                " (agent)"
-            } else {
-                ""
-            };
-            // Tab position only when it matters (more than one).
-            let tabs = if self.tabs.len() > 1 {
-                format!(" [{}/{}]", self.active + 1, self.tabs.len())
-            } else {
-                String::new()
-            };
-            w.set_title(&format!("ZET — {}{mode}{tabs}", self.shell_name));
+            w.set_title(&self.title());
         }
+    }
+
+    /// Single authoritative window title decision. Process death has
+    /// precedence over any prior shell-reported exit code, so a dead
+    /// tab never inherits `D;<code>` or a plain prompt title.
+    pub fn title(&self) -> String {
+        let tab = &self.tabs[self.active];
+        window_title(
+            &self.shell_name,
+            tab.dead,
+            tab.agent_busy,
+            tab.goal_mode,
+            self.tabs.len(),
+            self.active,
+            &tab.shell_state,
+        )
+    }
+
+    /// Initial attributes for the main window. Routed through the
+    /// authoritative title decision so creation cannot bypass dead/completed
+    /// shell state.
+    fn initial_window_attributes(&self) -> winit::window::WindowAttributes {
+        Window::default_attributes().with_title(self.title())
     }
 
     /// The active tab's shell has reported a prompt, so a goal can run
@@ -2238,29 +2438,10 @@ impl App {
     /// `Phase::Prompt`, before the shell has said anything at all.
     fn shell_reported_prompt(&self) -> bool {
         let tab = &self.tabs[self.active];
-        !tab.dead && tab.shell_state.last_exit().is_some()
-    }
-
-    /// Title variant carrying the last exit code (post-command).
-    fn retitle_with_exit(&self, code: u32) {
-        if let Some(w) = &self.window {
-            let mode = if self.tabs[self.active].agent_busy {
-                " (agent…)"
-            } else if self.tabs[self.active].goal_mode {
-                " (agent)"
-            } else {
-                ""
-            };
-            let tabs = if self.tabs.len() > 1 {
-                format!(" [{}/{}]", self.active + 1, self.tabs.len())
-            } else {
-                String::new()
-            };
-            w.set_title(&format!(
-                "ZET — {} (exit {code}){mode}{tabs}",
-                self.shell_name
-            ));
-        }
+        !tab.dead
+            && tab.shell_state.ready()
+            && (tab.shell_state.phase() == zet_pty::shell::Phase::Prompt
+                || tab.shell_state.phase() == zet_pty::shell::Phase::Input)
     }
 
     /// Aperture's integrated chrome owns a compact pixel-oriented band
@@ -2711,7 +2892,7 @@ impl App {
                     self.agent_evidence = Some(panels::AgentRecordedEvidence {
                         command: zet_blocks::scrub_secrets(&block.command),
                         session: block.session.clone(),
-                        exit: block.exit_code.to_string(),
+                        exit: block.exit_status.to_string(),
                         duration: format!("{}ms", block.duration_ms),
                         cwd: panels::sanitize_inspector_text(
                             &zet_blocks::scrub_secrets(&block.cwd),
@@ -2892,7 +3073,7 @@ impl App {
                         id: block.id,
                         session: block.session.clone(),
                         command: zet_blocks::scrub_secrets(&block.command),
-                        exit: block.exit_code.to_string(),
+                        exit_status: block.exit_status,
                         duration: format!("{}ms", block.duration_ms),
                         cwd: panels::sanitize_inspector_text(
                             &zet_blocks::scrub_secrets(&block.cwd),
@@ -2934,7 +3115,7 @@ impl App {
                 id: block.id,
                 session: block.session.clone(),
                 command: zet_blocks::scrub_secrets(&block.command),
-                exit: block.exit_code.to_string(),
+                exit_status: block.exit_status,
                 duration: format!("{}ms", block.duration_ms),
                 cwd: if zet_blocks::scrub_secrets(&block.cwd).is_empty() {
                     "—".to_string()
@@ -3081,7 +3262,7 @@ impl App {
                         id: block.id,
                         session: block.session.clone(),
                         command: block.command,
-                        exit: block.exit_code.to_string(),
+                        exit_status: block.exit_status,
                         duration: format!("{}ms", block.duration_ms),
                         cwd: block.cwd,
                         git_branch: block.git_branch,
@@ -3712,7 +3893,7 @@ impl App {
         if row >= vp.rows || text_col >= vp.cols {
             return;
         }
-        let status = format!("exit {}  {}", command.exit, command.duration);
+        let status = format!("exit {}  {}", command.exit_status, command.duration);
         let status_cells = panels::text_cells(&status) as u32;
         let status_col = vp
             .cols
@@ -4009,9 +4190,7 @@ impl App {
                     &format!(
                         "{}   exit {}   {}",
                         link.session,
-                        link.exit
-                            .map(|v| v.to_string())
-                            .unwrap_or_else(|| "—".to_string()),
+                        link.exit.clone().unwrap_or_else(|| "—".to_string()),
                         link.duration
                             .map(|v| format!("{v}ms"))
                             .unwrap_or_else(|| "—".to_string())
@@ -4410,7 +4589,8 @@ impl App {
                 }
                 panels::RailRow::Command(index) => {
                     if let Some(command) = snapshot.commands.get(index) {
-                        let failed = !matches!(command.exit.as_str(), "0" | "—");
+                        let failed =
+                            panels::status_tone(command.exit_status) == panels::StatusTone::Failure;
                         let selected_command_row = selected_command == Some(command.id);
                         let hovered_command_row = hovered_row
                             .is_some_and(|hover| hover == row || hover == row.saturating_add(1));
@@ -4481,16 +4661,11 @@ impl App {
                 }
                 panels::RailRow::CommandDetail(index) => {
                     if let Some(command) = snapshot.commands.get(index) {
-                        let failed = !matches!(command.exit.as_str(), "0" | "—");
+                        let tone = panels::status_tone(command.exit_status);
                         let selected_command_row = selected_command == Some(command.id);
-                        let status_ink = if failed {
-                            PANEL_RED
-                        } else if selected_command_row {
-                            PANEL_CYAN
-                        } else {
-                            PANEL_TEAL
-                        };
-                        if failed {
+                        let status_ink =
+                            panels::rail_command_status_ink(tone, selected_command_row);
+                        if tone == panels::StatusTone::Failure {
                             r.draw_status_dot_px(
                                 origin_x + cw * 2 + 2,
                                 node_y,
@@ -4503,16 +4678,16 @@ impl App {
                                 origin_x + cw * 2 + 2,
                                 node_y,
                                 if selected_command_row { 4 } else { 3 },
-                                PANEL_TEAL,
+                                panels::status_color(tone),
                                 None,
                             );
                         }
                         let (exit_col, duration_col) = panels::rail_command_detail_columns(
                             content_cols,
-                            &command.exit,
+                            &command.exit_status.to_string(),
                             &command.duration,
                         );
-                        let exit_text = format!("exit {}", command.exit);
+                        let exit_text = format!("exit {}", command.exit_status);
                         Self::draw_ui_row(
                             r, content, row, exit_col, &exit_text, UI_META, status_ink,
                         );
@@ -5007,7 +5182,7 @@ impl App {
     ) {
         use zet_gpu::renderer::{
             PANEL_BG, PANEL_BORDER, PANEL_BORDER_STRONG, PANEL_CYAN, PANEL_MUTED, PANEL_RAISED,
-            PANEL_RED, PANEL_SECONDARY, PANEL_TEAL, PANEL_TEXT, PANEL_VIOLET,
+            PANEL_RED, PANEL_SECONDARY, PANEL_TEXT, PANEL_VIOLET,
         };
         if vp.rows == 0 {
             return;
@@ -5105,7 +5280,7 @@ impl App {
                         .saturating_add(row.saturating_mul(ch))
                         .saturating_add(ch / 2),
                     if is_selected { 4 } else { 2 },
-                    if model.failed { PANEL_RED } else { PANEL_TEAL },
+                    panels::status_color(panels::status_tone(command.exit_status)),
                     None,
                 );
             }
@@ -5164,7 +5339,7 @@ impl App {
                         status_col,
                         status,
                         UI_META,
-                        if model.failed { PANEL_RED } else { PANEL_TEAL },
+                        panels::status_color(panels::status_tone(command.exit_status)),
                     );
                 }
             }
@@ -5232,13 +5407,9 @@ impl App {
                         vp,
                         content.saturating_add(2),
                         2,
-                        &format!("EXIT {}  {}", command.exit, command.duration),
+                        &format!("EXIT {}  {}", command.exit_status, command.duration),
                         UI_META,
-                        if command.exit == "0" || command.exit == "—" {
-                            PANEL_TEAL
-                        } else {
-                            PANEL_RED
-                        },
+                        panels::status_color(panels::status_tone(command.exit_status)),
                     );
                 }
                 let output_start = content.saturating_add(3);
@@ -5790,7 +5961,8 @@ impl App {
                 if row >= vp.rows {
                     break;
                 }
-                let failed = !matches!(command.exit.as_str(), "0" | "—");
+                let failed =
+                    panels::status_tone(command.exit_status) == panels::StatusTone::Failure;
                 let selected = selected_id == Some(command.id);
                 let hovered = hovered_row == Some(row);
                 if selected || hovered {
@@ -5802,7 +5974,7 @@ impl App {
                         .saturating_add(row.saturating_mul(ch))
                         .saturating_add(ch / 2),
                     if selected { 4 } else { 2 },
-                    if failed { PANEL_RED } else { PANEL_TEAL },
+                    panels::status_color(panels::status_tone(command.exit_status)),
                     None,
                 );
                 if selected {
@@ -5837,7 +6009,7 @@ impl App {
                     } else {
                         PANEL_SECONDARY
                     },
-                    if failed { PANEL_RED } else { PANEL_TEAL },
+                    panels::status_color(panels::status_tone(command.exit_status)),
                 );
             }
         }
@@ -5862,7 +6034,9 @@ impl App {
         }
         let selected =
             selected_id.and_then(|id| displayed_commands.iter().find(|cmd| cmd.id == id));
-        let failed = selected.is_some_and(|command| !matches!(command.exit.as_str(), "0" | "—"));
+        let failed = selected.is_some_and(|command| {
+            panels::status_tone(command.exit_status) == panels::StatusTone::Failure
+        });
         Self::draw_instrument_surface(
             r,
             vp,
@@ -5976,9 +6150,9 @@ impl App {
                 vp,
                 observed_exit,
                 8,
-                &command.exit,
+                &command.exit_status.to_string(),
                 UI_VALUE,
-                if failed { PANEL_RED } else { PANEL_TEAL },
+                panels::status_color(panels::status_tone(command.exit_status)),
             );
             r.draw_status_dot_px(
                 vp.x.saturating_mul(cw).saturating_add(cw.saturating_mul(6)),
@@ -5986,7 +6160,7 @@ impl App {
                     .saturating_mul(ch)
                     .saturating_add(ch / 2),
                 3,
-                if failed { PANEL_RED } else { PANEL_TEAL },
+                panels::status_color(panels::status_tone(command.exit_status)),
                 None,
             );
         }
@@ -8026,9 +8200,7 @@ impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         let window = Arc::new(
             event_loop
-                .create_window(
-                    Window::default_attributes().with_title(format!("ZET — {}", self.shell_name)),
-                )
+                .create_window(self.initial_window_attributes())
                 .unwrap(),
         );
         let mut renderer = pollster::block_on(Renderer::new(window.clone())).unwrap();
@@ -9345,7 +9517,7 @@ mod layout_fit_tests {
                 session: "session-a".to_string(),
                 command: "echo hi".to_string(),
                 output: "hi".to_string(),
-                exit_code: 0,
+                exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
                 duration_ms: 1,
@@ -9373,7 +9545,7 @@ mod layout_fit_tests {
                 session: "session-a".to_string(),
                 command: "echo a".to_string(),
                 output: "a".to_string(),
-                exit_code: 0,
+                exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
                 duration_ms: 1,
@@ -9386,7 +9558,7 @@ mod layout_fit_tests {
                 session: "session-b".to_string(),
                 command: "echo b".to_string(),
                 output: "b".to_string(),
-                exit_code: 0,
+                exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
                 duration_ms: 1,
@@ -9743,7 +9915,7 @@ mod layout_fit_tests {
                 session: "session-a".to_string(),
                 command: command.to_string(),
                 output: String::new(),
-                exit_code: 0,
+                exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
                 duration_ms: 14,
@@ -9757,7 +9929,7 @@ mod layout_fit_tests {
         assert_eq!(snapshot.commands[0].command, command);
         let row = super::panels::format_command_row(
             &snapshot.commands[0].command,
-            &snapshot.commands[0].exit,
+            &snapshot.commands[0].exit_status.to_string(),
             &snapshot.commands[0].duration,
             24,
         );
@@ -9784,7 +9956,7 @@ mod layout_fit_tests {
                     session: "session-a".to_string(),
                     command: format!("cmd {i}"),
                     output: "output".to_string(),
-                    exit_code: i,
+                    exit_status: zet_blocks::ExitStatus::Known(i),
                     cwd: "/tmp".to_string(),
                     git_branch: String::new(),
                     duration_ms: i as u64,
@@ -9798,7 +9970,7 @@ mod layout_fit_tests {
                 session: "session-b".to_string(),
                 command: "other command".to_string(),
                 output: "other".to_string(),
-                exit_code: 7,
+                exit_status: zet_blocks::ExitStatus::Known(7),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
                 duration_ms: 9,
@@ -9926,7 +10098,7 @@ mod layout_fit_tests {
                     session: "session-a".to_string(),
                     command: format!("echo {i}"),
                     output: String::new(),
-                    exit_code: 0,
+                    exit_status: zet_blocks::ExitStatus::Known(0),
                     cwd: "/tmp".to_string(),
                     git_branch: String::new(),
                     duration_ms: 1,
@@ -9971,7 +10143,7 @@ mod layout_fit_tests {
                     session: "session-a".to_string(),
                     command: format!("echo {i}"),
                     output: String::new(),
-                    exit_code: 0,
+                    exit_status: zet_blocks::ExitStatus::Known(0),
                     cwd: "/tmp".to_string(),
                     git_branch: String::new(),
                     duration_ms: 1,
@@ -10088,7 +10260,7 @@ mod layout_fit_tests {
                     session: "session-a".to_string(),
                     command: format!("echo {i}"),
                     output: String::new(),
-                    exit_code: 0,
+                    exit_status: zet_blocks::ExitStatus::Known(0),
                     cwd: "/tmp".to_string(),
                     git_branch: String::new(),
                     duration_ms: 1,
@@ -10127,7 +10299,7 @@ mod layout_fit_tests {
                 session: "session-a".to_string(),
                 command: "echo 9".to_string(),
                 output: String::new(),
-                exit_code: 0,
+                exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
                 duration_ms: 1,
@@ -10162,7 +10334,7 @@ mod layout_fit_tests {
                     session: "session-a".to_string(),
                     command: format!("echo {i}"),
                     output: String::new(),
-                    exit_code: 0,
+                    exit_status: zet_blocks::ExitStatus::Known(0),
                     cwd: "/tmp".to_string(),
                     git_branch: String::new(),
                     duration_ms: 1,
@@ -10201,7 +10373,7 @@ mod layout_fit_tests {
                 session: "session-a".to_string(),
                 command: "echo hi".to_string(),
                 output: "hi\n".to_string(),
-                exit_code: 0,
+                exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
                 duration_ms: 1,
@@ -10233,7 +10405,7 @@ mod layout_fit_tests {
                 session: "session-a".to_string(),
                 command: "false".to_string(),
                 output: String::new(),
-                exit_code: 1,
+                exit_status: zet_blocks::ExitStatus::Known(1),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
                 duration_ms: 1,
@@ -10267,7 +10439,7 @@ mod layout_fit_tests {
                 session: "session-a".to_string(),
                 command: "echo hi".to_string(),
                 output: "hi".to_string(),
-                exit_code: 0,
+                exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
                 duration_ms: 1,
@@ -10302,7 +10474,7 @@ mod layout_fit_tests {
                 session: "session-a".to_string(),
                 command: "echo first".to_string(),
                 output: "first output".to_string(),
-                exit_code: 0,
+                exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
                 duration_ms: 1,
@@ -10314,7 +10486,7 @@ mod layout_fit_tests {
                 session: "session-a".to_string(),
                 command: "echo second".to_string(),
                 output: "second output".to_string(),
-                exit_code: 0,
+                exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
                 duration_ms: 1,
@@ -10357,7 +10529,7 @@ mod layout_fit_tests {
                 session: "session-a".to_string(),
                 command: "echo a".to_string(),
                 output: "a".to_string(),
-                exit_code: 1,
+                exit_status: zet_blocks::ExitStatus::Known(1),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
                 duration_ms: 2,
@@ -10369,7 +10541,7 @@ mod layout_fit_tests {
                 session: "session-b".to_string(),
                 command: "echo b".to_string(),
                 output: "b".to_string(),
-                exit_code: 0,
+                exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
                 duration_ms: 3,
@@ -10382,8 +10554,14 @@ mod layout_fit_tests {
         assert_eq!(snapshot.timeline.len(), 2);
         assert_eq!(snapshot.timeline[0].session, "session-a");
         assert_eq!(snapshot.timeline[1].session, "session-b");
-        assert_eq!(snapshot.timeline[0].exit, "1");
-        assert_eq!(snapshot.timeline[1].exit, "0");
+        assert_eq!(
+            snapshot.timeline[0].exit_status,
+            zet_blocks::ExitStatus::Known(1)
+        );
+        assert_eq!(
+            snapshot.timeline[1].exit_status,
+            zet_blocks::ExitStatus::Known(0)
+        );
     }
 
     #[test]
@@ -10424,7 +10602,7 @@ mod layout_fit_tests {
                 session: "session-a".to_string(),
                 command: "echo a".to_string(),
                 output: "output a".to_string(),
-                exit_code: 0,
+                exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
                 duration_ms: 1,
@@ -10436,7 +10614,7 @@ mod layout_fit_tests {
                 session: "session-b".to_string(),
                 command: "echo b".to_string(),
                 output: "output b".to_string(),
-                exit_code: 0,
+                exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
                 duration_ms: 1,
@@ -10469,7 +10647,7 @@ mod layout_fit_tests {
                 session: "session-a".to_string(),
                 command: "echo a".to_string(),
                 output: "a".to_string(),
-                exit_code: 0,
+                exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
                 duration_ms: 1,
@@ -10490,7 +10668,7 @@ mod layout_fit_tests {
                 session: "session-b".to_string(),
                 command: "echo b".to_string(),
                 output: "b".to_string(),
-                exit_code: 0,
+                exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
                 duration_ms: 1,
@@ -10519,7 +10697,7 @@ mod layout_fit_tests {
                 session: "session-a".to_string(),
                 command: "echo a".to_string(),
                 output: "a".to_string(),
-                exit_code: 0,
+                exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
                 duration_ms: 1,
@@ -10584,7 +10762,7 @@ mod layout_fit_tests {
                 id: 1,
                 session: "shared-prefix-a".to_string(),
                 command: "echo a".to_string(),
-                exit: "0".to_string(),
+                exit_status: zet_blocks::ExitStatus::Known(0),
                 duration: "1ms".to_string(),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
@@ -10594,7 +10772,7 @@ mod layout_fit_tests {
                 id: 2,
                 session: "shared-prefix-b".to_string(),
                 command: "echo b".to_string(),
-                exit: "0".to_string(),
+                exit_status: zet_blocks::ExitStatus::Known(0),
                 duration: "1ms".to_string(),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
@@ -10604,7 +10782,7 @@ mod layout_fit_tests {
                 id: 3,
                 session: "shared-prefix-a".to_string(),
                 command: "echo c".to_string(),
-                exit: "0".to_string(),
+                exit_status: zet_blocks::ExitStatus::Known(0),
                 duration: "1ms".to_string(),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
@@ -10629,7 +10807,7 @@ mod layout_fit_tests {
                 session: "session-a".to_string(),
                 command: "echo a".to_string(),
                 output: "output a".to_string(),
-                exit_code: 1,
+                exit_status: zet_blocks::ExitStatus::Known(1),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
                 duration_ms: 2,
@@ -10641,7 +10819,7 @@ mod layout_fit_tests {
                 session: "session-b".to_string(),
                 command: "echo b".to_string(),
                 output: "output b".to_string(),
-                exit_code: 0,
+                exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
                 duration_ms: 3,
@@ -10718,7 +10896,7 @@ mod layout_fit_tests {
                         },
                         command: format!("echo {i}"),
                         output: format!("line {i}\nsecond {i}\nthird {i}"),
-                        exit_code: 0,
+                        exit_status: zet_blocks::ExitStatus::Known(0),
                         cwd: "/tmp".to_string(),
                         git_branch: String::new(),
                         duration_ms: 1,
@@ -10790,7 +10968,7 @@ mod layout_fit_tests {
                         session: "session-a".to_string(),
                         command: format!("echo {i}"),
                         output: String::new(),
-                        exit_code: 0,
+                        exit_status: zet_blocks::ExitStatus::Known(0),
                         cwd: "/tmp".to_string(),
                         git_branch: String::new(),
                         duration_ms: 1,
@@ -10871,7 +11049,7 @@ mod layout_fit_tests {
                     session: "session-a".to_string(),
                     command: format!("echo {i}"),
                     output: String::new(),
-                    exit_code: 0,
+                    exit_status: zet_blocks::ExitStatus::Known(0),
                     cwd: "/tmp".to_string(),
                     git_branch: String::new(),
                     duration_ms: 1,
@@ -11002,7 +11180,7 @@ mod layout_fit_tests {
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].command, "opencode run");
         assert_eq!(blocks[0].output, "started");
-        assert_eq!(blocks[0].exit_code, 0);
+        assert_eq!(blocks[0].exit_status, zet_blocks::ExitStatus::Known(0));
         assert_eq!(blocks[0].session, "session-osc");
 
         let session = zet_agent_observe::SessionRef::new("session-osc").unwrap();
@@ -15319,6 +15497,27 @@ mod p2b_signature_tests {
         assert!(app.welcome.present(&app.tabs[0].term, 80, 24).is_none());
         assert!(app.welcome.dismissed());
     }
+
+    #[test]
+    fn initial_window_attributes_use_authoritative_title_for_dead_tab() {
+        let mut app = make_test_app(80, 24);
+        app.tabs[0].dead = true;
+        let attrs = app.initial_window_attributes();
+        assert_eq!(attrs.title, "ZET — bash (exited)");
+        assert_eq!(attrs.title, app.title());
+    }
+
+    #[test]
+    fn initial_window_attributes_use_authoritative_title_for_completed_tab() {
+        let mut app = make_test_app(80, 24);
+        app.tabs[0].shell_state.observe(&zet_term::Event::Osc {
+            code: 133,
+            body: "D;7".to_string(),
+        });
+        let attrs = app.initial_window_attributes();
+        assert_eq!(attrs.title, "ZET — bash (exit 7)");
+        assert_eq!(attrs.title, app.title());
+    }
 }
 
 #[cfg(test)]
@@ -15455,7 +15654,7 @@ mod p4a3_r3_acceptance {
                 session: session.to_string(),
                 command: command.to_string(),
                 output: output.to_string(),
-                exit_code: exit,
+                exit_status: zet_blocks::ExitStatus::Known(exit),
                 cwd: "/tmp/work".to_string(),
                 git_branch: String::new(),
                 duration_ms: ms,
@@ -16507,7 +16706,7 @@ mod p4a3_r3_acceptance {
             session: "s1".to_string(),
             command: "echo hi".to_string(),
             output: "hi\n".to_string(),
-            exit_code: 0,
+            exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: "/tmp".to_string(),
             git_branch: String::new(),
             duration_ms: 3,
@@ -16666,5 +16865,418 @@ mod s2a_window_tests {
             zet_gpu::input::translate(&Key::Character("a".into()), None, true, &empty),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod p3b3_startup_reported_prompt_red {
+    use super::{App, Tab};
+    use zet_pty::shell::ShellState;
+    use zet_term::Event;
+
+    fn make_tab() -> Tab {
+        Tab {
+            session: None,
+            term: zet_term::Terminal::new(80, 24),
+            shell_state: ShellState::new(),
+            session_id: 0,
+            rx: None,
+            dead: false,
+            finalized: false,
+            erase: 127,
+            recorder: None,
+            ghost: zet_suggest::Ghost::new(zet_blocks::Store::open_in_memory().unwrap()),
+            selection: None,
+            selecting: false,
+            pending_fix: None,
+            nl_rx: None,
+            nl_wake: false,
+            goal_mode: false,
+            agent_busy: false,
+            agent_rx: None,
+            plan_rx: None,
+            pending_plan: None,
+            exec_req_rx: None,
+            exec_res_tx: None,
+            exec_pending: None,
+            last_journal: Vec::new(),
+            undo_rx: None,
+            was_alt: false,
+            search: super::SearchState {
+                on: false,
+                query: String::new(),
+                matches: Vec::new(),
+                current: 0,
+                #[cfg(feature = "ghostty-vt")]
+                ghostty: super::GhosttySearchState::default(),
+            },
+            engine: super::TerminalEngine::ZetTerm,
+            #[cfg(feature = "ghostty-vt")]
+            ghostty_frame: None,
+            #[cfg(feature = "ghostty-vt")]
+            ghostty_background: None,
+            #[cfg(feature = "ghostty-vt")]
+            ghostty_cursor_shape: zet_gpu::renderer::GhosttyCursorShape::Block,
+        }
+    }
+
+    fn make_app(tab: Tab) -> App {
+        App {
+            window: None,
+            renderer: None,
+            tabs: vec![tab],
+            active: 0,
+            shell_name: "bash".to_string(),
+            prog: "bash".to_string(),
+            hook: None,
+            wake: None,
+            mods: winit::keyboard::ModifiersState::empty(),
+            key_repeat: false,
+            cols: 80,
+            rows: 24,
+            layout: crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            focus: super::Focus::Terminal,
+            rail_sel: 0,
+            chrome: super::panels::ChromeCache::new(),
+            inspector_sel: None,
+            inspector_sel_id: None,
+            inspector_view: super::panels::InspectorView::Session,
+            inspector_output: None,
+            inspector_output_id: None,
+            inspector_output_truncated: false,
+            inspector_expanded_id: None,
+            inspector_cache: super::panels::InspectorCache::new(),
+            agent_observations: zet_agent_observe::AgentObservationStore::new(256),
+            agent_inspector_sel: None,
+            agent_inspector_sel_id: None,
+            agent_inspector_key: None,
+            agent_list_offset: 0,
+            agent_detail_expanded: false,
+            agent_detail_offset: 0,
+            agent_evidence_open: false,
+            agent_evidence: None,
+            agent_evidence_offset: 0,
+            #[cfg(test)]
+            chrome_query_count: 0,
+            #[cfg(test)]
+            chrome_build_count: 0,
+            env_spec: None,
+            startup_spec: None,
+            known: zet_pty::KnownCommands::from_env(),
+            mouse_px: None,
+            #[cfg(feature = "ghostty-vt")]
+            mouse_pressed: Vec::new(),
+            #[cfg(all(test, feature = "ghostty-vt"))]
+            test_cell_px: None,
+            last_frame: std::time::Instant::now(),
+            needs_draw: true,
+            perf_t0: None,
+            perf_input: None,
+            perf_frames: 0,
+            cmd_t0: None,
+            perf_blocks: 0,
+            pending_goal: Some("goal".to_string()),
+            welcome: super::welcome::WelcomeIdentity::new(true),
+            mission: super::MissionState::default(),
+            engine_error: None,
+        }
+    }
+
+    fn observe(tab: &mut Tab, bodies: &[&str]) {
+        for body in bodies {
+            tab.shell_state.observe(&Event::Osc {
+                code: 133,
+                body: (*body).to_string(),
+            });
+        }
+    }
+
+    #[test]
+    fn pending_goal_eligible_after_synthetic_d_a_b() {
+        let mut tab = make_tab();
+        observe(&mut tab, &["D;0", "A", "B"]);
+        let app = make_app(tab);
+        assert!(app.shell_reported_prompt(), "D/A/B must be ready");
+    }
+
+    #[test]
+    fn pending_goal_not_eligible_after_c() {
+        let mut tab = make_tab();
+        observe(&mut tab, &["D;0", "A", "B", "C"]);
+        let app = make_app(tab);
+        assert!(!app.shell_reported_prompt(), "C must not be ready");
+    }
+
+    #[test]
+    fn pending_goal_not_eligible_for_unobserved_prompt() {
+        let tab = make_tab();
+        let app = make_app(tab);
+        assert!(
+            !app.shell_reported_prompt(),
+            "unobserved prompt must not be ready"
+        );
+    }
+
+    #[test]
+    fn pending_goal_not_eligible_for_dead_tab() {
+        let mut tab = make_tab();
+        observe(&mut tab, &["D;0", "A", "B"]);
+        tab.dead = true;
+        let app = make_app(tab);
+        assert!(!app.shell_reported_prompt(), "dead tab must not be ready");
+    }
+
+    #[test]
+    fn frontend_phase_distinguishes_input_from_ready_prompt() {
+        let mut tab = make_tab();
+        observe(&mut tab, &["D;0", "A", "B"]);
+        assert_eq!(tab.shell_state.phase(), zet_pty::shell::Phase::Input);
+        assert!(tab.shell_state.reported_prompt());
+        let app = make_app(tab);
+        assert!(app.shell_reported_prompt());
+    }
+
+    #[test]
+    fn pending_goal_eligible_after_real_bash_d_a_b() {
+        use zet_pty::shell::ShellState;
+        use zet_pty::Session;
+        use zet_term::Terminal;
+
+        let hook = format!(
+            "{}/../../shell/zet-integration.bash",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let mut s = Session::spawn("bash", &["--norc", "-i"], 80, 24).unwrap();
+        let mut reader = s.clone_reader().unwrap();
+        s.write_all(format!("source {hook}\n").as_bytes()).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let handle = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = reader.read_to_end(&mut buf);
+            buf
+        });
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        s.shutdown();
+        let out = handle.join().unwrap();
+
+        let mut term = Terminal::new(80, 24);
+        let mut engine = crate::terminal_engine::TerminalEngine::ZetTerm;
+        let _ = engine.feed(&out, &mut term);
+        let events = term.drain_events();
+        let mut shell_state = ShellState::new();
+        for e in &events {
+            shell_state.observe(e);
+        }
+
+        let mut saw_d = false;
+        let mut saw_a = false;
+        let mut saw_b = false;
+        for e in &events {
+            if let zet_term::Event::Osc { code: 133, body } = e {
+                if body.starts_with("D") {
+                    saw_d = true;
+                }
+                if body == "A" {
+                    saw_a = true;
+                }
+                if body == "B" {
+                    saw_b = true;
+                }
+            }
+        }
+        assert!(
+            saw_d && saw_a && saw_b,
+            "missing D/A/B stream; events={events:?}"
+        );
+        assert!(shell_state.ready(), "shell not ready after D/A/B");
+
+        let mut tab = make_tab();
+        tab.shell_state = shell_state;
+        tab.dead = false;
+        let app = make_app(tab);
+        assert!(
+            app.shell_reported_prompt(),
+            "real bash D/A/B must be eligible"
+        );
+    }
+
+    #[test]
+    fn pending_goal_eligible_after_real_zsh_d_a_b() {
+        use std::io::Read;
+        use std::process::Command;
+        if Command::new("zsh").arg("--version").output().is_err() {
+            eprintln!("skipping: zsh not installed");
+            return;
+        }
+        use std::time::Duration;
+        use zet_pty::shell::ShellState;
+        use zet_pty::Session;
+        use zet_term::Terminal;
+
+        let hook = format!(
+            "{}/../../shell/zet-integration.zsh",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let zdotdir = std::env::temp_dir().join(format!(
+            "zet-zsh-real-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&zdotdir);
+        std::fs::create_dir_all(&zdotdir).unwrap();
+        std::fs::write(zdotdir.join(".zshrc"), format!("source {hook}\n")).unwrap();
+        let zdotdir_arg = format!("ZDOTDIR={}", zdotdir.display());
+
+        let mut s = Session::spawn("env", &[&zdotdir_arg, "zsh", "-d", "-i"], 80, 24).unwrap();
+        s.write_all(b"true\n").unwrap();
+
+        let mut reader = s.clone_reader().unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = reader.read_to_end(&mut buf);
+            buf
+        });
+        std::thread::sleep(Duration::from_secs(2));
+        s.shutdown();
+        let out = handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&zdotdir);
+
+        let mut term = Terminal::new(80, 24);
+        let mut engine = crate::terminal_engine::TerminalEngine::ZetTerm;
+        let _ = engine.feed(&out, &mut term);
+        let events = term.drain_events();
+        let mut shell_state = ShellState::new();
+        for e in &events {
+            shell_state.observe(e);
+        }
+
+        let mut saw_d = false;
+        let mut saw_a = false;
+        let mut saw_b = false;
+        for e in &events {
+            if let zet_term::Event::Osc { code: 133, body } = e {
+                if body.starts_with("D") {
+                    saw_d = true;
+                }
+                if body == "A" {
+                    saw_a = true;
+                }
+                if body == "B" {
+                    saw_b = true;
+                }
+            }
+        }
+        assert!(
+            saw_d && saw_a && saw_b,
+            "missing D/A/B stream; events={events:?}"
+        );
+        assert!(shell_state.ready(), "shell not ready after D/A/B");
+
+        let mut tab = make_tab();
+        tab.shell_state = shell_state;
+        tab.dead = false;
+        let app = make_app(tab);
+        assert!(
+            app.shell_reported_prompt(),
+            "real zsh D/A/B must be eligible"
+        );
+    }
+}
+
+#[cfg(test)]
+mod p3b3_title_precedence_red {
+    use super::window_title;
+    use zet_pty::shell::ShellState;
+    use zet_term::Event;
+
+    fn state_with(body: &str) -> ShellState {
+        let mut st = ShellState::new();
+        st.observe(&Event::Osc {
+            code: 133,
+            body: body.to_string(),
+        });
+        st
+    }
+
+    #[test]
+    fn dead_with_prior_known_nonzero_title_is_exited() {
+        let st = state_with("D;7");
+        assert_eq!(
+            window_title("bash", true, false, false, 1, 0, &st),
+            "ZET — bash (exited)"
+        );
+    }
+
+    #[test]
+    fn dead_with_prior_unknown_title_is_exited() {
+        let st = state_with("D");
+        assert_eq!(
+            window_title("bash", true, false, false, 1, 0, &st),
+            "ZET — bash (exited)"
+        );
+    }
+
+    #[test]
+    fn dead_with_no_marker_title_is_exited() {
+        let st = ShellState::new();
+        assert_eq!(
+            window_title("bash", true, false, false, 1, 0, &st),
+            "ZET — bash (exited)"
+        );
+    }
+
+    #[test]
+    fn alive_known_nonzero_title_carries_exit() {
+        let st = state_with("D;7");
+        assert_eq!(
+            window_title("bash", false, false, false, 1, 0, &st),
+            "ZET — bash (exit 7)"
+        );
+    }
+
+    #[test]
+    fn alive_codeless_completion_title_is_plain() {
+        let st = state_with("D");
+        assert_eq!(
+            window_title("bash", false, false, false, 1, 0, &st),
+            "ZET — bash"
+        );
+    }
+
+    #[test]
+    fn after_new_command_clears_title_is_plain() {
+        let mut st = state_with("D;7");
+        st.observe(&Event::Osc {
+            code: 133,
+            body: "B".to_string(),
+        });
+        assert_eq!(
+            window_title("bash", false, false, false, 1, 0, &st),
+            "ZET — bash"
+        );
+    }
+
+    #[test]
+    fn process_death_is_not_shell_completion() {
+        let st = state_with("D;0");
+        // Death must not be treated as a successful D result.
+        assert_eq!(
+            window_title("bash", true, false, false, 1, 0, &st),
+            "ZET — bash (exited)"
+        );
+        assert_ne!(
+            window_title("bash", true, false, false, 1, 0, &st),
+            "ZET — bash (exit 0)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod p3b3_unsupported_shell_fallback_red {
+    #[test]
+    fn unsupported_shell_has_explicit_no_hook_fallback() {
+        let (prog, hook) = super::shell_program_for(Some("/bin/sh"));
+        assert_eq!(prog, "/bin/sh");
+        assert!(hook.is_none(), "unsupported shell must not imply a hook");
     }
 }

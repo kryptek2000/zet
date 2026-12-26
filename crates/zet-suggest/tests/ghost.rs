@@ -10,7 +10,7 @@ fn seed(cmds: &[(&str, i32)]) -> Store {
                 session: "s".to_string(),
                 command: cmd.to_string(),
                 output: String::new(),
-                exit_code: *exit,
+                exit_status: zet_blocks::ExitStatus::Known(*exit),
                 cwd: String::new(),
                 git_branch: String::new(),
                 duration_ms: 1,

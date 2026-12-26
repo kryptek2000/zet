@@ -236,6 +236,55 @@ The auditor should verify:
 6. Add deterministic tests.
 7. Open a draft PR from current master.
 
-Do not implement command detail, file attribution, CI linkage, approvals or verification claims in this slice.
+## 14. Exit status provenance (P3-B3 remediation)
 
-Implementation and validation are authorized for this bounded slice. Command-to-file attribution, CI receipts, approvals, timelines and full output replay remain deferred.
+### Signed reported observation
+
+An exit status is a shell-reported observation. `OSC 133/633 D` may carry a
+numeric exit code, but that code is reported evidence, not a verified mission
+or agent result. `ExitStatus::Known(code)` means the marker carried a
+parseable `i32`; `Unknown` means absent/empty/malformed/overflow; `Legacy(code)`
+means a pre-migration integer with unrecoverable provenance. Shell-reported
+success is `Known(0)` only. Unknown and Legacy are never successes and never
+failures.
+
+### Legacy/unverified
+
+Legacy rows are displayed with the `(legacy/unverified)` suffix. A legacy zero
+is not a verified success and is not a failure.
+
+### Additive atomic migration and graceful older writer
+
+Migration adds `exit_status` additively inside the transactional `Store::init`
+path; a later init failure rolls back so `exit_status` does not leak.
+Concurrent migrators both succeed. Older writers inserting only
+pre-migration columns still work because `exit_status` defaults to `'legacy'`;
+their rows read back as `ExitStatus::Legacy(code)`.
+
+### Explicit downgrade limitation
+
+Old readers that do not understand `exit_status` read only `exit_code`. Unknown
+rows store `UNKNOWN_PLACEHOLDER` (`-1`) in `exit_code`, so an old reader
+cannot mistake an unknown outcome for success, but it may display that numeric
+placeholder. Existing capture is not lossless.
+
+### API changes
+
+- `Block`: `exit_status: ExitStatus` is the only public exit field.
+- `Marker` / shell integration: `D;code` reports a shell exit code; absent or
+  malformed markers yield `ExitStatus::Unknown`.
+- `ShellState`: tracks `last_exit: Option<i32>` (reported code only) and a
+  separate `completed` flag. `completed` clears and `last_exit` resets when a
+  new command enters phase `B` or `C`; `D -> A` preserves the reported result.
+  Shell-reported completion is not a verified process-death or mission result.
+- View types: `CommandRow` carries `exit_status: ExitStatus` only; the
+  redundant `exit: String` field is removed and display text is formatted at
+  presentation time. `TimelineRowModel.failed` and all rail/Inspector/detail
+  tone decisions use the shared `StatusTone` classification, which never
+  classifies Unknown or Legacy as success or failure.
+
+### Existing capture is not lossless
+
+Recorded blocks capture reported exit codes, command text, output, cwd, branch,
+duration, and session identity. They do not capture a verified mission result,
+agent outcome, or independently checked test/CI status. Unknown stays unknown.

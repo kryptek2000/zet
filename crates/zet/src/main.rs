@@ -487,7 +487,7 @@ fn blocks(argv: &[&str]) {
         };
         println!(
             "#{} [exit {}] ({}) {}{}",
-            b.id, b.exit_code, b.session, branch, b.command
+            b.id, b.exit_status, b.session, branch, b.command
         );
         for line in b.output.lines() {
             println!("  {line}");
@@ -694,7 +694,7 @@ fn mission(argv: &[&str]) {
                                 }
                             };
                             if let Some(b) = block {
-                                println!("    {} [exit {}]", b.command, b.exit_code);
+                                println!("    {} [exit {}]", b.command, b.exit_status);
                             }
                         }
                     }
@@ -1651,7 +1651,7 @@ fn journal(argv: &[&str]) {
             if !list.is_empty() {
                 println!("recent commands:");
                 for b in &list {
-                    println!("#{} [exit {}] {}", b.id, b.exit_code, b.command);
+                    println!("#{} [exit {}] {}", b.id, b.exit_status, b.command);
                 }
             }
         }
@@ -1687,7 +1687,7 @@ mod tests {
             session: session.to_string(),
             command: command.to_string(),
             output: output.to_string(),
-            exit_code,
+            exit_status: zet_blocks::ExitStatus::Known(exit_code),
             cwd: "/tmp".to_string(),
             git_branch: "main".to_string(),
             duration_ms: ms,
