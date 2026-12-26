@@ -61,7 +61,7 @@ fn blocks_lists_seeded_db() {
                 exit_status: zet_blocks::ExitStatus::Known(i as i32),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
-                duration_ms: 1,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
     }
@@ -100,7 +100,7 @@ fn blocks_show_the_branch_when_one_was_recorded() {
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: "/tmp".to_string(),
             git_branch: "feat/mcp".to_string(),
-            duration_ms: 1,
+            duration: zet_blocks::Duration::Observed(1),
         })
         .unwrap();
     let out = zet()
@@ -120,7 +120,7 @@ fn blocks_show_the_branch_when_one_was_recorded() {
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: "/tmp".to_string(),
             git_branch: String::new(),
-            duration_ms: 1,
+            duration: zet_blocks::Duration::Observed(1),
         })
         .unwrap();
     let out = zet()
@@ -155,7 +155,7 @@ fn replay_prints_the_transcript_and_fails_loudly_for_an_unknown_session() {
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: "/tmp".to_string(),
             git_branch: String::new(),
-            duration_ms: 3,
+            duration: zet_blocks::Duration::Observed(3),
         })
         .unwrap();
     drop(store);
@@ -217,7 +217,7 @@ fn zet_session_env_names_the_session() {
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: "/tmp".to_string(),
             git_branch: String::new(),
-            duration_ms: 7,
+            duration: zet_blocks::Duration::Observed(7),
         })
         .unwrap();
     // A second session in the same store: the env filter must not leak it.
@@ -230,7 +230,7 @@ fn zet_session_env_names_the_session() {
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: "/tmp".to_string(),
             git_branch: String::new(),
-            duration_ms: 1,
+            duration: zet_blocks::Duration::Observed(1),
         })
         .unwrap();
     drop(store);
@@ -405,7 +405,7 @@ fn seed_block(home: &std::path::Path, cmd: &str) {
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: "/tmp".to_string(),
             git_branch: String::new(),
-            duration_ms: 1,
+            duration: zet_blocks::Duration::Observed(1),
         })
         .unwrap();
 }

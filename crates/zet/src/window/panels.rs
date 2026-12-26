@@ -3167,7 +3167,7 @@ mod p4a3_panels_tests {
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
-                duration_ms: 5,
+                duration: zet_blocks::Duration::Observed(5),
             })
             .unwrap();
         let mut obs_store = zet_agent_observe::AgentObservationStore::new(8);

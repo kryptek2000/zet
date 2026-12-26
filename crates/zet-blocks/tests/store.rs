@@ -13,7 +13,7 @@ fn sample(session: &str) -> Block {
         exit_status: zet_blocks::ExitStatus::Known(0),
         cwd: "/tmp".to_string(),
         git_branch: String::new(),
-        duration_ms: 3,
+        duration: zet_blocks::Duration::Observed(3),
     }
 }
 
@@ -75,7 +75,7 @@ fn replay_renders_ordered_transcript() {
     second.command = "boom".to_string();
     second.output = "kaboom\n".to_string();
     second.exit_status = zet_blocks::ExitStatus::Known(1);
-    second.duration_ms = 12;
+    second.duration = zet_blocks::Duration::Observed(12);
     store.append(&first).unwrap();
     store.append(&second).unwrap();
 
@@ -104,7 +104,7 @@ fn replay_separates_marker_from_unterminated_output() {
 fn absurd_duration_errors_instead_of_wrapping() {
     let store = Store::open_in_memory().unwrap();
     let mut block = sample("s1");
-    block.duration_ms = u64::MAX;
+    block.duration = zet_blocks::Duration::Observed(u64::MAX);
     assert!(store.append(&block).is_err());
 }
 
@@ -126,7 +126,7 @@ fn record_live_command_as_block() {
             exit_status: zet_blocks::ExitStatus::Known(code as i32),
             cwd: "/tmp".to_string(),
             git_branch: String::new(),
-            duration_ms: 0,
+            duration: zet_blocks::Duration::Observed(0),
         })
         .unwrap();
     let got = store.get(id).unwrap();
@@ -148,7 +148,7 @@ fn append_scrubs_key_material() {
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: "/tmp".to_string(),
             git_branch: String::new(),
-            duration_ms: 0,
+            duration: zet_blocks::Duration::Observed(0),
         })
         .unwrap();
     let got = store.get(id).unwrap();
@@ -183,7 +183,7 @@ fn append_scrubs_key_material() {
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: "/tmp".to_string(),
             git_branch: String::new(),
-            duration_ms: 0,
+            duration: zet_blocks::Duration::Observed(0),
         })
         .unwrap();
     let got2 = store.get(id2).unwrap();
@@ -203,7 +203,7 @@ fn count_and_recent_commands_are_session_scoped() {
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
-                duration_ms: 3,
+                duration: zet_blocks::Duration::Observed(3),
             })
             .unwrap();
     }
@@ -232,7 +232,7 @@ fn recent_commands_selects_newest_eight_in_display_order() {
                 exit_status: zet_blocks::ExitStatus::Known(i),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
-                duration_ms: i as u64,
+                duration: zet_blocks::Duration::Observed(i as u64),
             })
             .unwrap();
     }
@@ -319,7 +319,7 @@ fn output_preview_is_session_scoped_and_bounded() {
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: "/tmp".to_string(),
             git_branch: String::new(),
-            duration_ms: 1,
+            duration: zet_blocks::Duration::Observed(1),
         })
         .unwrap();
 
@@ -334,7 +334,7 @@ fn output_preview_is_session_scoped_and_bounded() {
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: "/tmp".to_string(),
             git_branch: String::new(),
-            duration_ms: 1,
+            duration: zet_blocks::Duration::Observed(1),
         })
         .unwrap();
     assert_eq!(other_id, id);
@@ -362,7 +362,7 @@ fn silent_false_and_true_commands_are_valid_empty_previews() {
             exit_status: zet_blocks::ExitStatus::Known(1),
             cwd: "/tmp".to_string(),
             git_branch: String::new(),
-            duration_ms: 1,
+            duration: zet_blocks::Duration::Observed(1),
         })
         .unwrap();
     let true_id = store
@@ -374,7 +374,7 @@ fn silent_false_and_true_commands_are_valid_empty_previews() {
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: "/tmp".to_string(),
             git_branch: String::new(),
-            duration_ms: 1,
+            duration: zet_blocks::Duration::Observed(1),
         })
         .unwrap();
 
@@ -398,7 +398,7 @@ fn failed_command_with_output_remains_a_bounded_preview() {
             exit_status: zet_blocks::ExitStatus::Known(1),
             cwd: "/tmp".to_string(),
             git_branch: String::new(),
-            duration_ms: 4,
+            duration: zet_blocks::Duration::Observed(4),
         })
         .unwrap();
 
@@ -456,7 +456,7 @@ fn output_preview_preserves_unicode_and_scrubs_legacy_rows() {
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: "/tmp".to_string(),
             git_branch: String::new(),
-            duration_ms: 1,
+            duration: zet_blocks::Duration::Observed(1),
         })
         .unwrap();
     let preview = store.output_preview("session-a", id, 10).unwrap().unwrap();
@@ -485,7 +485,7 @@ fn output_preview_handles_multimegabyte_output() {
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: "/tmp".to_string(),
             git_branch: String::new(),
-            duration_ms: 1,
+            duration: zet_blocks::Duration::Observed(1),
         })
         .unwrap();
     let preview = store.output_preview("session-a", id, 100).unwrap().unwrap();
@@ -505,7 +505,7 @@ fn output_preview_handles_oversized_budget() {
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: "/tmp".to_string(),
             git_branch: String::new(),
-            duration_ms: 1,
+            duration: zet_blocks::Duration::Observed(1),
         })
         .unwrap();
     let preview = store
@@ -531,7 +531,7 @@ fn output_preview_scrubs_secret_crossing_boundary() {
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: "/tmp".to_string(),
             git_branch: String::new(),
-            duration_ms: 1,
+            duration: zet_blocks::Duration::Observed(1),
         })
         .unwrap();
     let preview = store.output_preview("session-a", id, 20).unwrap().unwrap();
@@ -596,7 +596,7 @@ fn output_preview_handles_embedded_nul() {
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: "/tmp".to_string(),
             git_branch: String::new(),
-            duration_ms: 1,
+            duration: zet_blocks::Duration::Observed(1),
         })
         .unwrap();
     let preview = store.output_preview("session-a", id, 10).unwrap().unwrap();
@@ -617,7 +617,7 @@ fn output_preview_preserves_embedded_nul_content() {
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: "/tmp".to_string(),
             git_branch: String::new(),
-            duration_ms: 1,
+            duration: zet_blocks::Duration::Observed(1),
         })
         .unwrap();
     let preview = store.output_preview("session-a", id, 10).unwrap().unwrap();
@@ -637,7 +637,7 @@ fn output_preview_truncates_embedded_nul_content() {
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: "/tmp".to_string(),
             git_branch: String::new(),
-            duration_ms: 1,
+            duration: zet_blocks::Duration::Observed(1),
         })
         .unwrap();
     let preview = store.output_preview("session-a", id, 3).unwrap().unwrap();
@@ -657,7 +657,7 @@ fn output_preview_unicode_boundary_remains_valid() {
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: "/tmp".to_string(),
             git_branch: String::new(),
-            duration_ms: 1,
+            duration: zet_blocks::Duration::Observed(1),
         })
         .unwrap();
     let preview = store.output_preview("session-a", id, 2).unwrap().unwrap();

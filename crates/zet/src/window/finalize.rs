@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 
 use zet_term::Terminal;
 
+use crate::terminal_engine::TerminalEngine;
+
 /// Chunk cap for one shutdown pass. The production reader sends 4 KiB
 /// chunks, so this is at most 256 KiB of parser work per pass.
 pub(crate) const FINAL_DRAIN_MAX_CHUNKS: usize = 64;
@@ -84,7 +86,11 @@ impl DrainReport {
 /// handled by the next pass instead of being discarded. Returns the work
 /// performed so callers can distinguish "producer finished" from "receiver
 /// was merely idle".
-pub(crate) fn drain_receiver_bounded(rx: &Receiver<Vec<u8>>, term: &mut Terminal) -> DrainReport {
+pub(crate) fn drain_receiver_bounded(
+    rx: &Receiver<(Vec<u8>, std::time::Instant)>,
+    engine: &mut TerminalEngine,
+    term: &mut Terminal,
+) -> DrainReport {
     let start = Instant::now();
     let deadline = start
         .checked_add(FINAL_DRAIN_TOTAL_DURATION)
@@ -105,7 +111,7 @@ pub(crate) fn drain_receiver_bounded(rx: &Receiver<Vec<u8>>, term: &mut Terminal
             max_duration: FINAL_DRAIN_BUDGET.max_duration.min(remaining),
             ..FINAL_DRAIN_BUDGET
         };
-        let pass = drain_with_budget(rx, term, pass_budget);
+        let pass = drain_with_budget(rx, engine, term, pass_budget);
         chunks = chunks.saturating_add(pass.chunks);
         bytes = bytes.saturating_add(pass.bytes);
         match pass.outcome {
@@ -130,7 +136,8 @@ pub(crate) fn drain_receiver_bounded(rx: &Receiver<Vec<u8>>, term: &mut Terminal
 }
 
 pub(crate) fn drain_with_budget(
-    rx: &Receiver<Vec<u8>>,
+    rx: &Receiver<(Vec<u8>, std::time::Instant)>,
+    engine: &mut TerminalEngine,
     term: &mut Terminal,
     budget: DrainBudget,
 ) -> DrainReport {
@@ -141,16 +148,16 @@ pub(crate) fn drain_with_budget(
 
     loop {
         if chunks >= budget.max_chunks || bytes >= budget.max_bytes {
-            return probe_after_budget(rx, term, chunks, bytes);
+            return probe_after_budget(rx, engine, term, chunks, bytes);
         }
         if Instant::now() >= deadline {
-            return probe_after_budget(rx, term, chunks, bytes);
+            return probe_after_budget(rx, engine, term, chunks, bytes);
         }
         match rx.try_recv() {
-            Ok(chunk) => {
+            Ok((chunk, observed)) => {
                 bytes = bytes.saturating_add(chunk.len());
                 chunks = chunks.saturating_add(1);
-                term.feed(&chunk);
+                let _ = engine.feed_with_observation(&chunk, term, Some(observed));
             }
             Err(TryRecvError::Empty) => {
                 // Empty is not EOF: the producer may still write. Give the
@@ -183,7 +190,8 @@ pub(crate) fn drain_with_budget(
 /// extra chunk). Anything still queued after that is reported as
 /// [`DrainOutcome::BudgetExhausted`], never silently treated as complete.
 fn probe_after_budget(
-    rx: &Receiver<Vec<u8>>,
+    rx: &Receiver<(Vec<u8>, std::time::Instant)>,
+    engine: &mut TerminalEngine,
     term: &mut Terminal,
     mut chunks: usize,
     mut bytes: usize,
@@ -199,10 +207,10 @@ fn probe_after_budget(
             bytes,
             outcome: DrainOutcome::LiveEmpty,
         },
-        Ok(chunk) => {
+        Ok((chunk, observed)) => {
             bytes = bytes.saturating_add(chunk.len());
             chunks = chunks.saturating_add(1);
-            term.feed(&chunk);
+            let _ = engine.feed_with_observation(&chunk, term, Some(observed));
             DrainReport {
                 chunks,
                 bytes,
@@ -227,9 +235,10 @@ mod tests {
 
     #[test]
     fn empty_live_receiver_is_not_complete() {
-        let (_tx, rx) = mpsc::channel::<Vec<u8>>();
+        let (_tx, rx) = mpsc::channel::<(Vec<u8>, std::time::Instant)>();
         let mut term = Terminal::new(40, 10);
-        let report = drain_with_budget(&rx, &mut term, small_budget());
+        let mut engine = TerminalEngine::init(crate::terminal_engine::EngineKind::ZetTerm).unwrap();
+        let report = drain_with_budget(&rx, &mut engine, &mut term, small_budget());
         assert_eq!(report.outcome, DrainOutcome::LiveEmpty);
         assert!(!report.is_complete());
         assert_eq!(report.chunks, 0);
@@ -238,11 +247,13 @@ mod tests {
 
     #[test]
     fn disconnect_is_the_only_completion_evidence() {
-        let (tx, rx) = mpsc::channel::<Vec<u8>>();
-        tx.send(b"late".to_vec()).unwrap();
+        let (tx, rx) = mpsc::channel::<(Vec<u8>, std::time::Instant)>();
+        tx.send((b"late".to_vec(), std::time::Instant::now()))
+            .unwrap();
         drop(tx);
         let mut term = Terminal::new(40, 10);
-        let report = drain_with_budget(&rx, &mut term, small_budget());
+        let mut engine = TerminalEngine::init(crate::terminal_engine::EngineKind::ZetTerm).unwrap();
+        let report = drain_with_budget(&rx, &mut engine, &mut term, small_budget());
         assert_eq!(report.outcome, DrainOutcome::Disconnected);
         assert!(report.is_complete());
         assert_eq!(report.chunks, 1);
@@ -252,10 +263,11 @@ mod tests {
 
     #[test]
     fn chunk_budget_leaves_later_chunks_in_the_channel() {
-        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let (tx, rx) = mpsc::channel::<(Vec<u8>, std::time::Instant)>();
         send_chunks(&tx, 20, b"01234567");
         let mut term = Terminal::new(40, 10);
-        let report = drain_with_budget(&rx, &mut term, small_budget());
+        let mut engine = TerminalEngine::init(crate::terminal_engine::EngineKind::ZetTerm).unwrap();
+        let report = drain_with_budget(&rx, &mut engine, &mut term, small_budget());
 
         // Four budgeted chunks plus the one probed chunk, never all twenty.
         assert_eq!(report.outcome, DrainOutcome::BudgetExhausted);
@@ -276,19 +288,24 @@ mod tests {
 
     #[test]
     fn late_bytes_keep_parser_order_across_passes() {
-        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let (tx, rx) = mpsc::channel::<(Vec<u8>, std::time::Instant)>();
         let mut term = Terminal::new(40, 10);
-        tx.send(b"$ \x1b]133;B\x07".to_vec()).unwrap();
+        let mut engine = TerminalEngine::init(crate::terminal_engine::EngineKind::ZetTerm).unwrap();
+        tx.send((b"$ \x1b]133;B\x07".to_vec(), std::time::Instant::now()))
+            .unwrap();
 
-        let first = drain_with_budget(&rx, &mut term, small_budget());
+        let first = drain_with_budget(&rx, &mut engine, &mut term, small_budget());
         assert_eq!(first.outcome, DrainOutcome::LiveEmpty);
         assert!(!first.is_complete());
 
         // The producer emits the rest only after the first pass gave up.
-        tx.send(b"echo late\x1b]133;C\x07\r\nlate\r\n\x1b]133;D;0\x07".to_vec())
-            .unwrap();
+        tx.send((
+            b"echo late\x1b]133;C\x07\r\nlate\r\n\x1b]133;D;0\x07".to_vec(),
+            std::time::Instant::now(),
+        ))
+        .unwrap();
         drop(tx);
-        let second = drain_with_budget(&rx, &mut term, small_budget());
+        let second = drain_with_budget(&rx, &mut engine, &mut term, small_budget());
         assert_eq!(second.outcome, DrainOutcome::Disconnected);
         assert!(second.is_complete());
 
@@ -306,24 +323,26 @@ mod tests {
 
     #[test]
     fn multi_pass_drain_does_not_stop_at_a_chunk_limit() {
-        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let (tx, rx) = mpsc::channel::<(Vec<u8>, std::time::Instant)>();
         send_chunks(&tx, 200, b"01234567");
         drop(tx);
         let mut term = Terminal::new(40, 10);
+        let mut engine = TerminalEngine::init(crate::terminal_engine::EngineKind::ZetTerm).unwrap();
 
         // The per-pass cap is 64 chunks, but the shutdown drain keeps going
         // until the producer disconnects: 200 queued chunks are not thrown
         // away merely because one pass reached its limit.
-        let report = drain_receiver_bounded(&rx, &mut term);
+        let report = drain_receiver_bounded(&rx, &mut engine, &mut term);
         assert_eq!(report.outcome, DrainOutcome::Disconnected);
         assert!(report.is_complete());
         assert_eq!(report.chunks, 200);
         assert_eq!(report.bytes, 200 * 8);
     }
 
-    fn send_chunks(tx: &Sender<Vec<u8>>, count: usize, payload: &[u8]) {
+    fn send_chunks(tx: &Sender<(Vec<u8>, std::time::Instant)>, count: usize, payload: &[u8]) {
         for _ in 0..count {
-            tx.send(payload.to_vec()).unwrap();
+            tx.send((payload.to_vec(), std::time::Instant::now()))
+                .unwrap();
         }
     }
 }

@@ -49,7 +49,7 @@ fn block(session: &str, branch: &str) -> Block {
         exit_status: zet_blocks::ExitStatus::Known(0),
         cwd: "/tmp".to_string(),
         git_branch: branch.to_string(),
-        duration_ms: 3,
+        duration: zet_blocks::Duration::Observed(3),
     }
 }
 
@@ -76,7 +76,7 @@ fn old_database_migrates_on_open_and_keeps_its_rows() {
     let legacy = store.list("old").unwrap();
     assert_eq!(legacy.len(), 1);
     assert_eq!(legacy[0].command, "echo legacy");
-    assert_eq!(legacy[0].duration_ms, 7);
+    assert_eq!(legacy[0].duration, zet_blocks::Duration::Legacy(7));
     assert_eq!(legacy[0].git_branch, "", "unknown branch reads back empty");
 
     // New rows write and read the column.
@@ -86,7 +86,7 @@ fn old_database_migrates_on_open_and_keeps_its_rows() {
     // And the replayed transcript is untouched by the migration.
     assert_eq!(
         store.replay("old").unwrap(),
-        "$ echo legacy\nlegacy\n[exit 0 (legacy/unverified), 7ms]\n"
+        "$ echo legacy\nlegacy\n[exit 0 (legacy/unverified), 7ms (legacy/unverified)]\n"
     );
     drop(store);
 

@@ -177,15 +177,23 @@ impl TerminalEngine {
         chunk: &[u8],
         observer: &mut Terminal,
     ) -> Result<Vec<Vec<u8>>, EngineError> {
+        self.feed_with_observation(chunk, observer, None)
+    }
+
+    pub fn feed_with_observation(
+        &mut self,
+        chunk: &[u8],
+        observer: &mut Terminal,
+        observed: Option<std::time::Instant>,
+    ) -> Result<Vec<Vec<u8>>, EngineError> {
         match self {
             TerminalEngine::ZetTerm => {
-                observer.feed(chunk);
+                observer.feed_observed(chunk, observed);
                 Ok(observer.drain_responses())
             }
             #[cfg(feature = "ghostty-vt")]
             TerminalEngine::Ghostty(ghostty) => {
-                // Passive observer: same bytes, recorder + shell state only.
-                observer.feed(chunk);
+                observer.feed_observed(chunk, observed);
                 let _ = observer.drain_responses();
                 ghostty.feed(chunk);
                 Ok(ghostty.take_replies())

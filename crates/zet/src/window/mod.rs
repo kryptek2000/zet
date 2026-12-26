@@ -90,7 +90,7 @@ struct Tab {
     term: Terminal,
     shell_state: ShellState,
     session_id: u64,
-    rx: Option<Receiver<Vec<u8>>>,
+    rx: Option<Receiver<(Vec<u8>, std::time::Instant)>>,
     dead: bool,
     /// Set by the first `finalize_tab_for_closure` call. Shutdown is
     /// idempotent: a second pass must not re-report recorder loss,
@@ -209,6 +209,33 @@ fn clipboard_set_text(text: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+fn spawn_pty_reader(
+    reader: Box<dyn std::io::Read + Send>,
+    tx: mpsc::Sender<(Vec<u8>, std::time::Instant)>,
+    wake: impl Fn(usize, std::time::Instant) + Send + 'static,
+) {
+    std::thread::spawn(move || {
+        let mut reader = reader;
+        let mut buf = [0u8; 4096];
+        use std::io::Read;
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    // Capture the observation instant at true reader read
+                    // completion, before the bytes enter the channel.
+                    let observed = std::time::Instant::now();
+                    if tx.send((buf[..n].to_vec(), observed)).is_err() {
+                        break;
+                    }
+                    wake(n, observed);
+                }
+                Err(_) => break,
+            }
+        }
+    });
+}
+
 impl Tab {
     /// Spawn a shell + reader thread + recorder: the per-tab pieces
     /// of what main() built inline. `wake` nudges the event loop when
@@ -244,23 +271,9 @@ impl Tab {
         let setup = setup_lines(&session_id, hook.as_deref());
         let _ = session.write_all(setup.as_bytes());
         let reader = session.clone_reader().unwrap();
-        let (tx, rx) = mpsc::channel::<Vec<u8>>();
-        std::thread::spawn(move || {
-            let mut reader = reader;
-            let mut buf = [0u8; 4096];
-            use std::io::Read;
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if tx.send(buf[..n].to_vec()).is_err() {
-                            break;
-                        }
-                        let _ = wake.send_event(());
-                    }
-                    Err(_) => break,
-                }
-            }
+        let (tx, rx) = mpsc::channel::<(Vec<u8>, std::time::Instant)>();
+        spawn_pty_reader(reader, tx, move |_, _| {
+            let _ = wake.send_event(());
         });
         let recorder =
             zet_blocks::Store::open_default_with_busy_timeout(std::time::Duration::from_millis(50))
@@ -417,7 +430,7 @@ struct MissionLinkView {
     available: bool,
     command: Option<String>,
     exit: Option<String>,
-    duration: Option<u64>,
+    duration: Option<zet_blocks::Duration>,
 }
 
 /// Single-owner mission state for the native UI. `rusqlite::Connection` is
@@ -521,7 +534,7 @@ impl MissionState {
                             available: link.available,
                             command: block.as_ref().map(|b| b.command.clone()),
                             exit: block.as_ref().map(|b| b.exit_status.to_string()),
-                            duration: block.as_ref().map(|b| b.duration_ms),
+                            duration: block.as_ref().map(|b| b.duration),
                         }
                     })
                     .collect();
@@ -1116,7 +1129,7 @@ impl App {
         }
         let mut died = false;
         // Drain PTY bytes first (borrow ends), then feed the grid.
-        let chunks: Vec<Vec<u8>> = match &self.tabs[i].rx {
+        let chunks: Vec<(Vec<u8>, std::time::Instant)> = match &self.tabs[i].rx {
             Some(rx) => std::iter::from_fn(|| rx.try_recv().ok()).collect(),
             None => Vec::new(),
         };
@@ -1128,8 +1141,11 @@ impl App {
         let mut feed_error = None;
         {
             let tab = &mut self.tabs[i];
-            for chunk in chunks {
-                match tab.engine.feed(&chunk, &mut tab.term) {
+            for (chunk, observed) in chunks {
+                match tab
+                    .engine
+                    .feed_with_observation(&chunk, &mut tab.term, Some(observed))
+                {
                     Ok(responses) => {
                         if let Some(s) = &mut tab.session {
                             for response in responses {
@@ -2893,7 +2909,7 @@ impl App {
                         command: zet_blocks::scrub_secrets(&block.command),
                         session: block.session.clone(),
                         exit: block.exit_status.to_string(),
-                        duration: format!("{}ms", block.duration_ms),
+                        duration: format!("{}", block.duration),
                         cwd: panels::sanitize_inspector_text(
                             &zet_blocks::scrub_secrets(&block.cwd),
                             64,
@@ -3074,7 +3090,7 @@ impl App {
                         session: block.session.clone(),
                         command: zet_blocks::scrub_secrets(&block.command),
                         exit_status: block.exit_status,
-                        duration: format!("{}ms", block.duration_ms),
+                        duration: format!("{}", block.duration),
                         cwd: panels::sanitize_inspector_text(
                             &zet_blocks::scrub_secrets(&block.cwd),
                             64,
@@ -3116,7 +3132,7 @@ impl App {
                 session: block.session.clone(),
                 command: zet_blocks::scrub_secrets(&block.command),
                 exit_status: block.exit_status,
-                duration: format!("{}ms", block.duration_ms),
+                duration: format!("{}", block.duration),
                 cwd: if zet_blocks::scrub_secrets(&block.cwd).is_empty() {
                     "—".to_string()
                 } else {
@@ -3263,7 +3279,7 @@ impl App {
                         session: block.session.clone(),
                         command: block.command,
                         exit_status: block.exit_status,
-                        duration: format!("{}ms", block.duration_ms),
+                        duration: format!("{}", block.duration),
                         cwd: block.cwd,
                         git_branch: block.git_branch,
                         provenance: panels::Provenance::Observed,
@@ -4192,7 +4208,7 @@ impl App {
                         link.session,
                         link.exit.clone().unwrap_or_else(|| "—".to_string()),
                         link.duration
-                            .map(|v| format!("{v}ms"))
+                            .map(|v| v.to_string())
                             .unwrap_or_else(|| "—".to_string())
                     ),
                     PANEL_SECONDARY,
@@ -6596,9 +6612,15 @@ impl App {
         }
         // Bounded final drain: feed whatever the reader queued through the
         // real parser, in arrival order, without collecting the channel.
-        let drain = match self.tabs[idx].rx.take() {
-            Some(rx) => finalize::drain_receiver_bounded(&rx, &mut self.tabs[idx].term),
-            None => finalize::DrainReport::no_receiver(),
+        let rx = self.tabs[idx].rx.take();
+        let tab = &mut self.tabs[idx];
+        let drain = {
+            let engine = &mut tab.engine;
+            let term = &mut tab.term;
+            match rx {
+                Some(rx) => finalize::drain_receiver_bounded(&rx, engine, term),
+                None => finalize::DrainReport::no_receiver(),
+            }
         };
 
         let session_id = self.tabs[idx]
@@ -8994,6 +9016,9 @@ mod layout_fit_tests {
     use winit::event::{ElementState, MouseButton, MouseScrollDelta};
     use zet_blocks::Store;
 
+    #[cfg(feature = "ghostty-vt")]
+    type FeedSender = std::sync::mpsc::Sender<(Vec<u8>, std::time::Instant)>;
+
     fn make_test_tab() -> Tab {
         Tab {
             session: None,
@@ -9144,7 +9169,10 @@ mod layout_fit_tests {
         Store::open(db.to_str().unwrap()).unwrap()
     }
 
-    fn recorder_tab(store: Store, session: &str) -> (Tab, std::sync::mpsc::Sender<Vec<u8>>) {
+    fn recorder_tab(
+        store: Store,
+        session: &str,
+    ) -> (Tab, std::sync::mpsc::Sender<(Vec<u8>, std::time::Instant)>) {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut tab = make_test_tab();
         tab.recorder = Some(zet_blocks::Recorder::new(store, session));
@@ -9520,7 +9548,7 @@ mod layout_fit_tests {
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
-                duration_ms: 1,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
 
@@ -9548,7 +9576,7 @@ mod layout_fit_tests {
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
-                duration_ms: 1,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
         let store_b = zet_blocks::Store::open_in_memory().unwrap();
@@ -9561,7 +9589,7 @@ mod layout_fit_tests {
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
-                duration_ms: 1,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
         let mut tab_a = make_test_tab();
@@ -9918,7 +9946,7 @@ mod layout_fit_tests {
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
-                duration_ms: 14,
+                duration: zet_blocks::Duration::Observed(14),
             })
             .unwrap();
         let mut tab = make_test_tab();
@@ -9959,7 +9987,7 @@ mod layout_fit_tests {
                     exit_status: zet_blocks::ExitStatus::Known(i),
                     cwd: "/tmp".to_string(),
                     git_branch: String::new(),
-                    duration_ms: i as u64,
+                    duration: zet_blocks::Duration::Observed(i as u64),
                 })
                 .unwrap();
         }
@@ -9973,7 +10001,7 @@ mod layout_fit_tests {
                 exit_status: zet_blocks::ExitStatus::Known(7),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
-                duration_ms: 9,
+                duration: zet_blocks::Duration::Observed(9),
             })
             .unwrap();
 
@@ -10101,7 +10129,7 @@ mod layout_fit_tests {
                     exit_status: zet_blocks::ExitStatus::Known(0),
                     cwd: "/tmp".to_string(),
                     git_branch: String::new(),
-                    duration_ms: 1,
+                    duration: zet_blocks::Duration::Observed(1),
                 })
                 .unwrap();
         }
@@ -10146,7 +10174,7 @@ mod layout_fit_tests {
                     exit_status: zet_blocks::ExitStatus::Known(0),
                     cwd: "/tmp".to_string(),
                     git_branch: String::new(),
-                    duration_ms: 1,
+                    duration: zet_blocks::Duration::Observed(1),
                 })
                 .unwrap();
         }
@@ -10263,7 +10291,7 @@ mod layout_fit_tests {
                     exit_status: zet_blocks::ExitStatus::Known(0),
                     cwd: "/tmp".to_string(),
                     git_branch: String::new(),
-                    duration_ms: 1,
+                    duration: zet_blocks::Duration::Observed(1),
                 })
                 .unwrap();
             ids.push(id);
@@ -10302,7 +10330,7 @@ mod layout_fit_tests {
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
-                duration_ms: 1,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
 
@@ -10337,7 +10365,7 @@ mod layout_fit_tests {
                     exit_status: zet_blocks::ExitStatus::Known(0),
                     cwd: "/tmp".to_string(),
                     git_branch: String::new(),
-                    duration_ms: 1,
+                    duration: zet_blocks::Duration::Observed(1),
                 })
                 .unwrap();
             ids.push(id);
@@ -10376,7 +10404,7 @@ mod layout_fit_tests {
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
-                duration_ms: 1,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
         let recorder = zet_blocks::Recorder::new(store, "session-a");
@@ -10408,7 +10436,7 @@ mod layout_fit_tests {
                 exit_status: zet_blocks::ExitStatus::Known(1),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
-                duration_ms: 1,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
         let recorder = zet_blocks::Recorder::new(store, "session-a");
@@ -10442,7 +10470,7 @@ mod layout_fit_tests {
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
-                duration_ms: 1,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
         let recorder = zet_blocks::Recorder::new(store, "session-a");
@@ -10477,7 +10505,7 @@ mod layout_fit_tests {
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
-                duration_ms: 1,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
         let second = store
@@ -10489,7 +10517,7 @@ mod layout_fit_tests {
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
-                duration_ms: 1,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
         let recorder = zet_blocks::Recorder::new(store, "session-a");
@@ -10532,7 +10560,7 @@ mod layout_fit_tests {
                 exit_status: zet_blocks::ExitStatus::Known(1),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
-                duration_ms: 2,
+                duration: zet_blocks::Duration::Observed(2),
             })
             .unwrap();
         store
@@ -10544,7 +10572,7 @@ mod layout_fit_tests {
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
-                duration_ms: 3,
+                duration: zet_blocks::Duration::Observed(3),
             })
             .unwrap();
         let recorder = zet_blocks::Recorder::new(store, "session-a");
@@ -10605,7 +10633,7 @@ mod layout_fit_tests {
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
-                duration_ms: 1,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
         let second = store
@@ -10617,7 +10645,7 @@ mod layout_fit_tests {
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
-                duration_ms: 1,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
         let recorder = zet_blocks::Recorder::new(store, "session-a");
@@ -10650,7 +10678,7 @@ mod layout_fit_tests {
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
-                duration_ms: 1,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
         let recorder = zet_blocks::Recorder::new(store, "session-a");
@@ -10671,7 +10699,7 @@ mod layout_fit_tests {
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
-                duration_ms: 1,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
 
@@ -10700,7 +10728,7 @@ mod layout_fit_tests {
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
-                duration_ms: 1,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
         let recorder = zet_blocks::Recorder::new(store, "session-a");
@@ -10810,7 +10838,7 @@ mod layout_fit_tests {
                 exit_status: zet_blocks::ExitStatus::Known(1),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
-                duration_ms: 2,
+                duration: zet_blocks::Duration::Observed(2),
             })
             .unwrap();
         let second = store
@@ -10822,7 +10850,7 @@ mod layout_fit_tests {
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: "/tmp".to_string(),
                 git_branch: String::new(),
-                duration_ms: 3,
+                duration: zet_blocks::Duration::Observed(3),
             })
             .unwrap();
         app.tabs[0].recorder = Some(zet_blocks::Recorder::new(store, "session-a"));
@@ -10899,7 +10927,7 @@ mod layout_fit_tests {
                         exit_status: zet_blocks::ExitStatus::Known(0),
                         cwd: "/tmp".to_string(),
                         git_branch: String::new(),
-                        duration_ms: 1,
+                        duration: zet_blocks::Duration::Observed(1),
                     })
                     .unwrap(),
             );
@@ -10971,7 +10999,7 @@ mod layout_fit_tests {
                         exit_status: zet_blocks::ExitStatus::Known(0),
                         cwd: "/tmp".to_string(),
                         git_branch: String::new(),
-                        duration_ms: 1,
+                        duration: zet_blocks::Duration::Observed(1),
                     })
                     .unwrap(),
             );
@@ -11052,7 +11080,7 @@ mod layout_fit_tests {
                     exit_status: zet_blocks::ExitStatus::Known(0),
                     cwd: "/tmp".to_string(),
                     git_branch: String::new(),
-                    duration_ms: 1,
+                    duration: zet_blocks::Duration::Observed(1),
                 })
                 .unwrap();
         }
@@ -11171,7 +11199,8 @@ mod layout_fit_tests {
         let (tab, tx) = recorder_tab(store, "session-osc");
         let mut app = app_with_tabs(vec![tab]);
 
-        tx.send(OSC_BLOCK.to_vec()).unwrap();
+        tx.send((OSC_BLOCK.to_vec(), std::time::Instant::now()))
+            .unwrap();
         drop(tx);
         app.pump_tab(0);
 
@@ -11200,7 +11229,8 @@ mod layout_fit_tests {
         let (tab, tx) = recorder_tab(store, "session-close");
         let mut app = app_with_tabs(vec![tab]);
 
-        tx.send(OSC_BLOCK.to_vec()).unwrap();
+        tx.send((OSC_BLOCK.to_vec(), std::time::Instant::now()))
+            .unwrap();
         drop(tx);
         app.finalize_tab_for_closure(0);
 
@@ -11231,7 +11261,8 @@ mod layout_fit_tests {
         let (tab, tx) = recorder_tab(store, "session-fail");
         let mut app = app_with_tabs(vec![tab]);
 
-        tx.send(OSC_BLOCK.to_vec()).unwrap();
+        tx.send((OSC_BLOCK.to_vec(), std::time::Instant::now()))
+            .unwrap();
         drop(tx);
         for _ in 0..300 {
             app.pump_tab(0);
@@ -11261,8 +11292,10 @@ mod layout_fit_tests {
         let (tab_b, tx_b) = recorder_tab(Store::open_in_memory().unwrap(), "session-death-b");
         let mut app = app_with_tabs(vec![tab_a, tab_b]);
 
-        tx_a.send(OSC_BLOCK.to_vec()).unwrap();
-        tx_b.send(OSC_BLOCK.to_vec()).unwrap();
+        tx_a.send((OSC_BLOCK.to_vec(), std::time::Instant::now()))
+            .unwrap();
+        tx_b.send((OSC_BLOCK.to_vec(), std::time::Instant::now()))
+            .unwrap();
         drop(tx_a);
         drop(tx_b);
         app.tabs[0].dead = true;
@@ -11285,12 +11318,16 @@ mod layout_fit_tests {
         let (tab_b, tx_b) = recorder_tab(Store::open_in_memory().unwrap(), "session-attrib-b");
         let mut app = app_with_tabs(vec![tab_a, tab_b]);
 
-        tx_a.send(
+        tx_a.send((
             b"$ \x1b]133;B\x07opencode run a\x1b]133;C\x07\r\nok\r\n\x1b]133;D;0\x07".to_vec(),
-        )
+            std::time::Instant::now(),
+        ))
         .unwrap();
-        tx_b.send(b"$ \x1b]133;B\x07claude run b\x1b]133;C\x07\r\nok\r\n\x1b]133;D;0\x07".to_vec())
-            .unwrap();
+        tx_b.send((
+            b"$ \x1b]133;B\x07claude run b\x1b]133;C\x07\r\nok\r\n\x1b]133;D;0\x07".to_vec(),
+            std::time::Instant::now(),
+        ))
+        .unwrap();
         drop(tx_a);
         drop(tx_b);
 
@@ -11315,7 +11352,8 @@ mod layout_fit_tests {
     fn repeated_finalization_is_idempotent() {
         let (tab, tx) = recorder_tab(Store::open_in_memory().unwrap(), "session-idem");
         let mut app = app_with_tabs(vec![tab]);
-        tx.send(OSC_BLOCK.to_vec()).unwrap();
+        tx.send((OSC_BLOCK.to_vec(), std::time::Instant::now()))
+            .unwrap();
         drop(tx);
 
         let session = zet_agent_observe::SessionRef::new("session-idem").unwrap();
@@ -11350,12 +11388,16 @@ mod layout_fit_tests {
 
         // The prompt/input marker lands on an ordinary pump; the rest of
         // the command arrives only after that pump, right before closure.
-        tx.send(b"$ \x1b]133;B\x07".to_vec()).unwrap();
+        tx.send((b"$ \x1b]133;B\x07".to_vec(), std::time::Instant::now()))
+            .unwrap();
         app.pump_tab(0);
         assert_eq!(app.tabs[0].recorder.as_ref().unwrap().block_count(), 0);
 
-        tx.send(b"opencode run\x1b]133;C\x07\r\nlate\r\n\x1b]133;D;0\x07".to_vec())
-            .unwrap();
+        tx.send((
+            b"opencode run\x1b]133;C\x07\r\nlate\r\n\x1b]133;D;0\x07".to_vec(),
+            std::time::Instant::now(),
+        ))
+        .unwrap();
         drop(tx);
         app.finalize_tab_for_closure(0);
 
@@ -11368,11 +11410,200 @@ mod layout_fit_tests {
         assert_eq!(app.agent_observations.recorded_delivery_incomplete(), 0);
     }
 
+    #[cfg(unix)]
+    fn check_pty_final_drain(parts: &[&str]) {
+        use crate::terminal_engine::{EngineKind, TerminalEngine};
+        use std::time::{Duration, Instant};
+
+        let temp = TempDir::new("pty-duration");
+        let db = temp.db();
+        let store = Store::open(db.to_str().unwrap()).unwrap();
+        let (mut tab, tx) = recorder_tab(store, "pty-duration");
+        #[cfg(feature = "ghostty-vt")]
+        let kind = EngineKind::Ghostty;
+        #[cfg(not(feature = "ghostty-vt"))]
+        let kind = EngineKind::ZetTerm;
+        tab.engine = TerminalEngine::init(kind).unwrap();
+
+        // Each newline releases exactly one more fragment. Disable echo
+        // and output translation so byte counts identify marker boundaries.
+        let script = r#"stty -echo -opost || exit 1
+            for part do
+                printf '%s' "$part"
+                shift
+                if [ "$#" -gt 0 ]; then read -r gate || exit 1; fi
+            done"#;
+        let mut args = vec![
+            "-i",
+            "PATH=/usr/bin:/bin",
+            "/bin/sh",
+            "-c",
+            script,
+            "fixture",
+        ];
+        args.extend_from_slice(parts);
+        let mut session =
+            zet_pty::Session::spawn_with_cwd("/usr/bin/env", &args, 80, 24, Some(&temp.path))
+                .unwrap();
+        let reader = session.clone_reader().unwrap();
+        // Queue the entire single-write fixture before starting the reader.
+        if parts.len() == 1 {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(status) = session.try_exit().unwrap() {
+                    assert_eq!(status, 0);
+                    tab.dead = true;
+                    break;
+                }
+                assert!(Instant::now() < deadline, "fixture did not exit");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let (wake, notices) = std::sync::mpsc::channel();
+        super::spawn_pty_reader(reader, tx, move |n, at| {
+            let _ = wake.send((n, at));
+        });
+
+        // Observe only enqueue metadata. Leave the real receiver untouched
+        // until closure, even if the kernel splits a fragment across reads.
+        let mut ends = Vec::new();
+        for (i, part) in parts.iter().enumerate() {
+            if i > 0 {
+                // Unequal gaps distinguish marker prefixes from terminators.
+                std::thread::sleep(Duration::from_millis(if i == 1 { 25 } else { 10 }));
+                session.write_all(b"\n").unwrap();
+            }
+            let mut remaining = part.len();
+            loop {
+                let (n, at) = notices.recv_timeout(Duration::from_secs(5)).unwrap();
+                remaining = remaining.checked_sub(n).unwrap();
+                if parts.len() == 1 {
+                    assert_eq!(remaining, 0, "fixture must fit in one PTY read");
+                }
+                if remaining == 0 {
+                    ends.push(at);
+                    break;
+                }
+            }
+        }
+        let expected = match ends.as_slice() {
+            [_] => zet_blocks::Duration::Unknown,
+            [_, start, _, done] => {
+                let elapsed = done.duration_since(*start);
+                assert!(elapsed >= Duration::from_millis(10));
+                zet_blocks::Duration::Observed(elapsed.as_millis() as u64)
+            }
+            _ => unreachable!(),
+        };
+        tab.session = Some(session);
+        let mut app = app_with_tabs(vec![tab]);
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(Instant::now().duration_since(*ends.last().unwrap()) >= Duration::from_millis(30));
+        app.finalize_tab_for_closure(0);
+        assert_eq!(app.tabs[0].engine.kind(), kind);
+        assert_eq!(app.agent_observations.recorded_delivery_incomplete(), 0);
+        let id = zet_agent_observe::SessionRef::new("pty-duration").unwrap();
+        let observations = app.agent_observations.for_session(&id);
+        assert_eq!(observations.len(), 1);
+        let block_id = observations[0].to_dto().command.unwrap();
+        let block = Store::open(db.to_str().unwrap())
+            .unwrap()
+            .get(block_id)
+            .unwrap();
+        assert_eq!(block.output, "started");
+        assert_eq!(block.duration, expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pty_final_drain_fragmented_markers_use_terminating_reads() {
+        check_pty_final_drain(&[
+            "$ \x1b]133;B\x07opencode run\x1b]133;C",
+            "\x07",
+            "\r\nstarted\r\n\x1b]133;D;0",
+            "\x07",
+        ]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pty_final_drain_same_read_is_unknown() {
+        check_pty_final_drain(&[std::str::from_utf8(OSC_BLOCK).unwrap()]);
+    }
+
+    #[test]
+    fn final_drain_preserves_distinct_read_timestamps() {
+        let temp = TempDir::new("final-drain-distinct");
+        let db = temp.db();
+        let store = Store::open(db.to_str().unwrap()).unwrap();
+        let (tab, tx) = recorder_tab(store, "session-final-distinct");
+        let mut app = app_with_tabs(vec![tab]);
+
+        // Input marker is pumped live; exec and done arrive later in separate
+        // reads with distinct observed instants.
+        tx.send((b"$ \x1b]133;B\x07".to_vec(), std::time::Instant::now()))
+            .unwrap();
+        app.pump_tab(0);
+        assert_eq!(app.tabs[0].recorder.as_ref().unwrap().block_count(), 0);
+
+        let exec_at = std::time::Instant::now();
+        let done_at = exec_at + std::time::Duration::from_millis(12);
+        tx.send((b"opencode run\x1b]133;C\x07\r\nlate\r\n".to_vec(), exec_at))
+            .unwrap();
+        tx.send((b"\x1b]133;D;0\x07".to_vec(), done_at)).unwrap();
+        drop(tx);
+        app.finalize_tab_for_closure(0);
+
+        let session = zet_agent_observe::SessionRef::new("session-final-distinct").unwrap();
+        let observations = app.agent_observations.for_session(&session);
+        assert_eq!(observations.len(), 1);
+        let block_id = observations[0].to_dto().command.expect("block id");
+        let reopened = Store::open(db.to_str().unwrap()).unwrap();
+        let block = reopened.get(block_id).unwrap();
+        assert_eq!(block.output, "late");
+        assert_eq!(block.duration, zet_blocks::Duration::Observed(12));
+        assert_eq!(app.agent_observations.recorded_delivery_incomplete(), 0);
+    }
+
+    #[test]
+    fn final_drain_same_read_timestamp_stays_unknown() {
+        let temp = TempDir::new("final-drain-same-read");
+        let db = temp.db();
+        let store = Store::open(db.to_str().unwrap()).unwrap();
+        let (tab, tx) = recorder_tab(store, "session-final-same-read");
+        let mut app = app_with_tabs(vec![tab]);
+
+        tx.send((b"$ \x1b]133;B\x07".to_vec(), std::time::Instant::now()))
+            .unwrap();
+        app.pump_tab(0);
+
+        let same_at = std::time::Instant::now();
+        tx.send((
+            b"opencode run\x1b]133;C\x07\r\nlate\r\n\x1b]133;D;0\x07".to_vec(),
+            same_at,
+        ))
+        .unwrap();
+        drop(tx);
+        app.finalize_tab_for_closure(0);
+
+        let session = zet_agent_observe::SessionRef::new("session-final-same-read").unwrap();
+        let observations = app.agent_observations.for_session(&session);
+        assert_eq!(observations.len(), 1);
+        let block_id = observations[0].to_dto().command.expect("block id");
+        let reopened = Store::open(db.to_str().unwrap()).unwrap();
+        assert_eq!(
+            reopened.get(block_id).unwrap().duration,
+            zet_blocks::Duration::Unknown
+        );
+        assert_eq!(app.agent_observations.recorded_delivery_incomplete(), 0);
+    }
+
     #[test]
     fn live_receiver_at_close_reports_incomplete_delivery() {
         let (tab, tx) = recorder_tab(Store::open_in_memory().unwrap(), "session-live");
         let mut app = app_with_tabs(vec![tab]);
-        tx.send(OSC_BLOCK.to_vec()).unwrap();
+        tx.send((OSC_BLOCK.to_vec(), std::time::Instant::now()))
+            .unwrap();
 
         // Keep the producer side alive: an empty try_recv is not EOF.
         app.finalize_tab_for_closure(0);
@@ -11390,9 +11621,11 @@ mod layout_fit_tests {
     fn deep_live_receiver_stays_bounded_and_incomplete() {
         let (tab, tx) = recorder_tab(Store::open_in_memory().unwrap(), "session-deep");
         let mut app = app_with_tabs(vec![tab]);
-        tx.send(OSC_BLOCK.to_vec()).unwrap();
+        tx.send((OSC_BLOCK.to_vec(), std::time::Instant::now()))
+            .unwrap();
         for _ in 0..200 {
-            tx.send(vec![b'x'; 4096]).unwrap();
+            tx.send((vec![b'x'; 4096], std::time::Instant::now()))
+                .unwrap();
         }
 
         app.finalize_tab_for_closure(0);
@@ -12770,7 +13003,7 @@ mod layout_fit_tests {
         cols: usize,
         rows: usize,
         feed: &[u8],
-    ) -> (App, std::sync::mpsc::Sender<Vec<u8>>) {
+    ) -> (App, std::sync::mpsc::Sender<(Vec<u8>, std::time::Instant)>) {
         let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
         let mut app = s2b_ghostty_mouse_app(
             cols,
@@ -12947,7 +13180,8 @@ mod layout_fit_tests {
 
         // New terminal output invalidates the overlay and refreshes without
         // re-running the automatic first-result selection.
-        tx.send(b"\r\nL59 extra".to_vec()).unwrap();
+        tx.send((b"\r\nL59 extra".to_vec(), std::time::Instant::now()))
+            .unwrap();
         app.pump_tab(0);
         assert!(app.tabs[0].search.ghostty.overlay.is_none());
         assert!(app.tabs[0].search.ghostty.progress.is_none());
@@ -13037,7 +13271,8 @@ mod layout_fit_tests {
 
         // Terminal output makes a previously fresh zero stale -> searching.
         app.tabs[0].search.ghostty.progress = Some(progress);
-        tx.send(b"\r\nnew output".to_vec()).unwrap();
+        tx.send((b"\r\nnew output".to_vec(), std::time::Instant::now()))
+            .unwrap();
         app.pump_tab(0);
         assert_eq!(
             app.ghostty_search_status_text().as_deref(),
@@ -13838,7 +14073,8 @@ mod layout_fit_tests {
         assert!(app.tabs[0].search.ghostty.overlay.is_some());
 
         // PTY output invalidates synchronously in pump and refreshes on schedule.
-        tx.send(b"\r\nL57 extra".to_vec()).unwrap();
+        tx.send((b"\r\nL57 extra".to_vec(), std::time::Instant::now()))
+            .unwrap();
         app.pump_tab(0);
         assert!(s2b_frame_has(&app, "L57 extra"));
         assert!(app.tabs[0].search.ghostty.overlay.is_none());
@@ -13873,7 +14109,11 @@ mod layout_fit_tests {
 
         // Alternate screen switch discards/refreshes scoped results and returns
         // to the retained primary results without combining screens.
-        tx.send(b"\x1b[?1049hALT L5\r\nL5 alt".to_vec()).unwrap();
+        tx.send((
+            b"\x1b[?1049hALT L5\r\nL5 alt".to_vec(),
+            std::time::Instant::now(),
+        ))
+        .unwrap();
         app.pump_tab(0);
         assert!(app.tabs[0].was_alt);
         assert!(app.tabs[0].search.ghostty.overlay.is_none());
@@ -13885,7 +14125,8 @@ mod layout_fit_tests {
             2
         );
         assert!(app.tabs[0].search.ghostty.overlay.is_some());
-        tx.send(b"\x1b[?1049l".to_vec()).unwrap();
+        tx.send((b"\x1b[?1049l".to_vec(), std::time::Instant::now()))
+            .unwrap();
         app.pump_tab(0);
         assert!(!app.tabs[0].was_alt);
         assert!(app.tabs[0].search.ghostty.overlay.is_none());
@@ -13905,14 +14146,7 @@ mod layout_fit_tests {
     }
 
     #[cfg(feature = "ghostty-vt")]
-    fn s2c5_ghostty_two_tabs_app(
-        feed0: &[u8],
-        feed1: &[u8],
-    ) -> (
-        App,
-        std::sync::mpsc::Sender<Vec<u8>>,
-        std::sync::mpsc::Sender<Vec<u8>>,
-    ) {
+    fn s2c5_ghostty_two_tabs_app(feed0: &[u8], feed1: &[u8]) -> (App, FeedSender, FeedSender) {
         let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
         let mut app = s2b_ghostty_mouse_app(
             80,
@@ -13992,7 +14226,8 @@ mod layout_fit_tests {
         );
 
         // Background PTY output invalidates but never schedules the inactive tab.
-        tx1.send(b"\r\nL50 background".to_vec()).unwrap();
+        tx1.send((b"\r\nL50 background".to_vec(), std::time::Instant::now()))
+            .unwrap();
         app.pump_tab(1);
         assert!(app.tabs[1].search.on);
         assert!(app.tabs[1].search.ghostty.overlay.is_none());
@@ -15113,7 +15348,7 @@ mod layout_fit_tests {
         let mut reader = session.clone_reader().unwrap();
         let output = Arc::new(Mutex::new(Vec::<u8>::new()));
         let sink = Arc::clone(&output);
-        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let (tx, rx) = std::sync::mpsc::channel::<(Vec<u8>, std::time::Instant)>();
         let reader_thread = std::thread::spawn(move || {
             let mut buf = [0u8; 256];
             loop {
@@ -15121,7 +15356,10 @@ mod layout_fit_tests {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         sink.lock().unwrap().extend_from_slice(&buf[..n]);
-                        if tx.send(buf[..n].to_vec()).is_err() {
+                        if tx
+                            .send((buf[..n].to_vec(), std::time::Instant::now()))
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -15478,20 +15716,22 @@ mod p2b_signature_tests {
         app.tabs[0].rx = Some(rx);
 
         // Ordinary shell output outside the reserved region keeps it alive.
-        tx.send(b"\x1b[?25h\x1b[2K$ ".to_vec()).unwrap();
+        tx.send((b"\x1b[?25h\x1b[2K$ ".to_vec(), std::time::Instant::now()))
+            .unwrap();
         app.pump_tab(0);
         assert!(!app.welcome.dismissed());
         assert!(app.welcome.present(&app.tabs[0].term, 80, 24).is_some());
-
-        // Output that enters the reserved region retires it before drawing.
-        tx.send(
+        tx.send((
             format!(
-                "\x1b[{};{}H#\x1b[1;1H",
+                "{}[{};{}H#{}[1;1H",
+                char::from(27),
                 rect.row.saturating_add(1),
-                rect.col.saturating_add(1)
+                rect.col.saturating_add(1),
+                char::from(27)
             )
             .into_bytes(),
-        )
+            std::time::Instant::now(),
+        ))
         .unwrap();
         app.pump_tab(0);
         assert!(app.welcome.present(&app.tabs[0].term, 80, 24).is_none());
@@ -15657,7 +15897,7 @@ mod p4a3_r3_acceptance {
                 exit_status: zet_blocks::ExitStatus::Known(exit),
                 cwd: "/tmp/work".to_string(),
                 git_branch: String::new(),
-                duration_ms: ms,
+                duration: zet_blocks::Duration::Observed(ms),
             })
             .unwrap()
     }
@@ -16709,7 +16949,7 @@ mod p4a3_r3_acceptance {
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: "/tmp".to_string(),
             git_branch: String::new(),
-            duration_ms: 3,
+            duration: zet_blocks::Duration::Observed(3),
         };
         let block_id = store.append(&block).unwrap();
         let mut state = MissionState {

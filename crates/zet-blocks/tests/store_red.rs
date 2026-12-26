@@ -14,7 +14,7 @@ fn unknown_exit_does_not_expose_internal_placeholder() {
             exit_status: zet_blocks::ExitStatus::Unknown,
             cwd: "/tmp".to_string(),
             git_branch: String::new(),
-            duration_ms: 3,
+            duration: zet_blocks::Duration::Observed(3),
         })
         .unwrap();
     let got = store.get(id).unwrap();

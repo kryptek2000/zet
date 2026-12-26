@@ -9,8 +9,6 @@
 // lines after the command row through D's row, edge-trimmed). D without a
 // preceding C (aborted prompt) records nothing.
 
-use std::time::Instant;
-
 use zet_term::{MarkerKind, Terminal};
 
 use crate::{Block, Store};
@@ -41,7 +39,7 @@ pub struct Recorder {
     session: String,
     cmd: Option<(usize, usize)>,
     pending: Option<(String, String)>,
-    t0: Option<Instant>,
+    exec_observed: Option<std::time::Instant>,
     /// Shell-reported command names (133;X markers), drained by the
     /// window into its KnownCommands set.
     cmd_names: Vec<String>,
@@ -66,7 +64,7 @@ impl Recorder {
             session: session.to_string(),
             cmd: None,
             pending: None,
-            t0: None,
+            exec_observed: None,
             cmd_names: Vec::new(),
             last_failed: None,
             recorded_events: VecDeque::new(),
@@ -197,7 +195,7 @@ impl Recorder {
                 MarkerKind::Input => {
                     self.cmd = Some((m.abs_row, m.col));
                     self.pending = None;
-                    self.t0 = None;
+                    self.exec_observed = None;
                 }
                 MarkerKind::Exec => {
                     let Some((b_abs, b_col)) = self.cmd else {
@@ -236,7 +234,7 @@ impl Recorder {
                         continue;
                     }
                     self.pending = Some((command, m.line.clone()));
-                    self.t0 = Some(Instant::now());
+                    self.exec_observed = m.observed_at;
                 }
                 MarkerKind::Done => self.finish(term, cwd, &m),
                 // X: shell-reported names; never a block, just vocab.
@@ -250,10 +248,11 @@ impl Recorder {
 
     fn finish(&mut self, term: &Terminal, cwd: &str, done: &zet_term::Marker) {
         let (command, c_line) = self.pending.take().unwrap_or_default();
-        let (abs, t0) = match (self.cmd.take(), self.t0.take()) {
-            (Some((abs, _)), Some(t0)) => (abs, t0),
-            _ => return,
+        let abs = match self.cmd.take() {
+            Some((abs, _)) => abs,
+            None => return,
         };
+        let exec_observed = self.exec_observed.take();
         if command.is_empty() {
             return;
         }
@@ -287,6 +286,12 @@ impl Recorder {
             Some(code) => crate::ExitStatus::Known(code),
             None => crate::ExitStatus::Unknown,
         };
+        let duration = match (exec_observed, done.observed_at) {
+            (Some(start), Some(end)) if end > start => {
+                crate::Duration::Observed(end.duration_since(start).as_millis() as u64)
+            }
+            _ => crate::Duration::Unknown,
+        };
         let block = Block {
             id: 0,
             session: self.session.clone(),
@@ -295,7 +300,7 @@ impl Recorder {
             exit_status,
             cwd: cwd.to_string(),
             git_branch: branch,
-            duration_ms: t0.elapsed().as_millis() as u64,
+            duration,
         };
         if let crate::ExitStatus::Known(code) = exit_status {
             if code != 0 {

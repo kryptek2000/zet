@@ -1690,7 +1690,7 @@ mod tests {
             exit_status: zet_blocks::ExitStatus::Known(exit_code),
             cwd: "/tmp".to_string(),
             git_branch: "main".to_string(),
-            duration_ms: ms,
+            duration: zet_blocks::Duration::Observed(ms),
         }
     }
 

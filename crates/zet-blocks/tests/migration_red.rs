@@ -58,11 +58,11 @@ fn legacy_exit_status_migration_preserves_zero_and_nonzero() {
     assert!(store
         .replay("s1")
         .unwrap()
-        .contains("[exit 0 (legacy/unverified), 3ms]"));
+        .contains("[exit 0 (legacy/unverified), 3ms (legacy/unverified)]"));
     assert!(store
         .replay("s1")
         .unwrap()
-        .contains("[exit 7 (legacy/unverified), 4ms]"));
+        .contains("[exit 7 (legacy/unverified), 4ms (legacy/unverified)]"));
 
     drop(store);
     let store = Store::open(path.to_str().unwrap()).unwrap();

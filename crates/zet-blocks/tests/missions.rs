@@ -9,7 +9,7 @@ fn sample(session: &str) -> Block {
         exit_status: zet_blocks::ExitStatus::Known(0),
         cwd: "/tmp".to_string(),
         git_branch: String::new(),
-        duration_ms: 3,
+        duration: zet_blocks::Duration::Observed(3),
     }
 }
 
