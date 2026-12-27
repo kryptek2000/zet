@@ -102,6 +102,12 @@ struct Tab {
     engine_error: Option<String>,
     #[cfg(test)]
     test_feed_error_chunk: Option<usize>,
+    #[cfg(test)]
+    test_resize_error: bool,
+    #[cfg(test)]
+    test_resize_reply_write_error: bool,
+    #[cfg(test)]
+    test_frame_error: bool,
     erase: u8,
     recorder: Option<zet_blocks::Recorder>,
     ghost: zet_suggest::Ghost,
@@ -333,6 +339,12 @@ impl Tab {
             engine_error: None,
             #[cfg(test)]
             test_feed_error_chunk: None,
+            #[cfg(test)]
+            test_resize_error: false,
+            #[cfg(test)]
+            test_resize_reply_write_error: false,
+            #[cfg(test)]
+            test_frame_error: false,
             erase,
             recorder,
             ghost,
@@ -1131,6 +1143,22 @@ fn ghostty_scroll_delta(lines: isize) -> isize {
 }
 
 impl App {
+    /// Stop only the PTY associated with a failed terminal-engine operation.
+    /// Keep the tab itself present so its error surface remains visible and
+    /// the rest of the application can continue running.
+    fn stop_tab_engine_session(tab: &mut Tab, message: String, finalize_pending: bool) {
+        tab.engine_error.get_or_insert(message);
+        if let Some(session) = tab.session.as_mut() {
+            session.shutdown();
+        }
+        tab.rx = None;
+        if finalize_pending {
+            if let Some(recorder) = tab.recorder.as_mut() {
+                recorder.finalize_pending_as_unknown(&mut tab.term);
+            }
+        }
+    }
+
     fn pump(&mut self) {
         // Every tab drains PTY bytes + records blocks (a background tab
         // with a full pipe would stall its shell otherwise). Title and
@@ -1232,25 +1260,13 @@ impl App {
         }
         let feed_failed = feed_error.is_some();
         if let Some(err) = feed_error {
-            // Isolate the failure to this tab instead of poisoning the
-            // app-global engine error: other tabs must stay usable.
-            if self.tabs[i].engine_error.is_none() {
-                self.tabs[i].engine_error = Some(err.clone());
-            }
-            // Control/reap this PTY and drop its remaining queued bytes
-            // rather than silently retrying/re-feeding them.
-            if !self.tabs[i].dead {
-                if let Some(session) = self.tabs[i].session.as_mut() {
-                    session.shutdown();
-                }
-                self.tabs[i].dead = true;
-            }
-            died = true;
-            self.tabs[i].rx = None;
+            Self::stop_tab_engine_session(&mut self.tabs[i], err, false);
         }
-        if let Some(s) = &mut self.tabs[i].session {
-            if let Ok(Some(_)) = s.try_exit() {
-                died = true;
+        if self.tabs[i].engine_error.is_none() {
+            if let Some(s) = &mut self.tabs[i].session {
+                if let Ok(Some(_)) = s.try_exit() {
+                    died = true;
+                }
             }
         }
         if died {
@@ -1294,6 +1310,15 @@ impl App {
                 let tab = &mut self.tabs[i];
                 let extraction_start =
                     perf_stage::enabled_timestamp(capture_extraction, std::time::Instant::now);
+                #[cfg(test)]
+                let frame_result = if tab.test_frame_error {
+                    Err(crate::terminal_engine::EngineError::Runtime(
+                        "injected frame extraction failure".to_string(),
+                    ))
+                } else {
+                    tab.engine.frame_rich_snapshot_with_background()
+                };
+                #[cfg(not(test))]
                 let frame_result = tab.engine.frame_rich_snapshot_with_background();
                 let elapsed_us = extraction_start.map(|started| started.elapsed().as_micros());
                 (frame_result, elapsed_us)
@@ -1329,7 +1354,7 @@ impl App {
             #[cfg(not(feature = "ghostty-vt"))]
             let _ = (frame, background, cursor_shape);
             if let Some(err) = frame_error {
-                self.engine_error.get_or_insert(err);
+                Self::stop_tab_engine_session(&mut self.tabs[i], err, true);
             }
         }
         self.agent_observations
@@ -1412,7 +1437,11 @@ impl App {
             Err(e) => eprintln!("zet: ghostty alternate-screen query failed: {e}"),
         }
         #[cfg(feature = "ghostty-vt")]
-        if had_chunks || alt_changed || self.engine_error.is_some() {
+        if had_chunks
+            || alt_changed
+            || self.engine_error.is_some()
+            || self.tabs[i].engine_error.is_some()
+        {
             self.ghostty_search_terminal_mutated(i);
         }
         died
@@ -1818,6 +1847,9 @@ impl App {
         }
         let query = &tab.search.query;
         let ui = &tab.search.ghostty;
+        if tab.engine_error.is_some() {
+            return Some("search: failed".to_string());
+        }
         if let Some(notice) = ui.notice {
             return Some(match notice {
                 GhosttySearchNotice::Failed => "search: failed".to_string(),
@@ -1861,6 +1893,7 @@ impl App {
             || tab.search.query.is_empty()
             || tab.search.ghostty.notice.is_some()
             || self.engine_error.is_some()
+            || tab.engine_error.is_some()
         {
             return None;
         }
@@ -1876,7 +1909,7 @@ impl App {
         vp: zet_gpu::renderer::Viewport,
     ) -> Option<zet_gpu::renderer::ViewportSearchOverlay> {
         let active = self.active;
-        if self.engine_error.is_some() {
+        if self.engine_error.is_some() || self.tabs[active].engine_error.is_some() {
             self.clear_ghostty_search_overlay(active);
             self.tabs[active].search.ghostty.next_turn = None;
             return None;
@@ -1995,7 +2028,7 @@ impl App {
         if !tab.engine.is_ghostty() {
             return;
         }
-        if self.engine_error.is_some() {
+        if self.engine_error.is_some() || self.tabs[self.active].engine_error.is_some() {
             self.clear_ghostty_search_overlay(self.active);
             self.tabs[self.active].search.ghostty.next_turn = None;
             return;
@@ -2098,7 +2131,7 @@ impl App {
                     }
                 }
                 self.refresh_active_ghostty_frame();
-                if self.engine_error.is_some() {
+                if self.engine_error.is_some() || self.tabs[active].engine_error.is_some() {
                     self.ghostty_search_fail_active(&"frame refresh failed");
                     return;
                 }
@@ -2155,6 +2188,7 @@ impl App {
             && !tab.search.query.is_empty()
             && ui.notice.is_none()
             && self.engine_error.is_none()
+            && tab.engine_error.is_none()
         {
             ui.next_turn = Some(add_ghostty_search_interval(now));
         } else {
@@ -2173,6 +2207,8 @@ impl App {
                 || !tab.search.on
                 || tab.search.query.is_empty()
                 || tab.search.ghostty.notice.is_some()
+                || tab.engine_error.is_some()
+                || self.engine_error.is_some()
             {
                 false
             } else {
@@ -2221,7 +2257,7 @@ impl App {
                     self.tabs[active].search.ghostty.next_turn =
                         Some(add_ghostty_search_interval(now));
                     self.refresh_active_ghostty_frame();
-                    if self.engine_error.is_some() {
+                    if self.engine_error.is_some() || self.tabs[active].engine_error.is_some() {
                         self.ghostty_search_fail_active(&"frame refresh failed");
                     }
                     return;
@@ -2230,7 +2266,7 @@ impl App {
                 // Navigation may have scrolled the authoritative viewport;
                 // refresh the frame before extracting viewport spans.
                 self.refresh_active_ghostty_frame();
-                if self.engine_error.is_some() {
+                if self.engine_error.is_some() || self.tabs[active].engine_error.is_some() {
                     self.ghostty_search_fail_active(&"frame refresh failed");
                     return;
                 }
@@ -3401,26 +3437,68 @@ impl App {
         );
         let (cols, rows) = (cols as usize, rows as usize);
         self.welcome.release_placement();
-        let mut engine_error = None;
-        for tab in &mut self.tabs {
+        for i in 0..self.tabs.len() {
+            let tab = &mut self.tabs[i];
+            if tab.engine_error.is_some() {
+                continue;
+            }
             tab.term.resize(cols, rows);
             // The authoritative engine resizes too. A refusal is a runtime
             // failure of that engine, never a silent switch to zet-term.
             let engine_cols = cols.min(u16::MAX as usize) as u16;
             let engine_rows = rows.min(u16::MAX as usize) as u16;
-            if let Err(e) = tab.engine.resize(engine_cols, engine_rows) {
-                engine_error.get_or_insert(e.to_string());
+            #[cfg(test)]
+            let resize_result = if tab.test_resize_error {
+                Err(crate::terminal_engine::EngineError::Runtime(
+                    "injected terminal resize failure".to_string(),
+                ))
+            } else {
+                tab.engine.resize(engine_cols, engine_rows)
+            };
+            #[cfg(not(test))]
+            let resize_result = tab.engine.resize(engine_cols, engine_rows);
+            if let Err(e) = resize_result {
+                let message = e.to_string();
+                Self::stop_tab_engine_session(tab, message, true);
+                continue;
             }
-            if let Some(s) = &tab.session {
-                let _ = s.resize(cols.min(32767) as u16, rows.min(32767) as u16);
+            let pty_resize_result = tab.session.as_ref().map_or(Ok(()), |session| {
+                session.resize(cols.min(32767) as u16, rows.min(32767) as u16)
+            });
+            let reply_result = pty_resize_result
+                .map_err(|e| {
+                    crate::terminal_engine::EngineError::Runtime(format!(
+                        "terminal PTY resize failed: {e}"
+                    ))
+                })
+                .and_then(|()| tab.engine.take_replies())
+                .and_then(|replies| {
+                    if let Some(s) = &mut tab.session {
+                        submit_reply_batch(&replies, |bytes| {
+                            #[cfg(test)]
+                            if tab.test_resize_reply_write_error {
+                                return Err(std::io::Error::other(
+                                    "injected resize reply write failure",
+                                ));
+                            }
+                            s.write_all(bytes)
+                        })
+                        .map_err(|e| {
+                            crate::terminal_engine::EngineError::Runtime(format!(
+                                "terminal resize reply write failed: {e}"
+                            ))
+                        })
+                    } else {
+                        Ok(())
+                    }
+                });
+            if let Err(e) = reply_result {
+                Self::stop_tab_engine_session(tab, e.to_string(), true);
             }
-        }
-        if let Some(err) = engine_error {
-            self.engine_error.get_or_insert(err);
         }
         #[cfg(feature = "ghostty-vt")]
         for index in 0..self.tabs.len() {
-            if self.tabs[index].engine.is_ghostty() {
+            if self.tabs[index].engine.is_ghostty() && self.tabs[index].engine_error.is_none() {
                 self.ghostty_search_terminal_mutated(index);
             }
         }
@@ -7800,7 +7878,7 @@ impl App {
     /// never presented as the successful scroll result.
     #[cfg(feature = "ghostty-vt")]
     fn refresh_active_ghostty_frame(&mut self) {
-        if self.engine_error.is_some() {
+        if self.engine_error.is_some() || self.tabs[self.active].engine_error.is_some() {
             return;
         }
         let (frame, background, cursor_shape, frame_error) = {
@@ -7818,7 +7896,7 @@ impl App {
         self.tabs[self.active].ghostty_cursor_shape =
             cursor_shape.unwrap_or(zet_gpu::renderer::GhosttyCursorShape::Block);
         if let Some(err) = frame_error {
-            self.engine_error.get_or_insert(err);
+            Self::stop_tab_engine_session(&mut self.tabs[self.active], err, true);
         }
     }
 
@@ -9225,6 +9303,9 @@ mod layout_fit_tests {
             finalized: false,
             engine_error: None,
             test_feed_error_chunk: None,
+            test_resize_error: false,
+            test_resize_reply_write_error: false,
+            test_frame_error: false,
             erase: 127,
             recorder: None,
             ghost: zet_suggest::Ghost::new(zet_blocks::Store::open_in_memory().unwrap()),
@@ -9389,6 +9470,280 @@ mod layout_fit_tests {
         app.tabs = tabs;
         app.active = 0;
         app
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn frame_extraction_failure_stops_only_affected_session() {
+        let mut failed = make_test_tab();
+        failed.engine = super::TerminalEngine::init(super::EngineKind::Ghostty).unwrap();
+        failed.session = Some(zet_pty::Session::spawn("sleep", &["30"], 80, 24).unwrap());
+        failed.test_frame_error = true;
+
+        let mut healthy = make_test_tab();
+        healthy.session = Some(zet_pty::Session::spawn("sleep", &["30"], 80, 24).unwrap());
+        let mut app = app_with_tabs(vec![failed, healthy]);
+        app.active = 1;
+
+        let failed_tab_triggers_exit = app.pump_tab(0);
+        let global_error = app.engine_error.is_some();
+        let affected_error = app.tabs[0].engine_error.is_some();
+        let affected_dead = app.tabs[0].dead;
+        let affected_session_stopped = app.tabs[0]
+            .session
+            .as_mut()
+            .unwrap()
+            .try_exit()
+            .unwrap()
+            .is_some();
+        let healthy_error = app.tabs[1].engine_error.is_some();
+        let healthy_running = app.tabs[1]
+            .session
+            .as_mut()
+            .unwrap()
+            .try_exit()
+            .unwrap()
+            .is_none();
+        app.finalize_tab_for_closure(0);
+        app.finalize_tab_for_closure(1);
+
+        assert!(affected_error, "failed tab must surface its frame error");
+        assert!(affected_session_stopped, "failed tab PTY must stop");
+        assert!(!affected_dead, "engine failure is not shell death");
+        assert!(!global_error, "frame failure must not poison the app");
+        assert!(!healthy_error, "healthy tab must remain usable");
+        assert!(healthy_running, "healthy tab PTY must remain running");
+        assert!(
+            !failed_tab_triggers_exit,
+            "failed tab must not trigger application exit"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn explicit_frame_refresh_failure_stops_only_affected_session() {
+        let mut failed = make_test_tab();
+        failed.engine = super::TerminalEngine::init(super::EngineKind::Ghostty).unwrap();
+        failed.session = Some(zet_pty::Session::spawn("sleep", &["30"], 80, 24).unwrap());
+        match &mut failed.engine {
+            super::TerminalEngine::Ghostty(ghostty) => ghostty.fail_next_terminal_background(),
+            _ => unreachable!("test tab engine is Ghostty"),
+        }
+
+        let mut healthy = make_test_tab();
+        healthy.session = Some(zet_pty::Session::spawn("sleep", &["30"], 80, 24).unwrap());
+        let mut app = app_with_tabs(vec![failed, healthy]);
+        app.refresh_active_ghostty_frame();
+
+        let global_error = app.engine_error.is_some();
+        let affected_error = app.tabs[0].engine_error.is_some();
+        let affected_dead = app.tabs[0].dead;
+        let affected_stopped = app.tabs[0]
+            .session
+            .as_mut()
+            .unwrap()
+            .try_exit()
+            .unwrap()
+            .is_some();
+        let healthy_error = app.tabs[1].engine_error.is_some();
+        let healthy_running = app.tabs[1]
+            .session
+            .as_mut()
+            .unwrap()
+            .try_exit()
+            .unwrap()
+            .is_none();
+        app.finalize_tab_for_closure(0);
+        app.finalize_tab_for_closure(1);
+
+        assert!(affected_error, "failed tab must surface its frame error");
+        assert!(affected_stopped, "failed tab PTY must stop");
+        assert!(!affected_dead, "engine failure is not shell death");
+        assert!(
+            !global_error,
+            "explicit frame failure must not poison the app"
+        );
+        assert!(!healthy_error, "healthy tab must remain usable");
+        assert!(healthy_running, "healthy tab PTY must remain running");
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn explicit_frame_failure_cancels_ghostty_search_work() {
+        let (mut app, _tx) = s2c5_ghostty_search_app(80, 24, b"alpha\r\nalpha");
+        app.pump_tab(0);
+        s2c5_enter_and_type(&mut app, "alpha");
+        let deadline = app.tabs[0]
+            .search
+            .ghostty
+            .next_turn
+            .expect("query must schedule its first turn");
+        assert!(app.ghostty_search_deadline().is_some());
+
+        s2c5_with_ghostty(&mut app, |ghostty| ghostty.fail_next_terminal_background());
+        app.refresh_active_ghostty_frame();
+        assert!(app.tabs[0].engine_error.is_some());
+        assert!(
+            app.ghostty_search_deadline().is_none(),
+            "tab-local frame failure must cancel the Ghostty search deadline"
+        );
+
+        let before = s2c5_ffi_counts(&app);
+        app.service_ghostty_search_at(deadline);
+        assert_eq!(
+            s2c5_ffi_counts(&app),
+            before,
+            "failed tab must not run a scheduled Ghostty search turn"
+        );
+        app.ghostty_search_terminal_mutated(0);
+        assert!(app.tabs[0].search.ghostty.next_turn.is_none());
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn explicit_frame_failure_blocks_ghostty_search_navigation() {
+        let (mut app, _tx) = s2c5_ghostty_search_app(80, 24, b"alpha\r\nalpha");
+        app.pump_tab(0);
+        s2c5_enter_and_type(&mut app, "alpha");
+        s2c5_drive_search_to_complete(&mut app);
+        assert!(app.tabs[0]
+            .search
+            .ghostty
+            .progress
+            .is_some_and(|progress| progress.total_matches > 0));
+
+        s2c5_with_ghostty(&mut app, |ghostty| ghostty.fail_next_terminal_background());
+        app.refresh_active_ghostty_frame();
+        assert!(app.tabs[0].engine_error.is_some());
+        let before = s2c5_ffi_counts(&app);
+
+        app.ghostty_search_navigate(1, std::time::Instant::now());
+        assert_eq!(
+            s2c5_ffi_counts(&app),
+            before,
+            "tab-local frame failure must block further Ghostty search navigation"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn app_global_engine_error_blocks_ghostty_search_navigation() {
+        let (mut app, _tx) = s2c5_ghostty_search_app(80, 24, b"alpha\r\nalpha");
+        app.pump_tab(0);
+        s2c5_enter_and_type(&mut app, "alpha");
+        s2c5_drive_search_to_complete(&mut app);
+        assert!(app.tabs[0]
+            .search
+            .ghostty
+            .progress
+            .is_some_and(|progress| progress.total_matches > 0));
+        app.engine_error = Some("injected app-global engine error".to_string());
+        let before = s2c5_ffi_counts(&app);
+
+        app.ghostty_search_navigate(1, std::time::Instant::now());
+        assert_eq!(
+            s2c5_ffi_counts(&app),
+            before,
+            "app-global engine failure must block Ghostty search navigation"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn app_global_engine_error_blocks_explicit_ghostty_frame_refresh() {
+        let (mut app, _tx) = s2c5_ghostty_search_app(80, 24, b"alpha");
+        app.pump_tab(0);
+        s2c5_with_ghostty(&mut app, |ghostty| ghostty.fail_next_terminal_background());
+        app.engine_error = Some("injected app-global engine error".to_string());
+
+        app.refresh_active_ghostty_frame();
+        assert!(
+            app.tabs[0].engine_error.is_none(),
+            "global failure must prevent explicit refresh from touching the tab engine"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn fit_all_resize_reply_failure_isolated_from_other_tabs() {
+        let mut failed = make_test_tab();
+        failed.engine = super::TerminalEngine::init(super::EngineKind::Ghostty).unwrap();
+        failed.session = Some(zet_pty::Session::spawn("sleep", &["30"], 80, 24).unwrap());
+        failed.test_resize_reply_write_error = true;
+        let mut observer = zet_term::Terminal::new(80, 24);
+        failed
+            .engine
+            .feed(
+                &[0x1b, b'[', b'?', b'2', b'0', b'4', b'8', b'h'],
+                &mut observer,
+            )
+            .unwrap();
+
+        let mut healthy = make_test_tab();
+        healthy.session = Some(zet_pty::Session::spawn("sleep", &["30"], 80, 24).unwrap());
+        let mut app = app_with_tabs(vec![failed, healthy]);
+        app.active = 1;
+        app.fit_all();
+
+        let global_error = app.engine_error.is_some();
+        let affected_error = app.tabs[0].engine_error.is_some();
+        let affected_dead = app.tabs[0].dead;
+        let healthy_error = app.tabs[1].engine_error.is_some();
+        let healthy_dead = app.tabs[1].dead;
+        let healthy_running = app.tabs[1]
+            .session
+            .as_mut()
+            .unwrap()
+            .try_exit()
+            .unwrap()
+            .is_none();
+        let failed_tab_triggers_exit = app.pump_tab(0);
+        app.finalize_tab_for_closure(0);
+        app.finalize_tab_for_closure(1);
+        assert!(!global_error, "resize failure must not poison the app");
+        assert!(affected_error);
+        assert!(!affected_dead, "an engine failure is not shell death");
+        assert!(!healthy_error);
+        assert!(!healthy_dead);
+        assert!(healthy_running, "unaffected PTY must remain operational");
+        assert!(
+            !failed_tab_triggers_exit,
+            "failed tab must not trigger app exit"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn fit_all_engine_resize_failure_stops_only_affected_session() {
+        let mut failed = make_test_tab();
+        failed.engine = super::TerminalEngine::init(super::EngineKind::Ghostty).unwrap();
+        failed.session = Some(zet_pty::Session::spawn("sleep", &["30"], 80, 24).unwrap());
+        failed.test_resize_error = true;
+
+        let mut healthy = make_test_tab();
+        healthy.session = Some(zet_pty::Session::spawn("sleep", &["30"], 80, 24).unwrap());
+        let mut app = app_with_tabs(vec![failed, healthy]);
+        app.active = 1;
+        app.fit_all();
+
+        let global_error = app.engine_error.is_some();
+        let affected_error = app.tabs[0].engine_error.is_some();
+        let affected_dead = app.tabs[0].dead;
+        let healthy_error = app.tabs[1].engine_error.is_some();
+        let healthy_running = app.tabs[1]
+            .session
+            .as_mut()
+            .unwrap()
+            .try_exit()
+            .unwrap()
+            .is_none();
+        app.finalize_tab_for_closure(0);
+        app.finalize_tab_for_closure(1);
+        assert!(!global_error, "resize failure must not poison the app");
+        assert!(affected_error);
+        assert!(!affected_dead, "an engine failure is not shell death");
+        assert!(!healthy_error);
+        assert!(healthy_running, "unaffected PTY must remain operational");
     }
 
     #[test]
@@ -9902,6 +10257,52 @@ mod layout_fit_tests {
             assert_eq!(session.size().unwrap(), (82, 21));
             session.shutdown();
         }
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn fit_all_writes_ghostty_resize_reply_to_pty() {
+        use std::io::Read;
+
+        let session =
+            zet_pty::Session::spawn("sh", &["-c", "stty raw -echo; cat"], 80, 24).unwrap();
+        let mut reader = session.clone_reader().unwrap();
+        let mut app = make_test_app(
+            104,
+            24,
+            crate::window::layout::LayoutMode::Workspace.layout(),
+        );
+        app.tabs = vec![make_test_tab()];
+        app.tabs[0].session = Some(session);
+        app.tabs[0].engine = super::TerminalEngine::init(super::EngineKind::Ghostty).unwrap();
+        let mut observer = zet_term::Terminal::new(80, 24);
+        app.tabs[0]
+            .engine
+            .feed(
+                &[0x1b, b'[', b'?', b'2', b'0', b'4', b'8', b'h'],
+                &mut observer,
+            )
+            .unwrap();
+
+        app.fit_all();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = [0u8; 128];
+            let result = reader.read(&mut bytes).map(|n| bytes[..n].to_vec());
+            let _ = tx.send(result);
+        });
+        let received = rx.recv_timeout(std::time::Duration::from_millis(250));
+        if let Some(session) = &mut app.tabs[0].session {
+            session.shutdown();
+        }
+        let reply = received
+            .expect("resize reply should reach the PTY child")
+            .unwrap();
+        assert!(
+            reply.starts_with(&[0x1b, b'[', b'4', b'8', b';', b'2', b'1', b';', b'8', b'2', b';']),
+            "reply={reply:?}"
+        );
     }
 
     #[test]
@@ -14233,7 +14634,7 @@ mod layout_fit_tests {
 
         s2c5_with_ghostty(&mut app, |ghostty| ghostty.fail_next_terminal_background());
         app.pump_tab(0);
-        assert!(app.engine_error.is_some());
+        assert!(app.tabs[0].engine_error.is_some());
         assert!(app.tabs[0].ghostty_frame.is_none());
         assert!(app.tabs[0].ghostty_background.is_none());
     }
@@ -14288,7 +14689,7 @@ mod layout_fit_tests {
 
         s2c5_with_ghostty(&mut app, |ghostty| ghostty.fail_next_terminal_background());
         app.pump_tab(0);
-        assert!(app.engine_error.is_some());
+        assert!(app.tabs[0].engine_error.is_some());
         assert!(app.tabs[0].ghostty_frame.is_none());
         assert_eq!(
             app.tabs[0].ghostty_cursor_shape,
@@ -14307,7 +14708,7 @@ mod layout_fit_tests {
             ghostty.fail_next_rich_grapheme_out_of_space();
         });
         app.pump_tab(0);
-        let err = app.engine_error.as_ref().expect("grapheme failure");
+        let err = app.tabs[0].engine_error.as_ref().expect("grapheme failure");
         assert!(err.contains("graphemes_buf"), "{err}");
         assert!(err.contains("65 elements"), "{err}");
         assert!(app.tabs[0].ghostty_frame.is_none());
@@ -14347,7 +14748,7 @@ mod layout_fit_tests {
             });
             app.pump_tab(0);
 
-            let err = app
+            let err = app.tabs[0]
                 .engine_error
                 .as_ref()
                 .unwrap_or_else(|| panic!("{seam}: resolved color failure must fail closed"));
@@ -16124,6 +16525,9 @@ mod p2b_signature_tests {
             finalized: false,
             engine_error: None,
             test_feed_error_chunk: None,
+            test_resize_error: false,
+            test_resize_reply_write_error: false,
+            test_frame_error: false,
             erase: 127,
             recorder: None,
             ghost: zet_suggest::Ghost::new(zet_blocks::Store::open_in_memory().unwrap()),
@@ -16336,6 +16740,9 @@ mod p4a3_r3_acceptance {
             finalized: false,
             engine_error: None,
             test_feed_error_chunk: None,
+            test_resize_error: false,
+            test_resize_reply_write_error: false,
+            test_frame_error: false,
             erase: 127,
             recorder: None,
             ghost: zet_suggest::Ghost::new(Store::open_in_memory().unwrap()),
@@ -17699,6 +18106,9 @@ mod p3b3_startup_reported_prompt_red {
             finalized: false,
             engine_error: None,
             test_feed_error_chunk: None,
+            test_resize_error: false,
+            test_resize_reply_write_error: false,
+            test_frame_error: false,
             erase: 127,
             recorder: None,
             ghost: zet_suggest::Ghost::new(zet_blocks::Store::open_in_memory().unwrap()),
