@@ -127,7 +127,7 @@ pub fn gather(blocks: &[Block], cwd: &str, git: Option<GitState>, budget: usize)
     // Reserve a line each for cwd/git; the rest goes to entries.
     let mut spent = cwd.len() + 64;
     for b in blocks.iter().rev().take(MAX_ENTRIES) {
-        let command = scrub(&b.command);
+        let command = format!("{} $ {}", b.command_provenance.label(), scrub(&b.command));
         let output = truncate_chars(&scrub(&b.output), PER_OUTPUT_CAP);
         let branch_tag = scrub(&b.git_branch.tag());
         let cost = command.len() + output.len() + branch_tag.len() + 32;
@@ -166,7 +166,7 @@ impl Context {
         }
         for e in &self.entries {
             out.push_str(&format!(
-                "$ {} (exit {}){}\n",
+                "{} (exit {}){}\n",
                 e.command, e.exit_code, e.branch_tag
             ));
             let trimmed = e.output.trim_end();

@@ -330,6 +330,7 @@ impl Recorder {
             _ => crate::Duration::Unknown,
         };
         let block = Block {
+            command_provenance: crate::CommandProvenance::Reconstructed,
             id: 0,
             session: self.session.clone(),
             command,
@@ -349,7 +350,10 @@ impl Recorder {
                 ));
             }
         }
-        match self.store.append(&block) {
+        match self
+            .store
+            .insert_block(&block, crate::CommandProvenance::Reconstructed)
+        {
             Ok(id) => {
                 if self.recorded_events.len() >= self.recorded_capacity {
                     self.recorded_events.pop_front();

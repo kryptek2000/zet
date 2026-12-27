@@ -19,7 +19,7 @@ A developer runs real commands in ZET, opens the Inspector, and sees the recent 
 - `zet-blocks::Block` persists:
   - `id`
   - `session`
-  - `command`
+  - `command` and required `command_provenance: zet_blocks::CommandProvenance`
   - `output`
   - `exit_code`
   - `cwd`
@@ -68,6 +68,23 @@ Real flow today:
 
 Important limitations:
 
+- Recorder explicitly sets `Block.command_provenance` to `Reconstructed`.
+  It reconstructs input from bounded terminal grid rows and marker snapshots.
+  Echo, editing, wrapping and eviction can change or omit text. This is neither
+  a keystroke transcript nor the shell-expanded command. Public `Store::append` always
+  persists `Unknown`, even for copies of recorded blocks. Only the recorder
+  supplies `Reconstructed` to the private insert path.
+- Store reads scrub command, output, cwd and branch text, including legacy
+  rows, without rewriting stored text or changing block IDs or session keys.
+  Output previews remain bounded.
+- SQLite `command_status` defaults to `unknown` for existing rows and older
+  writers. Only `reconstructed` establishes reconstruction. The command labels
+  `[command reconstructed]` and `[command unknown]` shorten to `[cmd:grid]`
+  and `[cmd:?]` in narrow views. Both `zet::window::panels::CommandRow`
+  and `AgentRecordedEvidence` carry the same required `command_provenance`
+  field.
+  The labels are independent of exit, directory,
+  branch and user-created mission links. Scrubbing remains best-effort.
 - `finish()` reconstructs output from the bounded terminal grid/scrollback, not a lossless streaming capture.
 - `duration_ms` is measured from the Exec marker to the Done marker.
 - `Block.cwd` and the CWD in `Recorder::drain_failed()` use `zet_blocks::Cwd`.

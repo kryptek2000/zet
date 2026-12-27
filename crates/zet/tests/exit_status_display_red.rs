@@ -11,6 +11,7 @@ fn all_exit_variants_classify_neutrally_except_known_nonzero() {
             exit_status: status,
             duration: "1ms".to_string(),
             cwd: "/tmp".to_string(),
+            command_provenance: zet_blocks::CommandProvenance::Unknown,
             git_branch: zet_blocks::GitBranch::Unknown,
             provenance: Provenance::Observed,
         }
@@ -74,6 +75,7 @@ fn unknown_and_legacy_exits_are_not_timeline_failures() {
             exit_status: status,
             duration: "1ms".to_string(),
             cwd: "/tmp".to_string(),
+            command_provenance: zet_blocks::CommandProvenance::Unknown,
             git_branch: zet_blocks::GitBranch::Unknown,
             provenance: Provenance::Observed,
         }

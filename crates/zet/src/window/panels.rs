@@ -137,17 +137,40 @@ pub struct CommandRow {
     pub exit_status: zet_blocks::ExitStatus,
     pub duration: String,
     pub cwd: String,
+    pub command_provenance: zet_blocks::CommandProvenance,
     pub git_branch: zet_blocks::GitBranch,
     pub provenance: Provenance,
 }
 
+/// Leave room for command text even in compact evidence rows.
+pub(super) fn labeled_command(
+    provenance: zet_blocks::CommandProvenance,
+    command: &str,
+    cells: usize,
+) -> String {
+    let label = provenance.label();
+    let prefix = if cells >= label.len() + 9 {
+        label
+    } else {
+        match provenance {
+            zet_blocks::CommandProvenance::Reconstructed => "[cmd:grid]",
+            zet_blocks::CommandProvenance::Unknown => "[cmd:?]",
+        }
+    };
+    truncate_to_cells(&format!("{prefix} {}", single_line(command)), cells)
+}
+
 impl CommandRow {
+    pub fn labeled_command(&self, cells: usize) -> String {
+        labeled_command(self.command_provenance, &self.command, cells)
+    }
+
     pub fn summary(&self, cells: usize) -> String {
-        let command = single_line(&self.command);
+        let command = self.labeled_command(cells);
         if text_cells(&command) >= cells
             || matches!(self.git_branch, zet_blocks::GitBranch::Unknown)
         {
-            return truncate_to_cells(&command, cells);
+            return command;
         }
         let tag = self.git_branch.tag();
         if text_cells(&command) + text_cells(&tag) <= cells {
@@ -981,6 +1004,7 @@ mod inspector_layout_tests {
             },
             duration: duration.to_string(),
             cwd: "/tmp".to_string(),
+            command_provenance: zet_blocks::CommandProvenance::Unknown,
             git_branch: zet_blocks::GitBranch::Unknown,
             provenance: Provenance::Observed,
         }
@@ -1136,11 +1160,19 @@ mod inspector_layout_tests {
     fn compact_rows_only_show_complete_branch_tags() {
         let mut row = command(1, "s", "ls", "0", "7ms");
         row.git_branch = zet_blocks::GitBranch::QueriedAtPump("topic".into());
-        assert_eq!(row.summary(12), "ls");
-        assert_eq!(row.summary(80), "ls [branch Git query at pump: topic]");
+        assert_eq!(row.summary(12), "[cmd:?] ls");
+        assert_eq!(
+            row.summary(80),
+            "[command unknown] ls [branch Git query at pump: topic]"
+        );
+        row.command_provenance = zet_blocks::CommandProvenance::Reconstructed;
+        assert_eq!(row.summary(16), "[cmd:grid] ls");
         row.git_branch = zet_blocks::GitBranch::Legacy("old".into());
         let rows = timeline_display_rows(&[row], 24, false, 100);
-        assert_eq!(rows[0].command_text, "ls [branch legacy/unverified: old]");
+        assert_eq!(
+            rows[0].command_text,
+            "[command reconstructed] ls [branch legacy/unverified: old]"
+        );
     }
 
     #[test]
@@ -1171,7 +1203,10 @@ mod inspector_layout_tests {
         );
         assert_eq!(rows[0].index_label, "01");
         assert_eq!(rows[0].session_badge, "S1");
-        assert_eq!(rows[0].command_text, sample);
+        assert_eq!(
+            rows[0].command_text,
+            layout.command_text(&format!("[cmd:?] {sample}"))
+        );
         assert_eq!(rows[0].status_text, None);
         assert!(rows[0].command_col >= 8);
     }
@@ -1875,10 +1910,7 @@ pub fn timeline_display_rows(
                     .get(position)
                     .cloned()
                     .unwrap_or_else(|| "S?".to_string()),
-                command_text: match command.git_branch {
-                    zet_blocks::GitBranch::Unknown => row_layout.command_text(&command.command),
-                    _ => command.summary(row_layout.command_budget),
-                },
+                command_text: command.summary(row_layout.command_budget),
                 command_col: row_layout.command_col,
                 status_text,
                 status_col: row_layout.status_col,
@@ -2350,6 +2382,7 @@ pub struct AgentRecordedEvidence {
     pub exit: String,
     pub duration: String,
     pub cwd: String,
+    pub command_provenance: zet_blocks::CommandProvenance,
     pub git_branch: zet_blocks::GitBranch,
     pub output: Option<String>,
     pub output_truncated: bool,
@@ -2513,7 +2546,7 @@ pub fn agent_evidence_layout(
                 (
                     metadata_start,
                     AgentEvidenceRowKind::Command,
-                    format!("COMMAND: {}", ev.command),
+                    labeled_command(ev.command_provenance, &ev.command, width),
                 ),
                 (
                     metadata_start + 1,
@@ -3201,6 +3234,7 @@ mod p4a3_panels_tests {
                 output: "ok".to_string(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                command_provenance: zet_blocks::CommandProvenance::Unknown,
                 git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(5),
             })

@@ -484,8 +484,13 @@ fn blocks(argv: &[&str]) {
             format!("[{}] ", b.git_branch)
         };
         println!(
-            "#{} [exit {}] ({}) {}{}",
-            b.id, b.exit_status, b.session, branch, b.command
+            "#{} [exit {}] ({}) {}{} {}",
+            b.id,
+            b.exit_status,
+            b.session,
+            branch,
+            b.command_provenance.label(),
+            b.command
         );
         for line in b.output.lines() {
             println!("  {line}");
@@ -693,7 +698,8 @@ fn mission(argv: &[&str]) {
                             };
                             if let Some(b) = block {
                                 println!(
-                                    "    {} [exit {}]{}",
+                                    "    {} {} [exit {}]{}",
+                                    b.command_provenance.label(),
                                     b.command,
                                     b.exit_status,
                                     b.git_branch.tag()
@@ -943,8 +949,7 @@ fn replay(argv: &[&str]) {
     }
 }
 
-/// The transcript for `session`, byte-identical to what the blocks were
-/// recorded as (`$ cmd`, output, `[exit N, Nms]` per block). An unknown
+/// The scrubbed transcript for `session` with command source labels. An unknown
 /// session is an error: a silent empty transcript reads like "this
 /// session did nothing", which is a different claim and a wrong one.
 fn replay_cmd(db: Option<&str>, session: &str) -> Result<String, String> {
@@ -1636,8 +1641,10 @@ fn journal(argv: &[&str]) {
             } else {
                 "not run".to_string()
             };
-            println!("#{} [{:?} {}] {}", start + k, e.tier, verdict, e.command);
-            let shown: String = e.output.chars().take(800).collect();
+            let command = zet_blocks::scrub_secrets(&e.command);
+            println!("#{} [{:?} {}] {}", start + k, e.tier, verdict, command);
+            let scrubbed_output = zet_blocks::scrub_secrets(&e.output);
+            let shown: String = scrubbed_output.chars().take(800).collect();
             for line in shown.lines() {
                 println!("  {line}");
             }
@@ -1655,9 +1662,10 @@ fn journal(argv: &[&str]) {
                 println!("recent commands:");
                 for b in &list {
                     println!(
-                        "#{} [exit {}] {}{}",
+                        "#{} [exit {}] {} {}{}",
                         b.id,
                         b.exit_status,
+                        b.command_provenance.label(),
                         b.command,
                         b.git_branch.tag()
                     );
@@ -1698,6 +1706,7 @@ mod tests {
             output: output.to_string(),
             exit_status: zet_blocks::ExitStatus::Known(exit_code),
             cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            command_provenance: zet_blocks::CommandProvenance::Unknown,
             git_branch: zet_blocks::GitBranch::Legacy("main".to_string()),
             duration: zet_blocks::Duration::Observed(ms),
         }
@@ -1723,9 +1732,9 @@ mod tests {
         let out = replay_cmd(Some(path.to_str().unwrap()), "s1").unwrap();
         assert_eq!(
             out,
-            "$ echo alpha\nalpha\n[exit 0, 3ms]\n\
-             $ boom\nkaboom\n[exit 1, 12ms]\n\
-             $ printf hi\nhi\n[exit 0, 1ms]\n"
+            "[command unknown] $ echo alpha\nalpha\n[exit 0, 3ms]\n\
+             [command unknown] $ boom\nkaboom\n[exit 1, 12ms]\n\
+             [command unknown] $ printf hi\nhi\n[exit 0, 1ms]\n"
         );
         std::fs::remove_file(&path).unwrap();
     }

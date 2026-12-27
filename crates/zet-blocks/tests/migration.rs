@@ -48,6 +48,7 @@ fn block(session: &str, branch: &str) -> Block {
         output: "hi\n".to_string(),
         exit_status: zet_blocks::ExitStatus::Known(0),
         cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+        command_provenance: zet_blocks::CommandProvenance::Unknown,
         git_branch: zet_blocks::GitBranch::Legacy(branch.to_string()),
         duration: zet_blocks::Duration::Observed(3),
     }
@@ -104,7 +105,7 @@ fn old_database_migrates_on_open_and_keeps_its_rows() {
     // And the replayed transcript is untouched by the migration.
     assert_eq!(
         store.replay("old").unwrap(),
-        "$ echo legacy\nlegacy\n[exit 0 (legacy/unverified), 7ms (legacy/unverified)]\n"
+        "[command unknown] $ echo legacy\nlegacy\n[exit 0 (legacy/unverified), 7ms (legacy/unverified)]\n"
     );
     drop(store);
 
@@ -359,4 +360,49 @@ fn queried_branch_is_scrubbed_before_storage_and_requires_pump_context() {
     assert_eq!(store.get(id).unwrap().git_branch, GitBranch::Unknown);
     db.execute("UPDATE blocks SET cwd_status='process_at_pump', git_branch_status='unexpected' WHERE id=?1", [id]).unwrap();
     assert_eq!(store.get(id).unwrap().git_branch, GitBranch::Unknown);
+}
+
+#[test]
+fn command_only_upgrade_preserves_links_and_defaults_old_writers() {
+    let path = temp_db("command-only");
+    let open = || {
+        Store::open_with_busy_timeout(path.to_str().unwrap(), std::time::Duration::from_millis(50))
+            .unwrap()
+    };
+    let store = open();
+    let id = store.append(&block("s", "topic")).unwrap();
+    let mission = store.create_mission("Review", "").unwrap();
+    store.link_command(mission, id, "s", "user").unwrap();
+    drop(store);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("ALTER TABLE blocks DROP COLUMN command_status")
+        .unwrap();
+    drop(open());
+    db.execute_batch("INSERT INTO blocks(session,command) VALUES ('s','pwd')")
+        .unwrap();
+    // Latest schema must open without acquiring a second writer lock.
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let store = open();
+    let links = store.mission_commands(mission).unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].block_id, id);
+    assert!(links[0].available);
+    assert_eq!(links[0].provenance, "user");
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM blocks WHERE command_status='unknown'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        2
+    );
+    db.execute_batch("ROLLBACK").unwrap();
+    db.execute_batch("UPDATE blocks SET command_status='unexpected'")
+        .unwrap();
+    assert!(store
+        .timeline(2)
+        .unwrap()
+        .iter()
+        .all(|b| b.command_provenance == zet_blocks::CommandProvenance::Unknown));
 }

@@ -12,6 +12,7 @@ fn sample(session: &str) -> Block {
         output: "hi\n".to_string(),
         exit_status: zet_blocks::ExitStatus::Known(0),
         cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+        command_provenance: zet_blocks::CommandProvenance::Unknown,
         git_branch: zet_blocks::GitBranch::Unknown,
         duration: zet_blocks::Duration::Observed(3),
     }
@@ -81,7 +82,7 @@ fn replay_renders_ordered_transcript() {
 
     assert_eq!(
         store.replay("s1").unwrap(),
-        "$ echo hi\nhi\n[exit 0, 3ms]\n$ boom\nkaboom\n[exit 1, 12ms]\n"
+        "[command unknown] $ echo hi\nhi\n[exit 0, 3ms]\n[command unknown] $ boom\nkaboom\n[exit 1, 12ms]\n"
     );
     assert_eq!(store.replay("empty").unwrap(), "");
 }
@@ -96,7 +97,7 @@ fn replay_separates_marker_from_unterminated_output() {
 
     assert_eq!(
         store.replay("s1").unwrap(),
-        "$ printf hi\nhi\n[exit 0, 3ms]\n"
+        "[command unknown] $ printf hi\nhi\n[exit 0, 3ms]\n"
     );
 }
 
@@ -125,6 +126,7 @@ fn record_live_command_as_block() {
             output: String::from_utf8_lossy(&out).into_owned(),
             exit_status: zet_blocks::ExitStatus::Known(code as i32),
             cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            command_provenance: zet_blocks::CommandProvenance::Unknown,
             git_branch: zet_blocks::GitBranch::Unknown,
             duration: zet_blocks::Duration::Observed(0),
         })
@@ -147,6 +149,7 @@ fn append_scrubs_key_material() {
             output: raw_out.to_string(),
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            command_provenance: zet_blocks::CommandProvenance::Unknown,
             git_branch: zet_blocks::GitBranch::Unknown,
             duration: zet_blocks::Duration::Observed(0),
         })
@@ -182,6 +185,7 @@ fn append_scrubs_key_material() {
             output: "ok".to_string(),
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            command_provenance: zet_blocks::CommandProvenance::Unknown,
             git_branch: zet_blocks::GitBranch::Unknown,
             duration: zet_blocks::Duration::Observed(0),
         })
@@ -202,6 +206,7 @@ fn count_and_recent_commands_are_session_scoped() {
                 output: "secret output".to_string(),
                 exit_status: zet_blocks::ExitStatus::Known(0),
                 cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                command_provenance: zet_blocks::CommandProvenance::Unknown,
                 git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(3),
             })
@@ -231,6 +236,7 @@ fn recent_commands_selects_newest_eight_in_display_order() {
                 output: "output".to_string(),
                 exit_status: zet_blocks::ExitStatus::Known(i),
                 cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                command_provenance: zet_blocks::CommandProvenance::Unknown,
                 git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(i as u64),
             })
@@ -301,12 +307,26 @@ fn legacy_raw_cwd_survives_read() {
         )
         .unwrap();
     }
+    let before_conn = rusqlite::Connection::open(&path).unwrap();
+    let original_cwd: String = before_conn
+        .query_row("SELECT cwd FROM blocks WHERE id = 1", [], |row| row.get(0))
+        .unwrap();
+    drop(before_conn);
     let store = Store::open(path.to_str().unwrap()).unwrap();
     let got = store.list("s1").unwrap();
     assert_eq!(got.len(), 1);
-    // Legacy rows are returned as-is; UI layer is responsible for scrubbing.
-    assert!(matches!(&got[0].cwd, zet_blocks::Cwd::Legacy(path) if path.contains("sk-")));
+    // Legacy storage is preserved, but public reads must return scrubbed data.
+    assert!(matches!(&got[0].cwd, zet_blocks::Cwd::Legacy(path) if !path.contains("sk-")));
     assert_eq!(got[0].cwd.to_string(), "legacy/unverified: /tmp/[REDACTED]");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let raw_cwd: String = conn
+        .query_row("SELECT cwd FROM blocks WHERE id = ?1", [got[0].id], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(raw_cwd, original_cwd);
+    assert!(raw_cwd.contains("sk-"));
+    assert!(raw_cwd.starts_with("/tmp/"));
     let _ = std::fs::remove_file(&path);
 }
 
@@ -322,6 +342,7 @@ fn output_preview_is_session_scoped_and_bounded() {
             output: long.clone(),
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            command_provenance: zet_blocks::CommandProvenance::Unknown,
             git_branch: zet_blocks::GitBranch::Unknown,
             duration: zet_blocks::Duration::Observed(1),
         })
@@ -337,6 +358,7 @@ fn output_preview_is_session_scoped_and_bounded() {
             output: "other output".to_string(),
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            command_provenance: zet_blocks::CommandProvenance::Unknown,
             git_branch: zet_blocks::GitBranch::Unknown,
             duration: zet_blocks::Duration::Observed(1),
         })
@@ -365,6 +387,7 @@ fn silent_false_and_true_commands_are_valid_empty_previews() {
             output: String::new(),
             exit_status: zet_blocks::ExitStatus::Known(1),
             cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            command_provenance: zet_blocks::CommandProvenance::Unknown,
             git_branch: zet_blocks::GitBranch::Unknown,
             duration: zet_blocks::Duration::Observed(1),
         })
@@ -377,6 +400,7 @@ fn silent_false_and_true_commands_are_valid_empty_previews() {
             output: String::new(),
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            command_provenance: zet_blocks::CommandProvenance::Unknown,
             git_branch: zet_blocks::GitBranch::Unknown,
             duration: zet_blocks::Duration::Observed(1),
         })
@@ -401,6 +425,7 @@ fn failed_command_with_output_remains_a_bounded_preview() {
             output: "error: observed failure\n".to_string(),
             exit_status: zet_blocks::ExitStatus::Known(1),
             cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            command_provenance: zet_blocks::CommandProvenance::Unknown,
             git_branch: zet_blocks::GitBranch::Unknown,
             duration: zet_blocks::Duration::Observed(4),
         })
@@ -459,6 +484,7 @@ fn output_preview_preserves_unicode_and_scrubs_legacy_rows() {
             output: "a😀b\nc\0d".to_string(),
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            command_provenance: zet_blocks::CommandProvenance::Unknown,
             git_branch: zet_blocks::GitBranch::Unknown,
             duration: zet_blocks::Duration::Observed(1),
         })
@@ -488,6 +514,7 @@ fn output_preview_handles_multimegabyte_output() {
             output: big,
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            command_provenance: zet_blocks::CommandProvenance::Unknown,
             git_branch: zet_blocks::GitBranch::Unknown,
             duration: zet_blocks::Duration::Observed(1),
         })
@@ -508,6 +535,7 @@ fn output_preview_handles_oversized_budget() {
             output: "hi".to_string(),
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            command_provenance: zet_blocks::CommandProvenance::Unknown,
             git_branch: zet_blocks::GitBranch::Unknown,
             duration: zet_blocks::Duration::Observed(1),
         })
@@ -534,6 +562,7 @@ fn output_preview_scrubs_secret_crossing_boundary() {
             output,
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            command_provenance: zet_blocks::CommandProvenance::Unknown,
             git_branch: zet_blocks::GitBranch::Unknown,
             duration: zet_blocks::Duration::Observed(1),
         })
@@ -599,6 +628,7 @@ fn output_preview_handles_embedded_nul() {
             output: "a\0b\nc".to_string(),
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            command_provenance: zet_blocks::CommandProvenance::Unknown,
             git_branch: zet_blocks::GitBranch::Unknown,
             duration: zet_blocks::Duration::Observed(1),
         })
@@ -620,6 +650,7 @@ fn output_preview_preserves_embedded_nul_content() {
             output: "a\0b\nc".to_string(),
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            command_provenance: zet_blocks::CommandProvenance::Unknown,
             git_branch: zet_blocks::GitBranch::Unknown,
             duration: zet_blocks::Duration::Observed(1),
         })
@@ -640,6 +671,7 @@ fn output_preview_truncates_embedded_nul_content() {
             output: "a\0bcdefghijklmnop".to_string(),
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            command_provenance: zet_blocks::CommandProvenance::Unknown,
             git_branch: zet_blocks::GitBranch::Unknown,
             duration: zet_blocks::Duration::Observed(1),
         })
@@ -660,6 +692,7 @@ fn output_preview_unicode_boundary_remains_valid() {
             output: "😀😀😀".to_string(),
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            command_provenance: zet_blocks::CommandProvenance::Unknown,
             git_branch: zet_blocks::GitBranch::Unknown,
             duration: zet_blocks::Duration::Observed(1),
         })

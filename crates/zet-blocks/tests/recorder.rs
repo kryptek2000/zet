@@ -477,3 +477,32 @@ fn cwd_provenance_stray_done_also_invalidates_sample_and_branch() {
         zet_blocks::GitBranch::Unknown
     );
 }
+
+#[test]
+fn reconstructed_command_survives_metadata_and_detail_reads() {
+    let (mut term, mut rec) = recorder();
+    feed_pump(
+        &mut term,
+        &mut rec,
+        b"$ \x1b]133;B\x07echo $HOME\r\n\x1b]133;C\x07\x1b]133;D;0\x07",
+    );
+    let store = rec.store();
+    for block in [
+        rec.blocks().unwrap().remove(0),
+        rec.recent_commands(1).unwrap().remove(0),
+        store.timeline(1).unwrap().remove(0),
+        store.recent(1).unwrap().remove(0),
+        store.get(1).unwrap(),
+        store.mission_command_block(1, "s1").unwrap().unwrap(),
+    ] {
+        assert_eq!(
+            block.command_provenance,
+            zet_blocks::CommandProvenance::Reconstructed
+        );
+        assert_eq!(block.command, "echo $HOME");
+    }
+    assert!(store
+        .replay("s1")
+        .unwrap()
+        .starts_with("[command reconstructed] $ echo $HOME"));
+}

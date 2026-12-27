@@ -60,6 +60,7 @@ fn blocks_lists_seeded_db() {
                 output: format!("out{i}"),
                 exit_status: zet_blocks::ExitStatus::Known(i as i32),
                 cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                command_provenance: zet_blocks::CommandProvenance::Unknown,
                 git_branch: zet_blocks::GitBranch::Unknown,
                 duration: zet_blocks::Duration::Observed(1),
             })
@@ -98,6 +99,7 @@ fn blocks_show_the_branch_when_one_was_recorded() {
             output: "ok".to_string(),
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            command_provenance: zet_blocks::CommandProvenance::Unknown,
             git_branch: zet_blocks::GitBranch::Legacy("feat/mcp".to_string()),
             duration: zet_blocks::Duration::Observed(1),
         })
@@ -109,7 +111,7 @@ fn blocks_show_the_branch_when_one_was_recorded() {
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
-        text.contains("(s) [legacy/unverified: feat/mcp] git commit"),
+        text.contains("(s) [legacy/unverified: feat/mcp] [command unknown] git commit"),
         "{text}"
     );
 
@@ -121,6 +123,7 @@ fn blocks_show_the_branch_when_one_was_recorded() {
             output: String::new(),
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            command_provenance: zet_blocks::CommandProvenance::Unknown,
             git_branch: zet_blocks::GitBranch::Unknown,
             duration: zet_blocks::Duration::Observed(1),
         })
@@ -130,7 +133,7 @@ fn blocks_show_the_branch_when_one_was_recorded() {
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("(s) ls /tmp"), "{text}");
+    assert!(text.contains("(s) [command unknown] ls /tmp"), "{text}");
     assert!(!text.contains("[]"), "{text}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -156,6 +159,7 @@ fn replay_prints_the_transcript_and_fails_loudly_for_an_unknown_session() {
             output: "alpha\n".to_string(),
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            command_provenance: zet_blocks::CommandProvenance::Unknown,
             git_branch: zet_blocks::GitBranch::Unknown,
             duration: zet_blocks::Duration::Observed(3),
         })
@@ -169,7 +173,7 @@ fn replay_prints_the_transcript_and_fails_loudly_for_an_unknown_session() {
     assert!(out.status.success(), "{:?}", out.status);
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "$ echo alpha\nalpha\n[exit 0, 3ms]\n"
+        "[command unknown] $ echo alpha\nalpha\n[exit 0, 3ms]\n"
     );
 
     // Unknown session: exit 1 with a message, never silent empty stdout.
@@ -218,6 +222,7 @@ fn zet_session_env_names_the_session() {
             output: "nine\n".to_string(),
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            command_provenance: zet_blocks::CommandProvenance::Unknown,
             git_branch: zet_blocks::GitBranch::Unknown,
             duration: zet_blocks::Duration::Observed(7),
         })
@@ -231,6 +236,7 @@ fn zet_session_env_names_the_session() {
             output: "other\n".to_string(),
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            command_provenance: zet_blocks::CommandProvenance::Unknown,
             git_branch: zet_blocks::GitBranch::Unknown,
             duration: zet_blocks::Duration::Observed(1),
         })
@@ -259,7 +265,7 @@ fn zet_session_env_names_the_session() {
     assert!(out.status.success(), "{:?}", out.status);
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "$ echo nine\nnine\n[exit 0, 7ms]\n"
+        "[command unknown] $ echo nine\nnine\n[exit 0, 7ms]\n"
     );
 }
 
@@ -406,6 +412,7 @@ fn seed_block(home: &std::path::Path, cmd: &str) {
             output: "out".to_string(),
             exit_status: zet_blocks::ExitStatus::Known(0),
             cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            command_provenance: zet_blocks::CommandProvenance::Unknown,
             git_branch: zet_blocks::GitBranch::Unknown,
             duration: zet_blocks::Duration::Observed(1),
         })
@@ -427,6 +434,80 @@ fn seed_turn(home: &std::path::Path) {
         }],
     )
     .unwrap();
+}
+
+#[test]
+fn journal_scrubs_agent_command_and_output_for_display() {
+    let home = temp_home("journal_scrub");
+    let token = format!("ghp_{}", "a".repeat(24));
+    let command = format!("echo {token} ordinary-command");
+    let output = format!("ordinary-output {token}");
+    zet_agent::append_journal(
+        &home.join(".zet").join("journal.jsonl"),
+        &[zet_agent::JournalEntry {
+            command: command.clone(),
+            tier: zet_policy::Tier::T1,
+            approval: zet_policy::Approval::Ask,
+            approved: true,
+            executed: true,
+            exit_code: Some(0),
+            output: output.clone(),
+            checkpoint: None,
+        }],
+    )
+    .unwrap();
+
+    let out = zet().env("HOME", &home).args(["journal"]).output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !text.contains(&token),
+        "journal leaked credential-shaped text"
+    );
+    assert!(
+        text.contains("[REDACTED]"),
+        "journal omitted redaction marker"
+    );
+    assert!(
+        text.contains("ordinary-command"),
+        "journal lost safe command text"
+    );
+    assert!(
+        text.contains("ordinary-output"),
+        "journal lost safe output text"
+    );
+
+    let entries = zet_agent::read_journal(&home.join(".zet").join("journal.jsonl")).unwrap();
+    assert_eq!(entries[0].command, command);
+    assert_eq!(entries[0].output, output);
+}
+
+#[test]
+fn journal_preserves_agent_output_excerpt_limit() {
+    let home = temp_home("journal_limit");
+    let output = "x".repeat(801);
+    zet_agent::append_journal(
+        &home.join(".zet").join("journal.jsonl"),
+        &[zet_agent::JournalEntry {
+            command: "echo bounded".to_string(),
+            tier: zet_policy::Tier::T1,
+            approval: zet_policy::Approval::Ask,
+            approved: true,
+            executed: true,
+            exit_code: Some(0),
+            output,
+            checkpoint: None,
+        }],
+    )
+    .unwrap();
+
+    let out = zet().env("HOME", &home).args(["journal"]).output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("… (801 chars total)"),
+        "journal lost output bound"
+    );
 }
 
 #[test]

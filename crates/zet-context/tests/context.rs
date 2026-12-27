@@ -9,6 +9,7 @@ fn block(cmd: &str, output: &str, exit_code: i32) -> Block {
         output: output.to_string(),
         exit_status: zet_blocks::ExitStatus::Known(exit_code),
         cwd: zet_blocks::Cwd::Legacy("/home/bandit/zet".to_string()),
+        command_provenance: zet_blocks::CommandProvenance::Unknown,
         git_branch: zet_blocks::GitBranch::Unknown,
         duration: zet_blocks::Duration::Observed(1),
     }
@@ -140,11 +141,14 @@ fn git_state_reads_branch_and_dirt() {
 #[test]
 fn recorded_branch_context_is_qualified_and_scrubbed() {
     let mut a = block("first", "", 0);
+    a.command_provenance = zet_blocks::CommandProvenance::Reconstructed;
     a.cwd = zet_blocks::Cwd::ProcessAtPump("/project".into());
     a.git_branch = zet_blocks::GitBranch::QueriedAtPump("topic".into());
     let mut b = block("second", "", 0);
     b.git_branch = zet_blocks::GitBranch::Legacy("old/ghp_fakebranch00000000".into());
     let text = gather(&[a, b], "/project", None, DEFAULT_BUDGET).render();
+    assert!(text.contains("[command reconstructed] $ first"));
+    assert!(text.contains("[command unknown] $ second"));
     assert!(text.contains("Git query at pump: topic"), "{text}");
     assert!(text.contains("legacy/unverified: old/[REDACTED]"), "{text}");
     assert!(!text.contains("fakebranch"));
