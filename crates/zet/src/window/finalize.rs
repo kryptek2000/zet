@@ -55,6 +55,8 @@ pub(crate) enum DrainOutcome {
     LiveEmpty,
     /// The work budget ended with bytes still possible.
     BudgetExhausted,
+    /// Feeding a queued chunk failed; the remaining stream is uninterpretable.
+    FeedFailed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,6 +124,13 @@ pub(crate) fn drain_receiver_bounded(
                     outcome: DrainOutcome::Disconnected,
                 };
             }
+            DrainOutcome::FeedFailed => {
+                return DrainReport {
+                    chunks,
+                    bytes,
+                    outcome: DrainOutcome::FeedFailed,
+                };
+            }
             DrainOutcome::LiveEmpty | DrainOutcome::BudgetExhausted => {
                 if Instant::now() >= deadline {
                     return DrainReport {
@@ -157,7 +166,16 @@ pub(crate) fn drain_with_budget(
             Ok((chunk, observed)) => {
                 bytes = bytes.saturating_add(chunk.len());
                 chunks = chunks.saturating_add(1);
-                let _ = engine.feed_with_observation(&chunk, term, Some(observed));
+                if engine
+                    .feed_with_observation(&chunk, term, Some(observed))
+                    .is_err()
+                {
+                    return DrainReport {
+                        chunks,
+                        bytes,
+                        outcome: DrainOutcome::FeedFailed,
+                    };
+                }
             }
             Err(TryRecvError::Empty) => {
                 // Empty is not EOF: the producer may still write. Give the
@@ -210,7 +228,16 @@ fn probe_after_budget(
         Ok((chunk, observed)) => {
             bytes = bytes.saturating_add(chunk.len());
             chunks = chunks.saturating_add(1);
-            let _ = engine.feed_with_observation(&chunk, term, Some(observed));
+            if engine
+                .feed_with_observation(&chunk, term, Some(observed))
+                .is_err()
+            {
+                return DrainReport {
+                    chunks,
+                    bytes,
+                    outcome: DrainOutcome::FeedFailed,
+                };
+            }
             DrainReport {
                 chunks,
                 bytes,
@@ -318,6 +345,33 @@ mod tests {
                 zet_term::MarkerKind::Exec,
                 zet_term::MarkerKind::Done,
             ]
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn feed_error_during_shutdown_drain_is_incomplete_and_stops() {
+        let (tx, rx) = mpsc::channel::<(Vec<u8>, std::time::Instant)>();
+        let mut overflow = Vec::with_capacity(2 * 4097);
+        for _ in 0..4097 {
+            overflow.extend_from_slice(b"\x1bZ");
+        }
+        tx.send((overflow, std::time::Instant::now())).unwrap();
+        tx.send((b"must-not-be-fed".to_vec(), std::time::Instant::now()))
+            .unwrap();
+        drop(tx);
+
+        let mut term = Terminal::new(40, 10);
+        let mut engine = TerminalEngine::init(crate::terminal_engine::EngineKind::Ghostty).unwrap();
+        let report = drain_with_budget(&rx, &mut engine, &mut term, small_budget());
+
+        assert_eq!(
+            report.chunks, 1,
+            "shutdown drain must stop on the first feed error"
+        );
+        assert!(
+            !report.is_complete(),
+            "a failed feed cannot prove complete delivery"
         );
     }
 

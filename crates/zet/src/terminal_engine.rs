@@ -196,7 +196,14 @@ impl TerminalEngine {
                 observer.feed_observed(chunk, observed);
                 let _ = observer.drain_responses();
                 ghostty.feed(chunk);
-                Ok(ghostty.take_replies())
+                let overflowed = ghostty.reply_overflowed();
+                let replies = ghostty.take_replies();
+                if overflowed {
+                    return Err(EngineError::Runtime(
+                        "ghostty per-feed reply budget exceeded".to_string(),
+                    ));
+                }
+                Ok(replies)
             }
         }
     }
@@ -1188,5 +1195,47 @@ mod tests {
             SearchSnapshot::Stale
         );
         assert_eq!(engine.search_select_prev().unwrap(), Some(0));
+    }
+
+    /// Ghostty per-feed reply-budget overflow propagates as an engine error
+    /// without exposing a reply vector.
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn ghostty_per_feed_reply_budget_overflow_returns_error_without_replies() {
+        let mut engine = init_ghostty_with(|| GhosttyTerminal::new(80, 24)).unwrap();
+        let mut observer = Terminal::new(80, 24);
+        // DECID (`ESC Z`) is the shortest verified query that elicits a reply;
+        // 4,097 copies overflow the 4,096-callback per-feed budget while the
+        // aggregate reply bytes stay below the 64 KiB per-feed byte budget.
+        let query = b"\x1bZ";
+        let mut chunk = Vec::with_capacity(query.len() * 4097);
+        for _ in 0..4097usize {
+            chunk.extend_from_slice(query);
+        }
+        match engine.feed(&chunk, &mut observer) {
+            Ok(replies) => {
+                let count = replies.len();
+                let bytes: usize = replies.iter().map(|r| r.len()).sum();
+                assert!(
+                    count > 4096,
+                    "baseline trigger did not overflow callback budget: count={count}"
+                );
+                assert!(
+                    bytes < 64 * 1024,
+                    "baseline trigger exceeded byte budget: bytes={bytes}"
+                );
+                panic!(
+                    "expected TerminalEngine::feed to return Err on reply-budget overflow, \
+                     got Ok({count} replies, {bytes} bytes)"
+                );
+            }
+            Err(crate::terminal_engine::EngineError::Runtime(reason)) => {
+                assert!(
+                    reason.contains("per-feed reply budget exceeded"),
+                    "unexpected engine error for valid overflow trigger: {reason}"
+                );
+            }
+            Err(other) => panic!("unexpected error for reply-budget overflow: {other}"),
+        }
     }
 }

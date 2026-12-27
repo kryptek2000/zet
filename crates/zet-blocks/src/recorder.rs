@@ -283,6 +283,51 @@ impl Recorder {
         }
     }
 
+    /// Persist an unfinished (no Done marker) executed command as an
+    /// `ExitStatus::Unknown` block. Used when feeding is aborted mid-command
+    /// so already-observed evidence is not lost. Does not fabricate output.
+    pub fn finalize_pending_as_unknown(&mut self, _term: &mut Terminal) {
+        let (command, _c_line) = match self.pending.take() {
+            Some(p) => p,
+            None => return,
+        };
+        let abs = match self.cmd.take() {
+            Some((abs, _)) => abs,
+            None => return,
+        };
+        self.exec_observed.take();
+        if command.is_empty() {
+            return;
+        }
+        let block = Block {
+            command_provenance: crate::CommandProvenance::Reconstructed,
+            id: 0,
+            session: self.session.clone(),
+            command,
+            output: String::new(),
+            exit_status: crate::ExitStatus::Unknown,
+            cwd: Cwd::Unknown,
+            git_branch: GitBranch::Unknown,
+            duration: crate::Duration::Unknown,
+        };
+        let _ = abs;
+        match self
+            .store
+            .insert_block(&block, crate::CommandProvenance::Reconstructed)
+        {
+            Ok(id) => {
+                if self.recorded_events.len() >= self.recorded_capacity {
+                    self.recorded_events.pop_front();
+                    self.recorded_dropped = self.recorded_dropped.saturating_add(1);
+                }
+                self.recorded_events.push_back(id);
+            }
+            Err(_) => {
+                self.recorded_failed_persists = self.recorded_failed_persists.saturating_add(1);
+                self.pending_failed_persists = self.pending_failed_persists.saturating_add(1);
+            }
+        }
+    }
     fn finish(&mut self, term: &Terminal, cwd: &Cwd, done: &zet_term::Marker) {
         let (command, c_line) = self.pending.take().unwrap_or_default();
         let abs = match self.cmd.take() {

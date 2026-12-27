@@ -1571,6 +1571,12 @@ struct SearchState {
 #[derive(Default)]
 struct PtyReplySink {
     replies: RefCell<Vec<Vec<u8>>>,
+    /// Bytes contributed by replies generated during the current feed.
+    feed_bytes: RefCell<usize>,
+    /// Callbacks (replies) generated during the current feed.
+    feed_callbacks: RefCell<usize>,
+    /// Set when the current feed exceeded the per-feed reply budget.
+    overflowed: RefCell<bool>,
     search: SearchState,
 }
 
@@ -1580,15 +1586,84 @@ extern "C" fn on_write_pty(
     data: *const u8,
     len: usize,
 ) {
-    if userdata.is_null() || data.is_null() || len == 0 {
+    if userdata.is_null() || len == 0 {
         return;
     }
     // SAFETY: `userdata` is the address of the sink owned by the terminal that
     // registered it, and the library invokes this callback synchronously from
     // `ghostty_terminal_vt_write`, while no Rust borrow of the sink is held.
     let sink = unsafe { &*(userdata as *const PtyReplySink) };
-    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+
+    // Per-feed reply budget: 64 KiB of bytes and 4,096 callbacks. A single
+    // excess rejects the whole pending batch (including any retained earlier
+    // replies) instead of truncating or keeping a prefix.
+    const REPLY_BYTE_LIMIT: usize = 64 * 1024;
+    const REPLY_CALLBACK_LIMIT: usize = 4096;
+
+    // Reject an invalid pointer or oversized callback before touching the
+    // pointer: `slice::from_raw_parts` must never see a null pointer or a
+    // length above the per-feed byte limit.
+    if data.is_null() || len > REPLY_BYTE_LIMIT {
+        sink.replies.borrow_mut().clear();
+        *sink.feed_bytes.borrow_mut() = 0;
+        *sink.feed_callbacks.borrow_mut() = 0;
+        *sink.overflowed.borrow_mut() = true;
+        return;
+    }
+
+    // If this feed already overflowed, stay empty for the rest of the feed.
+    if *sink.overflowed.borrow() {
+        sink.replies.borrow_mut().clear();
+        *sink.feed_bytes.borrow_mut() = 0;
+        *sink.feed_callbacks.borrow_mut() = 0;
+        return;
+    }
+
+    let current_callbacks = *sink.feed_callbacks.borrow();
+    let current_bytes = *sink.feed_bytes.borrow();
+
+    // Checked arithmetic: a wrapped accumulator must fail closed instead of
+    // wrapping to zero and retaining a reply.
+    let next_callbacks = match current_callbacks.checked_add(1) {
+        Some(v) => v,
+        None => {
+            sink.replies.borrow_mut().clear();
+            *sink.feed_bytes.borrow_mut() = 0;
+            *sink.feed_callbacks.borrow_mut() = 0;
+            *sink.overflowed.borrow_mut() = true;
+            return;
+        }
+    };
+    let next_bytes = match current_bytes.checked_add(len) {
+        Some(v) => v,
+        None => {
+            sink.replies.borrow_mut().clear();
+            *sink.feed_bytes.borrow_mut() = 0;
+            *sink.feed_callbacks.borrow_mut() = 0;
+            *sink.overflowed.borrow_mut() = true;
+            return;
+        }
+    };
+
+    if next_callbacks > REPLY_CALLBACK_LIMIT || next_bytes > REPLY_BYTE_LIMIT {
+        // Reject the whole pending batch.
+        sink.replies.borrow_mut().clear();
+        *sink.feed_bytes.borrow_mut() = 0;
+        *sink.feed_callbacks.borrow_mut() = 0;
+        *sink.overflowed.borrow_mut() = true;
+        return;
+    }
+
+    // Only construct the slice once all guards have passed.
+    let bytes = if len == 0 {
+        &[] as &[u8]
+    } else {
+        unsafe { std::slice::from_raw_parts(data, len) }
+    };
+
     sink.replies.borrow_mut().push(bytes.to_vec());
+    *sink.feed_bytes.borrow_mut() = next_bytes;
+    *sink.feed_callbacks.borrow_mut() = next_callbacks;
 }
 
 pub struct GhosttyTerminal {
@@ -1809,14 +1884,30 @@ impl GhosttyTerminal {
     /// of failing. Everything that can fail is checked at the call sites that
     /// actually report a result (construction, resize, render state).
     pub fn feed(&mut self, bytes: &[u8]) {
+        // Reset the per-feed reply budget for this feed. Retained (previously
+        // unconsumed) replies stay in the sink; their bytes are not counted
+        // against this feed's budget, but an overflow still rejects the whole
+        // pending batch.
+        *self.replies.feed_bytes.borrow_mut() = 0;
+        *self.replies.feed_callbacks.borrow_mut() = 0;
+        *self.replies.overflowed.borrow_mut() = false;
         unsafe { ghostty_terminal_vt_write(self.term, bytes.as_ptr(), bytes.len()) }
         self.mouse_dirty = true;
         self.note_terminal_mutation();
     }
 
+    /// Whether the most recent feed exceeded the per-feed reply budget.
+    pub fn reply_overflowed(&self) -> bool {
+        *self.replies.overflowed.borrow()
+    }
+
     /// Take the responses produced since the last call, in program order.
     pub fn take_replies(&mut self) -> Vec<Vec<u8>> {
-        std::mem::take(&mut *self.replies.replies.borrow_mut())
+        let out = std::mem::take(&mut *self.replies.replies.borrow_mut());
+        *self.replies.feed_bytes.borrow_mut() = 0;
+        *self.replies.feed_callbacks.borrow_mut() = 0;
+        *self.replies.overflowed.borrow_mut() = false;
+        out
     }
 
     fn note_terminal_mutation(&mut self) {
@@ -8161,5 +8252,214 @@ mod tests {
             term.search_viewport_spans(20, 4).unwrap(),
             SearchSnapshot::Fresh(_)
         ));
+    }
+
+    /// A reply batch that exceeds the 64 KiB per-feed byte limit is rejected
+    /// in full: no earlier accepted reply survives in the pending batch.
+    #[test]
+    fn pty_reply_batch_rejects_byte_overflow_without_prefix() {
+        let mut sink = PtyReplySink::default();
+        // An earlier, otherwise-acceptable reply.
+        let accepted = [b'x'; 128];
+        super::on_write_pty(
+            std::ptr::null_mut(),
+            &mut sink as *mut PtyReplySink as *mut std::ffi::c_void,
+            accepted.as_ptr(),
+            accepted.len(),
+        );
+        // A single reply that pushes the batch over the 64 KiB limit while the
+        // callback count stays far below 4,096.
+        let overflowing = [b'y'; 64 * 1024 + 1];
+        super::on_write_pty(
+            std::ptr::null_mut(),
+            &mut sink as *mut PtyReplySink as *mut std::ffi::c_void,
+            overflowing.as_ptr(),
+            overflowing.len(),
+        );
+        assert!(
+            sink.replies.borrow().is_empty(),
+            "overflowed byte batch must be rejected in full, but retained {:?} replies",
+            sink.replies.borrow().len()
+        );
+        assert!(*sink.overflowed.borrow());
+    }
+
+    /// A reply batch that exceeds the 4,096 per-feed callback limit is
+    /// rejected in full: no earlier accepted reply survives in the pending
+    /// batch.
+    #[test]
+    fn pty_reply_batch_rejects_callback_overflow_without_prefix() {
+        let mut sink = PtyReplySink::default();
+        // Fill up to the accepted limit.
+        for _ in 0..4096 {
+            let byte = b"z";
+            super::on_write_pty(
+                std::ptr::null_mut(),
+                &mut sink as *mut PtyReplySink as *mut std::ffi::c_void,
+                byte.as_ptr(),
+                byte.len(),
+            );
+        }
+        // One more callback pushes the batch over the limit while total bytes
+        // stay far below 64 KiB.
+        let byte = b"w";
+        super::on_write_pty(
+            std::ptr::null_mut(),
+            &mut sink as *mut PtyReplySink as *mut std::ffi::c_void,
+            byte.as_ptr(),
+            byte.len(),
+        );
+        assert!(
+            sink.replies.borrow().is_empty(),
+            "overflowed callback batch must be rejected in full, but retained {:?} replies",
+            sink.replies.borrow().len()
+        );
+        assert!(*sink.overflowed.borrow());
+    }
+
+    /// Exactly 64 KiB across multiple callbacks is accepted in full, in
+    /// callback order, without overflow.
+    #[test]
+    fn pty_reply_batch_accepts_exact_byte_limit_in_order() {
+        let mut sink = PtyReplySink::default();
+        let chunk_count = 64usize;
+        for i in 0..chunk_count {
+            let chunk = [b'a' + (i as u8 % 26); 1024];
+            super::on_write_pty(
+                std::ptr::null_mut(),
+                &mut sink as *mut PtyReplySink as *mut std::ffi::c_void,
+                chunk.as_ptr(),
+                chunk.len(),
+            );
+        }
+        let replies = sink.replies.borrow();
+        assert_eq!(replies.len(), chunk_count);
+        assert_eq!(replies.iter().map(|r| r.len()).sum::<usize>(), 64 * 1024);
+        assert!(!*sink.overflowed.borrow());
+        for (i, reply) in replies.iter().enumerate() {
+            assert!(reply.iter().all(|&b| b == b'a' + (i as u8 % 26)));
+        }
+    }
+
+    /// Exactly 4,096 callbacks with aggregate bytes below 64 KiB are accepted
+    /// in full, in callback order, without overflow.
+    #[test]
+    fn pty_reply_batch_accepts_exact_callback_limit_in_order() {
+        let mut sink = PtyReplySink::default();
+        for i in 0..4096usize {
+            let byte = [b'a' + (i as u8 % 26)];
+            super::on_write_pty(
+                std::ptr::null_mut(),
+                &mut sink as *mut PtyReplySink as *mut std::ffi::c_void,
+                byte.as_ptr(),
+                byte.len(),
+            );
+        }
+        let replies = sink.replies.borrow();
+        assert_eq!(replies.len(), 4096);
+        assert_eq!(replies.iter().map(|r| r.len()).sum::<usize>(), 4096);
+        assert!(!*sink.overflowed.borrow());
+        for (i, reply) in replies.iter().enumerate() {
+            assert_eq!(reply, &[b'a' + (i as u8 % 26)]);
+        }
+    }
+
+    /// A fresh sink (drained/reset) accepts a full batch again after an
+    /// overflow rejected the previous one.
+    #[test]
+    fn pty_reply_batch_fresh_sink_accepts_after_overflow() {
+        let mut sink = PtyReplySink::default();
+        let overflowing = [b'y'; 64 * 1024 + 1];
+        super::on_write_pty(
+            std::ptr::null_mut(),
+            &mut sink as *mut PtyReplySink as *mut std::ffi::c_void,
+            overflowing.as_ptr(),
+            overflowing.len(),
+        );
+        assert!(sink.replies.borrow().is_empty());
+        assert!(*sink.overflowed.borrow());
+
+        // Fresh feed/sink resets the per-feed budget.
+        let mut fresh = PtyReplySink::default();
+        let chunk = [b'q'; 1024];
+        for _ in 0..64 {
+            super::on_write_pty(
+                std::ptr::null_mut(),
+                &mut fresh as *mut PtyReplySink as *mut std::ffi::c_void,
+                chunk.as_ptr(),
+                chunk.len(),
+            );
+        }
+        assert_eq!(fresh.replies.borrow().len(), 64);
+        assert_eq!(
+            fresh
+                .replies
+                .borrow()
+                .iter()
+                .map(|r| r.len())
+                .sum::<usize>(),
+            64 * 1024
+        );
+        assert!(!*fresh.overflowed.borrow());
+    }
+
+    /// Arithmetic in the reply budget must fail closed: when an accumulator is
+    /// already at `usize::MAX`, adding a valid one-byte reply must be treated
+    /// as overflow rather than wrapping to zero and retaining the reply.
+    #[test]
+    fn pty_reply_budget_byte_arithmetic_overflow_fails_closed() {
+        let mut sink = PtyReplySink::default();
+        *sink.feed_bytes.borrow_mut() = usize::MAX;
+        let byte = *b"q";
+        super::on_write_pty(
+            std::ptr::null_mut(),
+            &mut sink as *mut PtyReplySink as *mut std::ffi::c_void,
+            byte.as_ptr(),
+            byte.len(),
+        );
+        assert!(
+            sink.replies.borrow().is_empty(),
+            "wrapped byte arithmetic must not retain a reply, but retained {:?}",
+            sink.replies.borrow().len()
+        );
+        assert!(*sink.overflowed.borrow());
+    }
+
+    #[test]
+    fn pty_reply_sink_rejects_null_data_without_silently_retaining_prefix() {
+        let mut sink = PtyReplySink::default();
+        let byte = *b"p";
+        let userdata = &mut sink as *mut PtyReplySink as *mut std::ffi::c_void;
+        super::on_write_pty(std::ptr::null_mut(), userdata, byte.as_ptr(), byte.len());
+        super::on_write_pty(std::ptr::null_mut(), userdata, std::ptr::null(), 1);
+
+        assert!(
+            *sink.overflowed.borrow(),
+            "invalid nonempty callback must fail the whole feed"
+        );
+        assert!(
+            sink.replies.borrow().is_empty(),
+            "invalid callback must reject the already retained prefix"
+        );
+    }
+
+    /// Same invariant for the callback counter.
+    #[test]
+    fn pty_reply_budget_callback_arithmetic_overflow_fails_closed() {
+        let mut sink = PtyReplySink::default();
+        *sink.feed_callbacks.borrow_mut() = usize::MAX;
+        let byte = *b"q";
+        super::on_write_pty(
+            std::ptr::null_mut(),
+            &mut sink as *mut PtyReplySink as *mut std::ffi::c_void,
+            byte.as_ptr(),
+            byte.len(),
+        );
+        assert!(
+            sink.replies.borrow().is_empty(),
+            "wrapped callback arithmetic must not retain a reply, but retained {:?}",
+            sink.replies.borrow().len()
+        );
+        assert!(*sink.overflowed.borrow());
     }
 }

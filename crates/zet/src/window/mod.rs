@@ -96,6 +96,12 @@ struct Tab {
     /// idempotent: a second pass must not re-report recorder loss,
     /// persistence failures, or incomplete delivery.
     finalized: bool,
+    /// Per-tab terminal engine failure. A feed or frame failure on one tab
+    /// is isolated here instead of poisoning the app-global `engine_error`,
+    /// so other tabs remain usable.
+    engine_error: Option<String>,
+    #[cfg(test)]
+    test_feed_error_chunk: Option<usize>,
     erase: u8,
     recorder: Option<zet_blocks::Recorder>,
     ghost: zet_suggest::Ghost,
@@ -209,9 +215,40 @@ fn clipboard_set_text(text: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+type PtyOutputQueue = (
+    mpsc::SyncSender<(Vec<u8>, std::time::Instant)>,
+    mpsc::Receiver<(Vec<u8>, std::time::Instant)>,
+);
+
+/// Bounded PTY reader output queue: 256 chunks of at most 4096 bytes
+/// (1 MiB). The reader blocks once this is full and resumes losslessly
+/// after the receiver drains. The 4096-byte reader maximum is what keeps
+/// the chunk-count bound equivalent to a 1 MiB byte bound.
+const PTY_OUTPUT_QUEUE_CAPACITY: usize = 256;
+
+/// Construct the bounded queue used to carry PTY reader output.
+fn pty_output_queue() -> PtyOutputQueue {
+    mpsc::sync_channel(PTY_OUTPUT_QUEUE_CAPACITY)
+}
+
+fn submit_reply_batch(
+    replies: &[Vec<u8>],
+    mut write: impl FnMut(&[u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let total_len = replies.iter().map(Vec::len).sum();
+    let mut batch = Vec::with_capacity(total_len);
+    for reply in replies {
+        batch.extend_from_slice(reply);
+    }
+    if batch.is_empty() {
+        return Ok(());
+    }
+    write(&batch)
+}
+
 fn spawn_pty_reader(
     reader: Box<dyn std::io::Read + Send>,
-    tx: mpsc::Sender<(Vec<u8>, std::time::Instant)>,
+    tx: mpsc::SyncSender<(Vec<u8>, std::time::Instant)>,
     wake: impl Fn(usize, std::time::Instant) + Send + 'static,
 ) {
     std::thread::spawn(move || {
@@ -271,7 +308,7 @@ impl Tab {
         let setup = setup_lines(&session_id, hook.as_deref());
         let _ = session.write_all(setup.as_bytes());
         let reader = session.clone_reader().unwrap();
-        let (tx, rx) = mpsc::channel::<(Vec<u8>, std::time::Instant)>();
+        let (tx, rx) = pty_output_queue();
         spawn_pty_reader(reader, tx, move |_, _| {
             let _ = wake.send_event(());
         });
@@ -293,6 +330,9 @@ impl Tab {
             rx: Some(rx),
             dead: false,
             finalized: false,
+            engine_error: None,
+            #[cfg(test)]
+            test_feed_error_chunk: None,
             erase,
             recorder,
             ghost,
@@ -1148,17 +1188,38 @@ impl App {
         // to the PTY. In Ghostty mode `zet-term` is a passive observer for the
         // recorder and shell state; the engine discards its responses.
         let mut feed_error = None;
+        #[cfg(test)]
+        let test_feed_error_chunk = self.tabs[i].test_feed_error_chunk.take();
         {
             let tab = &mut self.tabs[i];
+            #[cfg(test)]
+            let mut chunk_index = 0usize;
             for (chunk, observed) in chunks {
-                match tab
-                    .engine
-                    .feed_with_observation(&chunk, &mut tab.term, Some(observed))
+                #[cfg(test)]
+                let feed_result = if test_feed_error_chunk == Some(chunk_index) {
+                    Err(crate::terminal_engine::EngineError::Runtime(
+                        "injected non-overflow feed failure".to_string(),
+                    ))
+                } else {
+                    tab.engine
+                        .feed_with_observation(&chunk, &mut tab.term, Some(observed))
+                };
+                #[cfg(test)]
                 {
+                    chunk_index = chunk_index.saturating_add(1);
+                }
+                #[cfg(not(test))]
+                let feed_result =
+                    tab.engine
+                        .feed_with_observation(&chunk, &mut tab.term, Some(observed));
+                match feed_result {
                     Ok(responses) => {
                         if let Some(s) = &mut tab.session {
-                            for response in responses {
-                                let _ = s.write_all(&response);
+                            if let Err(e) =
+                                submit_reply_batch(&responses, |bytes| s.write_all(bytes))
+                            {
+                                feed_error = Some(format!("terminal reply write failed: {e}"));
+                                break;
                             }
                         }
                     }
@@ -1169,8 +1230,23 @@ impl App {
                 }
             }
         }
+        let feed_failed = feed_error.is_some();
         if let Some(err) = feed_error {
-            self.engine_error.get_or_insert(err);
+            // Isolate the failure to this tab instead of poisoning the
+            // app-global engine error: other tabs must stay usable.
+            if self.tabs[i].engine_error.is_none() {
+                self.tabs[i].engine_error = Some(err.clone());
+            }
+            // Control/reap this PTY and drop its remaining queued bytes
+            // rather than silently retrying/re-feeding them.
+            if !self.tabs[i].dead {
+                if let Some(session) = self.tabs[i].session.as_mut() {
+                    session.shutdown();
+                }
+                self.tabs[i].dead = true;
+            }
+            died = true;
+            self.tabs[i].rx = None;
         }
         if let Some(s) = &mut self.tabs[i].session {
             if let Ok(Some(_)) = s.try_exit() {
@@ -1195,6 +1271,9 @@ impl App {
         let (names, failed, recorded, failed_persists) = match &mut tab.recorder {
             Some(rec) => {
                 rec.pump(&mut tab.term, &cwd);
+                if feed_failed {
+                    rec.finalize_pending_as_unknown(&mut tab.term);
+                }
                 (
                     rec.drain_cmd_names(),
                     rec.drain_failed(),
@@ -1209,7 +1288,7 @@ impl App {
         // Frames come from the authoritative engine only. A failed update
         // clears the frame so stale pixels are never presented; there is no
         // legacy fallback.
-        if self.engine_error.is_none() {
+        if self.engine_error.is_none() && self.tabs[i].engine_error.is_none() {
             let capture_extraction = self.perf_t0.is_some() && self.tabs[i].engine.is_ghostty();
             let (frame_result, extraction_elapsed_us) = {
                 let tab = &mut self.tabs[i];
@@ -6641,6 +6720,9 @@ impl App {
         let mut failed_persists = 0;
         if let Some(rec) = recorder.as_mut() {
             rec.pump(&mut self.tabs[idx].term, &cwd);
+            if drain.outcome == finalize::DrainOutcome::FeedFailed {
+                rec.finalize_pending_as_unknown(&mut self.tabs[idx].term);
+            }
             recorded = rec.drain_recorded();
             dropped = rec.recorded_dropped();
             // Consume only failures not already forwarded by pump_tab.
@@ -8458,7 +8540,11 @@ impl ApplicationHandler for App {
                 if let (Some(r), Some(_)) = (&mut self.renderer, &self.window) {
                     let stage_terminal_start =
                         perf_stage::enabled_timestamp(perf_stage_enabled, std::time::Instant::now);
-                    if let Some(err) = self.engine_error.clone() {
+                    if let Some(err) = self
+                        .engine_error
+                        .clone()
+                        .or_else(|| self.tabs[self.active].engine_error.clone())
+                    {
                         // Explicit failure surface. The legacy grid is never
                         // painted as if the selected engine were running.
                         Self::draw_engine_error(r, gpu_vp, &err);
@@ -9014,6 +9100,107 @@ mod tests {
             "child did not inherit the session id: {text}"
         );
     }
+
+    #[test]
+    fn pty_reader_backpressures_and_resumes_losslessly() {
+        use std::io::Read;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct GatedReader {
+            permits: std::sync::mpsc::Receiver<()>,
+            reads: Arc<AtomicUsize>,
+        }
+
+        impl Read for GatedReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.permits.recv().map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "permits closed")
+                })?;
+                let idx = self.reads.fetch_add(1, Ordering::SeqCst);
+                let n = 4096usize.min(buf.len());
+                for byte in &mut buf[..n] {
+                    *byte = 0;
+                }
+                if n >= 8 {
+                    buf[..8].copy_from_slice(&(idx as u64).to_le_bytes());
+                }
+                Ok(n)
+            }
+        }
+
+        let (permit_tx, permit_rx) = std::sync::mpsc::channel();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reader = GatedReader {
+            permits: permit_rx,
+            reads: reads.clone(),
+        };
+
+        let (tx, rx) = super::pty_output_queue();
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel::<usize>();
+        super::spawn_pty_reader(Box::new(reader), tx, move |n, _at| {
+            let _ = wake_tx.send(n);
+        });
+
+        for _ in 0..256usize {
+            permit_tx.send(()).unwrap();
+        }
+        for _ in 0..256usize {
+            wake_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+        }
+
+        permit_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while reads.load(Ordering::SeqCst) < 257 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "257th read did not complete"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        match wake_rx.recv_timeout(std::time::Duration::from_millis(500)) {
+            Ok(_) => panic!(
+                "expected wake count to remain 256 while receiver is not drained \
+                 (baseline unbounded sender reaches 257)"
+            ),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("wake channel disconnected")
+            }
+        }
+
+        let mut received: Vec<Vec<u8>> = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while received.len() < 257 {
+            match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                Ok((chunk, _observed)) => received.push(chunk),
+                Err(_) => {
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                }
+            }
+        }
+        assert_eq!(received.len(), 257, "expected all 257 chunks after drain");
+        for (index, chunk) in received.iter().enumerate() {
+            let mut bytes = [0u8; 8];
+            bytes.copy_from_slice(&chunk[..8]);
+            assert_eq!(
+                u64::from_le_bytes(bytes) as usize,
+                index,
+                "chunk order/loss/duplication at {index}"
+            );
+        }
+        wake_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst), 257);
+
+        drop(permit_tx);
+    }
 }
 
 #[cfg(test)]
@@ -9036,6 +9223,8 @@ mod layout_fit_tests {
             rx: None,
             dead: false,
             finalized: false,
+            engine_error: None,
+            test_feed_error_chunk: None,
             erase: 127,
             recorder: None,
             ghost: zet_suggest::Ghost::new(zet_blocks::Store::open_in_memory().unwrap()),
@@ -9180,8 +9369,11 @@ mod layout_fit_tests {
     fn recorder_tab(
         store: Store,
         session: &str,
-    ) -> (Tab, std::sync::mpsc::Sender<(Vec<u8>, std::time::Instant)>) {
-        let (tx, rx) = std::sync::mpsc::channel();
+    ) -> (
+        Tab,
+        std::sync::mpsc::SyncSender<(Vec<u8>, std::time::Instant)>,
+    ) {
+        let (tx, rx) = super::pty_output_queue();
         let mut tab = make_test_tab();
         tab.recorder = Some(zet_blocks::Recorder::new(store, session));
         tab.rx = Some(rx);
@@ -9199,8 +9391,273 @@ mod layout_fit_tests {
         app
     }
 
+    #[test]
+    fn generic_feed_failure_stops_only_affected_session_and_records_unknown() {
+        let store = Store::open_in_memory().unwrap();
+        let (mut affected, affected_tx) = recorder_tab(store, "generic-feed-failure");
+        affected.session = Some(zet_pty::Session::spawn("sleep", &["30"], 80, 24).unwrap());
+        affected.test_feed_error_chunk = Some(2);
+        affected_tx
+            .send((
+                b"$ \x1b]133;B\x07echo previous\x1b]133;C\x07\r\nprevious output\r\n\x1b]133;D;0\x07".to_vec(),
+                std::time::Instant::now(),
+            ))
+            .unwrap();
+        affected_tx
+            .send((
+                b"$ \x1b]133;B\x07echo pending\x1b]133;C\x07\r\n".to_vec(),
+                std::time::Instant::now(),
+            ))
+            .unwrap();
+        affected_tx
+            .send((b"feed-failure-trigger".to_vec(), std::time::Instant::now()))
+            .unwrap();
+        affected_tx
+            .send((b"must-not-be-fed".to_vec(), std::time::Instant::now()))
+            .unwrap();
+
+        let (other_tx, other_rx) = super::pty_output_queue();
+        let mut other = make_test_tab();
+        other.session = Some(zet_pty::Session::spawn("sleep", &["30"], 80, 24).unwrap());
+        other.rx = Some(other_rx);
+        other_tx
+            .send((b"unaffected-second-tab".to_vec(), std::time::Instant::now()))
+            .unwrap();
+        drop(affected_tx);
+        drop(other_tx);
+
+        let mut app = app_with_tabs(vec![affected, other]);
+        app.pump_tab(0);
+        app.pump_tab(1);
+
+        let affected_exited = app.tabs[0]
+            .session
+            .as_mut()
+            .unwrap()
+            .try_exit()
+            .unwrap()
+            .is_some();
+        let unaffected_exited = app.tabs[1]
+            .session
+            .as_mut()
+            .unwrap()
+            .try_exit()
+            .unwrap()
+            .is_some();
+        let blocks = app.tabs[0]
+            .recorder
+            .as_ref()
+            .unwrap()
+            .store()
+            .list("generic-feed-failure")
+            .unwrap();
+        let affected_error = app.tabs[0].engine_error.clone().unwrap_or_default();
+        let affected_receiver_dropped = app.tabs[0].rx.is_none();
+        let rejected_chunk_was_rendered = (0..app.tabs[0].term.rows())
+            .any(|row| app.tabs[0].term.line_text(row).contains("must-not-be-fed"))
+            || (0..app.tabs[0].term.scrollback_len()).any(|row| {
+                app.tabs[0]
+                    .term
+                    .scrollback_line(row)
+                    .is_some_and(|line| line.contains("must-not-be-fed"))
+            });
+        let affected_chunk_was_skipped = !rejected_chunk_was_rendered;
+        let unaffected_output = app.tabs[1].term.line_text(0);
+        let global_error = app.engine_error.clone();
+        app.finalize_tab_for_closure(0);
+        app.finalize_tab_for_closure(1);
+
+        assert!(affected_exited, "failed session child must be reaped");
+        assert!(
+            affected_receiver_dropped,
+            "failed session receiver must be dropped"
+        );
+        assert!(affected_error.contains("injected non-overflow feed failure"));
+        assert!(
+            affected_chunk_was_skipped,
+            "chunks after failure must not be fed"
+        );
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].command, "echo previous");
+        assert_eq!(blocks[0].output, "previous output");
+        assert!(matches!(
+            blocks[0].exit_status,
+            zet_blocks::ExitStatus::Known(0)
+        ));
+        assert_eq!(blocks[1].command, "echo pending");
+        assert_eq!(blocks[1].exit_status, zet_blocks::ExitStatus::Unknown);
+        assert!(!unaffected_exited, "unaffected PTY must remain operational");
+        assert!(
+            unaffected_output.contains("unaffected-second-tab"),
+            "unaffected terminal must continue consuming output: {unaffected_output:?}"
+        );
+        assert!(global_error.is_none(), "global error must remain clear");
+    }
+
     const OSC_BLOCK: &[u8] =
         b"$ \x1b]133;B\x07opencode run\x1b]133;C\x07\r\nstarted\r\n\x1b]133;D;0\x07";
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn ghostty_reply_overflow_stops_only_affected_session() {
+        use super::EngineKind;
+
+        let (affected_tx, affected_rx) = super::pty_output_queue();
+        let mut affected = make_test_tab();
+        affected.engine = super::TerminalEngine::init(EngineKind::Ghostty).unwrap();
+        affected.session = Some(zet_pty::Session::spawn("sleep", &["30"], 80, 24).unwrap());
+        affected.rx = Some(affected_rx);
+        let mut overflow = Vec::with_capacity(2 * 4097);
+        for _ in 0..4097 {
+            overflow.extend_from_slice(b"\x1bZ");
+        }
+        affected_tx
+            .send((overflow, std::time::Instant::now()))
+            .unwrap();
+
+        let (other_tx, other_rx) = super::pty_output_queue();
+        let mut other = make_test_tab();
+        other.session = Some(zet_pty::Session::spawn("sleep", &["30"], 80, 24).unwrap());
+        other.rx = Some(other_rx);
+        other_tx
+            .send((b"unaffected-second-tab".to_vec(), std::time::Instant::now()))
+            .unwrap();
+        drop(affected_tx);
+        drop(other_tx);
+
+        let mut app = app_with_tabs(vec![affected, other]);
+        app.pump_tab(0);
+        app.pump_tab(1);
+
+        let affected_exited = app.tabs[0]
+            .session
+            .as_mut()
+            .unwrap()
+            .try_exit()
+            .unwrap()
+            .is_some();
+        let unaffected_exited = app.tabs[1]
+            .session
+            .as_mut()
+            .unwrap()
+            .try_exit()
+            .unwrap()
+            .is_some();
+        let unaffected_output = app.tabs[1].term.line_text(0);
+        let global_error = app.engine_error.clone();
+        app.finalize_tab_for_closure(0);
+        app.finalize_tab_for_closure(1);
+
+        assert!(
+            affected_exited,
+            "reply overflow must stop and reap only the affected PTY"
+        );
+        assert!(!unaffected_exited, "unaffected PTY must remain operational");
+        assert!(
+            unaffected_output.contains("unaffected-second-tab"),
+            "unaffected terminal must continue consuming output: {unaffected_output:?}"
+        );
+        assert!(
+            global_error.is_none(),
+            "one failed tab must not poison the app-global terminal error: {global_error:?}"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn ghostty_feed_failure_preserves_prior_block_and_records_unknown_command() {
+        use super::EngineKind;
+
+        let store = zet_blocks::Store::open_in_memory().unwrap();
+        let (mut tab, tx) = recorder_tab(store, "overflow-evidence");
+        tab.engine = super::TerminalEngine::init(EngineKind::Ghostty).unwrap();
+        let mut stream = b"$ \x1b]133;B\x07echo previous\x1b]133;C\x07\r\nprevious output\r\n\x1b]133;D;0\x07$ \x1b]133;B\x07echo pending\x1b]133;C\x07\r\n".to_vec();
+        for _ in 0..4097 {
+            stream.extend_from_slice(b"\x1bZ");
+        }
+        tx.send((stream, std::time::Instant::now())).unwrap();
+        drop(tx);
+
+        let mut app = app_with_tabs(vec![tab]);
+        app.pump_tab(0);
+        let blocks = app.tabs[0]
+            .recorder
+            .as_ref()
+            .unwrap()
+            .store()
+            .list("overflow-evidence")
+            .unwrap();
+
+        assert_eq!(
+            blocks.len(),
+            2,
+            "completed and interrupted evidence must remain"
+        );
+        assert_eq!(blocks[0].command, "echo previous");
+        assert_eq!(blocks[0].output, "previous output");
+        assert!(matches!(
+            blocks[0].exit_status,
+            zet_blocks::ExitStatus::Known(0)
+        ));
+        assert_eq!(blocks[1].command, "echo pending");
+        assert_eq!(blocks[1].exit_status, zet_blocks::ExitStatus::Unknown);
+    }
+
+    #[test]
+    fn reply_batch_write_error_is_returned_once_without_retry() {
+        let replies = vec![b"first".to_vec(), b"second".to_vec()];
+        let calls = std::cell::Cell::new(0usize);
+        let submitted = std::cell::RefCell::new(Vec::new());
+        let result = super::submit_reply_batch(&replies, |bytes| {
+            calls.set(calls.get() + 1);
+            submitted.borrow_mut().extend_from_slice(bytes);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "injected partial write failure",
+            ))
+        });
+
+        assert_eq!(
+            calls.get(),
+            1,
+            "the complete batch must have one submission"
+        );
+        assert_eq!(*submitted.borrow(), b"firstsecond");
+        assert!(
+            result.is_err(),
+            "a partially consumed write must not be hidden"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn ghostty_shutdown_drain_failure_records_unknown_command() {
+        use super::EngineKind;
+
+        let temp = TempDir::new("shutdown-overflow-evidence");
+        let store = zet_blocks::Store::open(temp.db().to_str().unwrap()).unwrap();
+        let (mut tab, tx) = recorder_tab(store, "shutdown-overflow-evidence");
+        tab.engine = super::TerminalEngine::init(EngineKind::Ghostty).unwrap();
+        let mut stream = b"$ \x1b]133;B\x07echo interrupted\x1b]133;C\x07\r\n".to_vec();
+        for _ in 0..4097 {
+            stream.extend_from_slice(b"\x1bZ");
+        }
+        tx.send((stream, std::time::Instant::now())).unwrap();
+        drop(tx);
+
+        let mut app = app_with_tabs(vec![tab]);
+        app.finalize_tab_for_closure(0);
+        let reopened = zet_blocks::Store::open(temp.db().to_str().unwrap()).unwrap();
+        let blocks = reopened.list("shutdown-overflow-evidence").unwrap();
+
+        assert_eq!(
+            blocks.len(),
+            1,
+            "interrupted executed command must be retained"
+        );
+        assert_eq!(blocks[0].command, "echo interrupted");
+        assert_eq!(blocks[0].exit_status, zet_blocks::ExitStatus::Unknown);
+    }
 
     #[test]
     fn finalize_tab_for_closure_is_safe_without_recorder() {
@@ -15665,6 +16122,8 @@ mod p2b_signature_tests {
             rx: None,
             dead: false,
             finalized: false,
+            engine_error: None,
+            test_feed_error_chunk: None,
             erase: 127,
             recorder: None,
             ghost: zet_suggest::Ghost::new(zet_blocks::Store::open_in_memory().unwrap()),
@@ -15875,6 +16334,8 @@ mod p4a3_r3_acceptance {
             rx: None,
             dead: false,
             finalized: false,
+            engine_error: None,
+            test_feed_error_chunk: None,
             erase: 127,
             recorder: None,
             ghost: zet_suggest::Ghost::new(Store::open_in_memory().unwrap()),
@@ -17236,6 +17697,8 @@ mod p3b3_startup_reported_prompt_red {
             rx: None,
             dead: false,
             finalized: false,
+            engine_error: None,
+            test_feed_error_chunk: None,
             erase: 127,
             recorder: None,
             ghost: zet_suggest::Ghost::new(zet_blocks::Store::open_in_memory().unwrap()),
