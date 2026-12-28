@@ -112,12 +112,15 @@ pub struct Marker {
     pub kind: MarkerKind,
     pub abs_row: usize,
     pub col: usize,
-    pub exit_code: i32,
-    /// Grid row text at parse time (Exec/Done only). The Done row later
-    /// gains the next prompt, so lazy reads would leak it into output;
-    /// the snapshot predates the prompt. The Exec snapshot lets same-row
-    /// output strip the exact prompt+command prefix (wide-char safe).
+    /// `Some(code)` when the `D` marker carried a parseable i32 in its
+    /// first semicolon-delimited field; `None` for bare/malformed/overflow/
+    /// empty markers (unknown outcome).
+    pub exit_code: Option<i32>,
+    /// Grid row text at parse time...
     pub line: String,
+    /// PTY read-completion observation time, if the feed that terminated
+    /// this marker was timed. `None` for untimed feeds.
+    pub observed_at: Option<std::time::Instant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,6 +197,8 @@ pub struct Terminal {
     first_output: Option<std::time::Instant>,
     first_output_reported: bool,
     perf_enabled: bool,
+    /// Observation time for the feed currently being processed.
+    feed_observation: Option<std::time::Instant>,
     /// Configured default foreground/background colors used for OSC 10/11
     /// color queries. These are RGB triples, not palette indices.
     default_fg: (u8, u8, u8),
@@ -271,6 +276,7 @@ impl Terminal {
             first_output: None,
             first_output_reported: false,
             perf_enabled: false,
+            feed_observation: None,
             default_fg: (255, 255, 255),
             default_bg: (0, 0, 0),
             utf8_buf: [0; 4],
@@ -280,6 +286,11 @@ impl Terminal {
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
+        self.feed_observed(bytes, None);
+    }
+
+    pub fn feed_observed(&mut self, bytes: &[u8], observed: Option<std::time::Instant>) {
+        self.feed_observation = observed;
         if self.perf_enabled && self.first_output.is_none() && !bytes.is_empty() {
             self.first_output = Some(std::time::Instant::now());
         }
@@ -347,6 +358,7 @@ impl Terminal {
                 }
             }
         }
+        self.feed_observation = None;
     }
 
     fn ground(&mut self, b: u8) {
@@ -518,11 +530,14 @@ impl Terminal {
         let exit_code = if kind == MarkerKind::Done {
             body.split(';')
                 .nth(1)
-                .unwrap_or("0")
-                .parse::<i32>()
-                .unwrap_or(0)
+                .filter(|s| !s.is_empty())
+                .and_then(|s| {
+                    // Only the first semicolon-delimited field is the exit code;
+                    // trailing fields are ignored.
+                    s.split(';').next().unwrap_or(s).parse::<i32>().ok()
+                })
         } else {
-            0
+            None
         };
         let line = match kind {
             MarkerKind::Exec | MarkerKind::Done => self.line_text(self.cy),
@@ -536,6 +551,7 @@ impl Terminal {
             col: self.cx,
             exit_code,
             line,
+            observed_at: self.feed_observation,
         });
     }
 

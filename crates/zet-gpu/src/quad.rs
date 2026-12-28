@@ -27,13 +27,22 @@ impl Rgba {
     /// Used by `from_hex` so const-evaluated theme colors correctly decode sRGB to linear light
     /// for sRGB swapchain surfaces, preventing washed-out blue-gray artifacts.
     pub const fn from_hex(hex: u32) -> Self {
-        let r_idx = ((hex >> 16) & 0xff) as usize;
-        let g_idx = ((hex >> 8) & 0xff) as usize;
-        let b_idx = (hex & 0xff) as usize;
+        Self::from_srgb8(
+            ((hex >> 16) & 0xff) as u8,
+            ((hex >> 8) & 0xff) as u8,
+            (hex & 0xff) as u8,
+        )
+    }
+
+    /// Decode three 8-bit sRGB components (0..=255) into linear-light RGBA.
+    ///
+    /// This is the same canonical sRGB-to-linear path as [`Self::from_hex`],
+    /// exposed for byte-oriented color sources such as terminal engines.
+    pub const fn from_srgb8(r: u8, g: u8, b: u8) -> Self {
         Self {
-            r: SRGB_TO_LINEAR_LUT[r_idx],
-            g: SRGB_TO_LINEAR_LUT[g_idx],
-            b: SRGB_TO_LINEAR_LUT[b_idx],
+            r: SRGB_TO_LINEAR_LUT[r as usize],
+            g: SRGB_TO_LINEAR_LUT[g as usize],
+            b: SRGB_TO_LINEAR_LUT[b as usize],
             a: 1.0,
         }
     }
@@ -295,5 +304,21 @@ mod tests {
         assert!((raw.r - 128.0 / 255.0).abs() < f32::EPSILON);
         assert!((raw.g - raw.r).abs() < f32::EPSILON);
         assert!((raw.b - raw.r).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn srgb8_decodes_every_byte_channel_to_the_linear_lut() {
+        for value in 0..=255u8 {
+            let v = value as u32;
+            assert_eq!(Rgba::from_srgb8(value, 0, 0), Rgba::from_hex(v << 16));
+            assert_eq!(Rgba::from_srgb8(0, value, 0), Rgba::from_hex(v << 8));
+            assert_eq!(Rgba::from_srgb8(0, 0, value), Rgba::from_hex(v));
+        }
+        let zet_bg = Rgba::from_srgb8(0x08, 0x0c, 0x14);
+        assert_eq!(zet_bg.r, 0.00242822);
+        assert_eq!(zet_bg.g, 0.00367651);
+        assert_eq!(zet_bg.b, 0.00699541);
+        assert_eq!(zet_bg.a, 1.0);
+        assert_eq!(Rgba::from_hex(0x080C14), zet_bg);
     }
 }

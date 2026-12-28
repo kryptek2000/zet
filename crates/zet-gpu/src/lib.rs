@@ -2,6 +2,7 @@ pub mod atlas;
 pub mod damage;
 pub mod exec_watch;
 pub mod input;
+mod perf;
 pub mod presentation;
 pub mod quad;
 pub mod renderer;
