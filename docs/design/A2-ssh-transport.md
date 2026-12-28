@@ -325,8 +325,10 @@ crates/zet-pty/
 - `shell_cwd` (`mod.rs:279-289`) is updated to prefer `shell_state.cwd()` (OSC 633 `P;Cwd=`) and
   to run the `/proc/{pid}/cwd` readlink **only when `session.as_ref().map(|s| s.is_remote()) ==
   Some(false)`**. This makes remote cwd work when the remote shell emits the marker, and avoids a
-  bogus `/proc` lookup for a remote PID. `git_branch` in the recorder runs `git -C` locally and
-  will simply return `""` for a remote cwd; acceptable in M1.
+  bogus `/proc` lookup for a remote PID. The historical M1 assumption that local `git -C` would
+  return an empty branch for a remote cwd is superseded. The recorder queries Git locally only
+  for `Cwd::ProcessAtPump`. A remote cwd in this proposed SSH transport must yield
+  `GitBranch::Unknown` without a local query.
 - `fit_all` (`mod.rs:841-849`) needs no change: it already calls `session.resize` for every tab.
 - New tabs created via the tab-bar shortcut use the local path (no SSH target).
 

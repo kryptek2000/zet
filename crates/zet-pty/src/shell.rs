@@ -9,7 +9,16 @@ pub enum Phase {
 
 pub struct ShellState {
     phase: Phase,
-    last_exit: Option<u32>,
+    last_exit: Option<i32>,
+    /// Whether a command has completed with an observed completion marker
+    /// (`OSC 133/633 D`) and that result is still current. Cleared when a
+    /// new command begins (B/C), so stale exit codes never drive titles.
+    completed: bool,
+    /// Current readiness for a new command/agent injection. Distinct from
+    /// `completed`: it stays true through D/A/B, and is cleared only when
+    /// a command actually starts running (C) or the shell is unobserved.
+    /// D alone is a safe fallback that marks readiness.
+    ready: bool,
     /// Cwd reported by an OSC 633 `P;Cwd=…` marker, if any. `None` when
     /// the shell never reported one (then the caller's `/proc` lookup is
     /// the source of truth, as before). Cwd is the one thing a marker can
@@ -23,6 +32,8 @@ impl ShellState {
         ShellState {
             phase: Phase::Prompt,
             last_exit: None,
+            completed: false,
+            ready: false,
             cwd: None,
         }
     }
@@ -31,8 +42,33 @@ impl ShellState {
         self.phase
     }
 
-    pub fn last_exit(&self) -> Option<u32> {
+    pub fn last_exit(&self) -> Option<i32> {
         self.last_exit
+    }
+
+    pub fn completed(&self) -> bool {
+        self.completed
+    }
+
+    /// Current readiness (distinct from the last command result).
+    pub fn ready(&self) -> bool {
+        self.ready
+    }
+
+    pub fn reported(&self) -> bool {
+        self.ready
+    }
+
+    pub fn reported_prompt(&self) -> bool {
+        self.ready
+    }
+
+    pub fn has_reported(&self) -> bool {
+        self.ready
+    }
+
+    pub fn prompt_reported(&self) -> bool {
+        self.ready
     }
 
     /// Cwd reported by the shell, if it sent `OSC 633 P;Cwd=…`.
@@ -54,16 +90,42 @@ impl ShellState {
             None => (body.as_str(), None),
         };
         match kind {
-            "A" => self.phase = Phase::Prompt,
-            "B" => self.phase = Phase::Input,
-            "C" => self.phase = Phase::Running,
+            "A" => {
+                self.phase = Phase::Prompt;
+                // A prompt marker does not by itself clear a just-finished
+                // command result: D->A preserves the reported exit code.
+            }
+            "B" => {
+                self.phase = Phase::Input;
+                // A new command is beginning: stale completion/result no
+                // longer describe the current prompt, but the shell stays
+                // ready until it actually starts running (C).
+                self.completed = false;
+                self.last_exit = None;
+            }
+            "C" => {
+                self.phase = Phase::Running;
+                self.completed = false;
+                self.ready = false;
+                self.last_exit = None;
+            }
             "D" => {
                 self.phase = Phase::Prompt;
-                if let Some(a) = arg {
-                    if let Ok(code) = a.parse::<u32>() {
-                        self.last_exit = Some(code);
+                // Consume the first semicolon-delimited field after D.
+                // Absent/empty/malformed/overflow => None, resetting any
+                // stale verified status (no inferred outcome).
+                self.last_exit = arg.and_then(|a| {
+                    let field = a.split(';').next().unwrap_or(a);
+                    if field.is_empty() {
+                        None
+                    } else {
+                        field.parse::<i32>().ok()
                     }
-                }
+                });
+                // Shell-reported completion is tracked independently of
+                // whether a numeric exit code was carried.
+                self.completed = true;
+                self.ready = true;
             }
             _ => {}
         }

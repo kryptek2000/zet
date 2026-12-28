@@ -40,6 +40,8 @@ use std::ffi::c_void;
 use std::fmt;
 
 use zet_gpu::quad::Rgba;
+use zet_gpu::renderer::GhosttyCursorShape;
+use zet_gpu::theme::APERTURE_INSTRUMENT;
 pub type GhosttyCell = zet_gpu::renderer::GhosttyCell;
 pub type GhosttyFrame = zet_gpu::renderer::GhosttyFrame;
 pub type GhosttyCellWide = zet_gpu::renderer::GhosttyCellWide;
@@ -107,6 +109,17 @@ const FORMATTER_FORMAT_PLAIN: i32 = 0;
 // `GhosttyTerminalScrollViewportTag` (`terminal.h`): DELTA = 2.
 // A negative delta moves up into scrollback; positive moves down toward live.
 const GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA: i32 = 2;
+
+// `GhosttyCursorStyle` (`types.h`): BAR = 0, BLOCK = 1, UNDERLINE = 2,
+// BLOCK_HOLLOW = 3. `visual_style` is the C enum value itself; mapping is a
+// safe integer match with solid block as the fallback for unknown values.
+const GHOSTTY_CURSOR_STYLE_BAR: i32 = 0;
+const GHOSTTY_CURSOR_STYLE_BLOCK: i32 = 1;
+const GHOSTTY_CURSOR_STYLE_UNDERLINE: i32 = 2;
+const GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW: i32 = 3;
+// `GhosttyTerminalOption`: DEFAULT_CURSOR_STYLE = 23 (terminal.h).
+#[cfg(test)]
+const TERMINAL_OPT_DEFAULT_CURSOR_STYLE: i32 = 23;
 
 // `GhosttySearchStatus` (`search.h`): RUNNING=0, FEED_REQUIRED=1, COMPLETE=2.
 const SEARCH_STATUS_RUNNING: i32 = 0;
@@ -820,8 +833,7 @@ struct GhosttyRenderStateCursor {
     visible: bool,
     blinking: bool,
     password_input: bool,
-    /// Decoded by the library; ZET draws a block cursor regardless.
-    #[allow(dead_code)]
+    /// Pinned `GhosttyCursorStyle` from the same render-state cursor snapshot.
     visual_style: i32,
 }
 
@@ -1560,6 +1572,12 @@ struct SearchState {
 #[derive(Default)]
 struct PtyReplySink {
     replies: RefCell<Vec<Vec<u8>>>,
+    /// Bytes contributed by replies generated during the current feed.
+    feed_bytes: RefCell<usize>,
+    /// Callbacks (replies) generated during the current feed.
+    feed_callbacks: RefCell<usize>,
+    /// Set when the current feed exceeded the per-feed reply budget.
+    overflowed: RefCell<bool>,
     search: SearchState,
 }
 
@@ -1569,15 +1587,84 @@ extern "C" fn on_write_pty(
     data: *const u8,
     len: usize,
 ) {
-    if userdata.is_null() || data.is_null() || len == 0 {
+    if userdata.is_null() || len == 0 {
         return;
     }
     // SAFETY: `userdata` is the address of the sink owned by the terminal that
     // registered it, and the library invokes this callback synchronously from
     // `ghostty_terminal_vt_write`, while no Rust borrow of the sink is held.
     let sink = unsafe { &*(userdata as *const PtyReplySink) };
-    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+
+    // Per-feed reply budget: 64 KiB of bytes and 4,096 callbacks. A single
+    // excess rejects the whole pending batch (including any retained earlier
+    // replies) instead of truncating or keeping a prefix.
+    const REPLY_BYTE_LIMIT: usize = 64 * 1024;
+    const REPLY_CALLBACK_LIMIT: usize = 4096;
+
+    // Reject an invalid pointer or oversized callback before touching the
+    // pointer: `slice::from_raw_parts` must never see a null pointer or a
+    // length above the per-feed byte limit.
+    if data.is_null() || len > REPLY_BYTE_LIMIT {
+        sink.replies.borrow_mut().clear();
+        *sink.feed_bytes.borrow_mut() = 0;
+        *sink.feed_callbacks.borrow_mut() = 0;
+        *sink.overflowed.borrow_mut() = true;
+        return;
+    }
+
+    // If this feed already overflowed, stay empty for the rest of the feed.
+    if *sink.overflowed.borrow() {
+        sink.replies.borrow_mut().clear();
+        *sink.feed_bytes.borrow_mut() = 0;
+        *sink.feed_callbacks.borrow_mut() = 0;
+        return;
+    }
+
+    let current_callbacks = *sink.feed_callbacks.borrow();
+    let current_bytes = *sink.feed_bytes.borrow();
+
+    // Checked arithmetic: a wrapped accumulator must fail closed instead of
+    // wrapping to zero and retaining a reply.
+    let next_callbacks = match current_callbacks.checked_add(1) {
+        Some(v) => v,
+        None => {
+            sink.replies.borrow_mut().clear();
+            *sink.feed_bytes.borrow_mut() = 0;
+            *sink.feed_callbacks.borrow_mut() = 0;
+            *sink.overflowed.borrow_mut() = true;
+            return;
+        }
+    };
+    let next_bytes = match current_bytes.checked_add(len) {
+        Some(v) => v,
+        None => {
+            sink.replies.borrow_mut().clear();
+            *sink.feed_bytes.borrow_mut() = 0;
+            *sink.feed_callbacks.borrow_mut() = 0;
+            *sink.overflowed.borrow_mut() = true;
+            return;
+        }
+    };
+
+    if next_callbacks > REPLY_CALLBACK_LIMIT || next_bytes > REPLY_BYTE_LIMIT {
+        // Reject the whole pending batch.
+        sink.replies.borrow_mut().clear();
+        *sink.feed_bytes.borrow_mut() = 0;
+        *sink.feed_callbacks.borrow_mut() = 0;
+        *sink.overflowed.borrow_mut() = true;
+        return;
+    }
+
+    // Only construct the slice once all guards have passed.
+    let bytes = if len == 0 {
+        &[] as &[u8]
+    } else {
+        unsafe { std::slice::from_raw_parts(data, len) }
+    };
+
     sink.replies.borrow_mut().push(bytes.to_vec());
+    *sink.feed_bytes.borrow_mut() = next_bytes;
+    *sink.feed_callbacks.borrow_mut() = next_callbacks;
 }
 
 pub struct GhosttyTerminal {
@@ -1630,6 +1717,18 @@ pub struct GhosttyTerminal {
     fail_row_cell_bg_color: std::cell::Cell<bool>,
     #[cfg(test)]
     fail_row_cell_graphemes_out_of_space: std::cell::Cell<bool>,
+}
+
+/// Map the pinned `GhosttyCursorStyle` integer to the renderer shape. Unknown
+/// values fall back to the existing solid block cursor.
+fn cursor_shape_from_ghostty(visual_style: i32) -> GhosttyCursorShape {
+    match visual_style {
+        GHOSTTY_CURSOR_STYLE_BAR => GhosttyCursorShape::Bar,
+        GHOSTTY_CURSOR_STYLE_BLOCK => GhosttyCursorShape::Block,
+        GHOSTTY_CURSOR_STYLE_UNDERLINE => GhosttyCursorShape::Underline,
+        GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW => GhosttyCursorShape::HollowBlock,
+        _ => GhosttyCursorShape::Block,
+    }
 }
 
 impl GhosttyTerminal {
@@ -1786,14 +1885,30 @@ impl GhosttyTerminal {
     /// of failing. Everything that can fail is checked at the call sites that
     /// actually report a result (construction, resize, render state).
     pub fn feed(&mut self, bytes: &[u8]) {
+        // Reset the per-feed reply budget for this feed. Retained (previously
+        // unconsumed) replies stay in the sink; their bytes are not counted
+        // against this feed's budget, but an overflow still rejects the whole
+        // pending batch.
+        *self.replies.feed_bytes.borrow_mut() = 0;
+        *self.replies.feed_callbacks.borrow_mut() = 0;
+        *self.replies.overflowed.borrow_mut() = false;
         unsafe { ghostty_terminal_vt_write(self.term, bytes.as_ptr(), bytes.len()) }
         self.mouse_dirty = true;
         self.note_terminal_mutation();
     }
 
+    /// Whether the most recent feed exceeded the per-feed reply budget.
+    pub fn reply_overflowed(&self) -> bool {
+        *self.replies.overflowed.borrow()
+    }
+
     /// Take the responses produced since the last call, in program order.
     pub fn take_replies(&mut self) -> Vec<Vec<u8>> {
-        std::mem::take(&mut *self.replies.replies.borrow_mut())
+        let out = std::mem::take(&mut *self.replies.replies.borrow_mut());
+        *self.replies.feed_bytes.borrow_mut() = 0;
+        *self.replies.feed_callbacks.borrow_mut() = 0;
+        *self.replies.overflowed.borrow_mut() = false;
+        out
     }
 
     fn note_terminal_mutation(&mut self) {
@@ -3482,11 +3597,21 @@ impl GhosttyTerminal {
     /// unchanged; this separate path is used only by experimental Ghostty
     /// rendering.
     pub fn frame_rich_with_background(&mut self) -> Result<(GhosttyRichFrame, Rgba), GhosttyError> {
+        let (frame, background, _shape) = self.frame_rich_snapshot_with_background()?;
+        Ok((frame, background))
+    }
+
+    /// Additive rich snapshot carrying the cursor shape from the same
+    /// render-state update as the frame and background. The legacy
+    /// [`Self::frame_rich_with_background`] wrapper remains block-default.
+    pub fn frame_rich_snapshot_with_background(
+        &mut self,
+    ) -> Result<(GhosttyRichFrame, Rgba, GhosttyCursorShape), GhosttyError> {
         let theme_background = theme_background_rgb();
         let mut background =
             Rgba::from_srgb8(theme_background.r, theme_background.g, theme_background.b);
-        let frame = self.frame_rich_internal(&mut background)?;
-        Ok((frame, background))
+        let (frame, cursor_shape) = self.frame_rich_internal(&mut background)?;
+        Ok((frame, background, cursor_shape))
     }
 
     /// Build a rich frame with the same resolved-color defaults and cursor
@@ -3495,7 +3620,7 @@ impl GhosttyTerminal {
     fn frame_rich_internal(
         &mut self,
         background_out: &mut Rgba,
-    ) -> Result<GhosttyRichFrame, GhosttyError> {
+    ) -> Result<(GhosttyRichFrame, GhosttyCursorShape), GhosttyError> {
         unsafe {
             check_result(
                 "ghostty_render_state_update",
@@ -3555,24 +3680,48 @@ impl GhosttyTerminal {
             ghostty_render_state_row_cells_free(cells);
             filled?;
 
+            let cursor_shape = cursor_shape_from_ghostty(cursor.visual_style);
             let (cursor_x, cursor_y, cursor_visible) = if cursor.viewport_has_value {
                 let (x, y) = (cursor.viewport_x, cursor.viewport_y);
                 if x >= cols || y >= rows {
                     return Err(GhosttyError::CursorOutOfBounds { x, y, cols, rows });
                 }
-                (x as usize, y as usize, cursor.visible)
+                let mut cursor_x = x as usize;
+                let cursor_y = y as usize;
+                // Normalize a validated wide-tail cursor to its lead cell using
+                // the same decoded frame cells. An invalid/orphan pair is left
+                // untouched so the renderer can fail safe.
+                if cursor.wide_tail && x > 0 {
+                    let lead = (x - 1) as usize;
+                    let cols_usize = cols as usize;
+                    let row_base = cursor_y.saturating_mul(cols_usize);
+                    if let (Some(lead_cell), Some(tail_cell)) = (
+                        frame_cells.get(row_base.saturating_add(lead)),
+                        frame_cells.get(row_base.saturating_add(x as usize)),
+                    ) {
+                        if lead_cell.wide == GhosttyCellWide::Wide
+                            && tail_cell.wide == GhosttyCellWide::SpacerTail
+                        {
+                            cursor_x = lead;
+                        }
+                    }
+                }
+                (cursor_x, cursor_y, cursor.visible)
             } else {
                 (0, 0, false)
             };
 
-            Ok(GhosttyRichFrame {
-                cols: cols as usize,
-                rows: rows as usize,
-                cells: frame_cells,
-                cursor_x,
-                cursor_y,
-                cursor_visible,
-            })
+            Ok((
+                GhosttyRichFrame {
+                    cols: cols as usize,
+                    rows: rows as usize,
+                    cells: frame_cells,
+                    cursor_x,
+                    cursor_y,
+                    cursor_visible,
+                },
+                cursor_shape,
+            ))
         }
     }
 
@@ -3973,9 +4122,13 @@ impl GhosttyTerminal {
         };
         Ok(GhosttyCell {
             ch,
-            fg: if selected { Rgba::WHITE } else { fg },
+            fg: if selected {
+                APERTURE_INSTRUMENT.space
+            } else {
+                fg
+            },
             bg: if selected {
-                Some(Rgba::from_hex(0x0E2333))
+                Some(APERTURE_INSTRUMENT.cyan)
             } else {
                 bg
             },
@@ -4054,7 +4207,11 @@ impl GhosttyTerminal {
             .unwrap_or(defaults.foreground);
         let bg = bg_color.map(linear_ghostty_color);
         let (fg, bg, inverse) = if selected {
-            (Rgba::WHITE, Some(Rgba::from_hex(0x0E2333)), false)
+            (
+                APERTURE_INSTRUMENT.space,
+                Some(APERTURE_INSTRUMENT.cyan),
+                false,
+            )
         } else {
             (fg, bg, style.flags & STYLE_FLAG_INVERSE != 0)
         };
@@ -4102,7 +4259,11 @@ impl GhosttyTerminal {
             .unwrap_or(defaults.foreground);
         let bg = bg_color.map(linear_ghostty_color);
         let (fg, bg, inverse) = if selected {
-            (Rgba::WHITE, Some(Rgba::from_hex(0x0E2333)), false)
+            (
+                APERTURE_INSTRUMENT.space,
+                Some(APERTURE_INSTRUMENT.cyan),
+                false,
+            )
         } else {
             (fg, bg, style.flags & STYLE_FLAG_INVERSE != 0)
         };
@@ -4959,12 +5120,163 @@ mod tests {
         let selected_frame = term.frame_rich_with_background().unwrap().0;
         let selected = selected_frame.cell(0, 0).unwrap();
         assert!(selected.selected);
-        assert_eq!(selected.fg, Rgba::WHITE);
-        assert_eq!(selected.bg, Some(Rgba::from_hex(0x0E2333)));
+        assert_eq!(selected.fg, Rgba::from_hex(0x05080E));
+        assert_eq!(selected.bg, Some(Rgba::from_hex(0x38D9FA)));
         assert!(
             !selected.inverse,
             "native selection is never composed as SGR inverse"
         );
+    }
+
+    #[test]
+    fn cursor_shape_mapping_follows_pinned_header_enum_and_unknown_falls_back() {
+        assert_eq!(
+            cursor_shape_from_ghostty(GHOSTTY_CURSOR_STYLE_BAR),
+            GhosttyCursorShape::Bar
+        );
+        assert_eq!(
+            cursor_shape_from_ghostty(GHOSTTY_CURSOR_STYLE_BLOCK),
+            GhosttyCursorShape::Block
+        );
+        assert_eq!(
+            cursor_shape_from_ghostty(GHOSTTY_CURSOR_STYLE_UNDERLINE),
+            GhosttyCursorShape::Underline
+        );
+        assert_eq!(
+            cursor_shape_from_ghostty(GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW),
+            GhosttyCursorShape::HollowBlock
+        );
+        for unknown in [-1, 4, 7, 99, i32::MIN, i32::MAX] {
+            assert_eq!(
+                cursor_shape_from_ghostty(unknown),
+                GhosttyCursorShape::Block,
+                "unknown GhosttyCursorStyle {unknown} must keep the solid block fallback"
+            );
+        }
+    }
+
+    #[test]
+    fn rich_snapshot_transports_pinned_decscusr_shapes_with_default_reset() {
+        let mut term = GhosttyTerminal::new(8, 3).unwrap();
+        assert_eq!(
+            term.frame_rich_snapshot_with_background().unwrap().2,
+            GhosttyCursorShape::Block,
+            "pinned default cursor style is block"
+        );
+
+        let cases = [
+            (b"\x1b[1 q".as_slice(), GhosttyCursorShape::Block),
+            (b"\x1b[2 q".as_slice(), GhosttyCursorShape::Block),
+            (b"\x1b[3 q".as_slice(), GhosttyCursorShape::Underline),
+            (b"\x1b[4 q".as_slice(), GhosttyCursorShape::Underline),
+            (b"\x1b[5 q".as_slice(), GhosttyCursorShape::Bar),
+            (b"\x1b[6 q".as_slice(), GhosttyCursorShape::Bar),
+        ];
+        for (bytes, expected) in cases {
+            term.feed(bytes);
+            let shape = term.frame_rich_snapshot_with_background().unwrap().2;
+            assert_eq!(
+                shape,
+                expected,
+                "DECSCUSR {:?} mapped incorrectly",
+                String::from_utf8_lossy(bytes)
+            );
+        }
+
+        term.feed(b"\x1b[0 q");
+        assert_eq!(
+            term.frame_rich_snapshot_with_background().unwrap().2,
+            GhosttyCursorShape::Block,
+            "DECSCUSR 0 restores the pinned default block style"
+        );
+        term.feed(b"\x1b[4 q");
+        assert_eq!(
+            term.frame_rich_snapshot_with_background().unwrap().2,
+            GhosttyCursorShape::Underline
+        );
+        term.feed(b"\x1b[ q");
+        assert_eq!(
+            term.frame_rich_snapshot_with_background().unwrap().2,
+            GhosttyCursorShape::Block,
+            "parameterless DECSCUSR reset restores the pinned default block style"
+        );
+    }
+
+    #[test]
+    fn hollow_default_cursor_style_is_reported_and_reset_restores_it() {
+        let mut term = GhosttyTerminal::new(8, 3).unwrap();
+        let hollow: i32 = GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW;
+        let result = unsafe {
+            ghostty_terminal_set(
+                term.term,
+                TERMINAL_OPT_DEFAULT_CURSOR_STYLE,
+                &hollow as *const i32 as *const c_void,
+            )
+        };
+        assert_eq!(result, RESULT_SUCCESS);
+        assert_eq!(
+            term.frame_rich_snapshot_with_background().unwrap().2,
+            GhosttyCursorShape::HollowBlock
+        );
+
+        term.feed(b"\x1b[2 q");
+        assert_eq!(
+            term.frame_rich_snapshot_with_background().unwrap().2,
+            GhosttyCursorShape::Block
+        );
+        term.feed(b"\x1b[0 q");
+        assert_eq!(
+            term.frame_rich_snapshot_with_background().unwrap().2,
+            GhosttyCursorShape::HollowBlock,
+            "DECSCUSR reset restores the configured hollow default"
+        );
+    }
+
+    #[test]
+    fn rich_snapshot_shape_frame_and_background_share_one_snapshot_with_hidden_cursor() {
+        let mut term = GhosttyTerminal::new(8, 3).unwrap();
+        term.feed(b"\x1b]11;rgb:11/22/33\x1b\\\x1b[4 qHi");
+        let (frame, background, shape) = term.frame_rich_snapshot_with_background().unwrap();
+        assert_eq!(background, Rgba::from_hex(0x112233));
+        assert_eq!(shape, GhosttyCursorShape::Underline);
+        assert_eq!(frame.cell(0, 0).unwrap().ch, 'H');
+        assert_eq!(frame.cell(1, 0).unwrap().ch, 'i');
+        assert!(frame.cursor_visible);
+
+        term.feed(b"\x1b[?25l");
+        let (hidden, hidden_background, hidden_shape) =
+            term.frame_rich_snapshot_with_background().unwrap();
+        assert!(
+            !hidden.cursor_visible,
+            "hidden cursor state must stay hidden"
+        );
+        assert_eq!(hidden_background, background);
+        assert_eq!(hidden_shape, GhosttyCursorShape::Underline);
+    }
+
+    #[test]
+    fn rich_snapshot_normalizes_wide_tail_cursor_to_lead() {
+        let mut term = GhosttyTerminal::new(8, 3).unwrap();
+        term.feed("中".as_bytes());
+        term.feed(b"\x1b[D");
+        let frame = term.frame_rich_snapshot_with_background().unwrap().0;
+        assert_eq!(frame.cursor_x, 0);
+        assert!(frame.cursor_visible);
+        assert_eq!(frame.cell(0, 0).unwrap().wide, GhosttyCellWide::Wide);
+        assert_eq!(frame.cell(1, 0).unwrap().wide, GhosttyCellWide::SpacerTail);
+    }
+
+    #[test]
+    fn rich_snapshot_scrolled_no_viewport_cursor_stays_hidden_and_keeps_shape() {
+        let mut term = GhosttyTerminal::new(4, 2).unwrap();
+        term.feed(b"\x1b[4 qa\r\nb\r\nc\r\nd\r\ne\r\nf");
+        term.scroll_viewport(-4).unwrap();
+        let (frame, _background, shape) = term.frame_rich_snapshot_with_background().unwrap();
+        assert!(
+            !frame.cursor_visible,
+            "cursor outside the scrolled viewport must stay hidden"
+        );
+        assert_eq!(shape, GhosttyCursorShape::Underline);
     }
 
     #[test]
@@ -5184,8 +5496,8 @@ mod tests {
         let cell = frame.cell(0, 0).unwrap();
         assert_eq!(cell.ch, 'Q');
         assert!(cell.selected);
-        assert_eq!(cell.fg, Rgba::WHITE);
-        assert_eq!(cell.bg, Some(Rgba::from_hex(0x0E2333)));
+        assert_eq!(cell.fg, Rgba::from_hex(0x05080E));
+        assert_eq!(cell.bg, Some(Rgba::from_hex(0x38D9FA)));
         assert!(
             !cell.inverse,
             "native selection must not be composed as SGR inverse"
@@ -7953,5 +8265,214 @@ mod tests {
             term.search_viewport_spans(20, 4).unwrap(),
             SearchSnapshot::Fresh(_)
         ));
+    }
+
+    /// A reply batch that exceeds the 64 KiB per-feed byte limit is rejected
+    /// in full: no earlier accepted reply survives in the pending batch.
+    #[test]
+    fn pty_reply_batch_rejects_byte_overflow_without_prefix() {
+        let mut sink = PtyReplySink::default();
+        // An earlier, otherwise-acceptable reply.
+        let accepted = [b'x'; 128];
+        super::on_write_pty(
+            std::ptr::null_mut(),
+            &mut sink as *mut PtyReplySink as *mut std::ffi::c_void,
+            accepted.as_ptr(),
+            accepted.len(),
+        );
+        // A single reply that pushes the batch over the 64 KiB limit while the
+        // callback count stays far below 4,096.
+        let overflowing = [b'y'; 64 * 1024 + 1];
+        super::on_write_pty(
+            std::ptr::null_mut(),
+            &mut sink as *mut PtyReplySink as *mut std::ffi::c_void,
+            overflowing.as_ptr(),
+            overflowing.len(),
+        );
+        assert!(
+            sink.replies.borrow().is_empty(),
+            "overflowed byte batch must be rejected in full, but retained {:?} replies",
+            sink.replies.borrow().len()
+        );
+        assert!(*sink.overflowed.borrow());
+    }
+
+    /// A reply batch that exceeds the 4,096 per-feed callback limit is
+    /// rejected in full: no earlier accepted reply survives in the pending
+    /// batch.
+    #[test]
+    fn pty_reply_batch_rejects_callback_overflow_without_prefix() {
+        let mut sink = PtyReplySink::default();
+        // Fill up to the accepted limit.
+        for _ in 0..4096 {
+            let byte = b"z";
+            super::on_write_pty(
+                std::ptr::null_mut(),
+                &mut sink as *mut PtyReplySink as *mut std::ffi::c_void,
+                byte.as_ptr(),
+                byte.len(),
+            );
+        }
+        // One more callback pushes the batch over the limit while total bytes
+        // stay far below 64 KiB.
+        let byte = b"w";
+        super::on_write_pty(
+            std::ptr::null_mut(),
+            &mut sink as *mut PtyReplySink as *mut std::ffi::c_void,
+            byte.as_ptr(),
+            byte.len(),
+        );
+        assert!(
+            sink.replies.borrow().is_empty(),
+            "overflowed callback batch must be rejected in full, but retained {:?} replies",
+            sink.replies.borrow().len()
+        );
+        assert!(*sink.overflowed.borrow());
+    }
+
+    /// Exactly 64 KiB across multiple callbacks is accepted in full, in
+    /// callback order, without overflow.
+    #[test]
+    fn pty_reply_batch_accepts_exact_byte_limit_in_order() {
+        let mut sink = PtyReplySink::default();
+        let chunk_count = 64usize;
+        for i in 0..chunk_count {
+            let chunk = [b'a' + (i as u8 % 26); 1024];
+            super::on_write_pty(
+                std::ptr::null_mut(),
+                &mut sink as *mut PtyReplySink as *mut std::ffi::c_void,
+                chunk.as_ptr(),
+                chunk.len(),
+            );
+        }
+        let replies = sink.replies.borrow();
+        assert_eq!(replies.len(), chunk_count);
+        assert_eq!(replies.iter().map(|r| r.len()).sum::<usize>(), 64 * 1024);
+        assert!(!*sink.overflowed.borrow());
+        for (i, reply) in replies.iter().enumerate() {
+            assert!(reply.iter().all(|&b| b == b'a' + (i as u8 % 26)));
+        }
+    }
+
+    /// Exactly 4,096 callbacks with aggregate bytes below 64 KiB are accepted
+    /// in full, in callback order, without overflow.
+    #[test]
+    fn pty_reply_batch_accepts_exact_callback_limit_in_order() {
+        let mut sink = PtyReplySink::default();
+        for i in 0..4096usize {
+            let byte = [b'a' + (i as u8 % 26)];
+            super::on_write_pty(
+                std::ptr::null_mut(),
+                &mut sink as *mut PtyReplySink as *mut std::ffi::c_void,
+                byte.as_ptr(),
+                byte.len(),
+            );
+        }
+        let replies = sink.replies.borrow();
+        assert_eq!(replies.len(), 4096);
+        assert_eq!(replies.iter().map(|r| r.len()).sum::<usize>(), 4096);
+        assert!(!*sink.overflowed.borrow());
+        for (i, reply) in replies.iter().enumerate() {
+            assert_eq!(reply, &[b'a' + (i as u8 % 26)]);
+        }
+    }
+
+    /// A fresh sink (drained/reset) accepts a full batch again after an
+    /// overflow rejected the previous one.
+    #[test]
+    fn pty_reply_batch_fresh_sink_accepts_after_overflow() {
+        let mut sink = PtyReplySink::default();
+        let overflowing = [b'y'; 64 * 1024 + 1];
+        super::on_write_pty(
+            std::ptr::null_mut(),
+            &mut sink as *mut PtyReplySink as *mut std::ffi::c_void,
+            overflowing.as_ptr(),
+            overflowing.len(),
+        );
+        assert!(sink.replies.borrow().is_empty());
+        assert!(*sink.overflowed.borrow());
+
+        // Fresh feed/sink resets the per-feed budget.
+        let mut fresh = PtyReplySink::default();
+        let chunk = [b'q'; 1024];
+        for _ in 0..64 {
+            super::on_write_pty(
+                std::ptr::null_mut(),
+                &mut fresh as *mut PtyReplySink as *mut std::ffi::c_void,
+                chunk.as_ptr(),
+                chunk.len(),
+            );
+        }
+        assert_eq!(fresh.replies.borrow().len(), 64);
+        assert_eq!(
+            fresh
+                .replies
+                .borrow()
+                .iter()
+                .map(|r| r.len())
+                .sum::<usize>(),
+            64 * 1024
+        );
+        assert!(!*fresh.overflowed.borrow());
+    }
+
+    /// Arithmetic in the reply budget must fail closed: when an accumulator is
+    /// already at `usize::MAX`, adding a valid one-byte reply must be treated
+    /// as overflow rather than wrapping to zero and retaining the reply.
+    #[test]
+    fn pty_reply_budget_byte_arithmetic_overflow_fails_closed() {
+        let mut sink = PtyReplySink::default();
+        *sink.feed_bytes.borrow_mut() = usize::MAX;
+        let byte = *b"q";
+        super::on_write_pty(
+            std::ptr::null_mut(),
+            &mut sink as *mut PtyReplySink as *mut std::ffi::c_void,
+            byte.as_ptr(),
+            byte.len(),
+        );
+        assert!(
+            sink.replies.borrow().is_empty(),
+            "wrapped byte arithmetic must not retain a reply, but retained {:?}",
+            sink.replies.borrow().len()
+        );
+        assert!(*sink.overflowed.borrow());
+    }
+
+    #[test]
+    fn pty_reply_sink_rejects_null_data_without_silently_retaining_prefix() {
+        let mut sink = PtyReplySink::default();
+        let byte = *b"p";
+        let userdata = &mut sink as *mut PtyReplySink as *mut std::ffi::c_void;
+        super::on_write_pty(std::ptr::null_mut(), userdata, byte.as_ptr(), byte.len());
+        super::on_write_pty(std::ptr::null_mut(), userdata, std::ptr::null(), 1);
+
+        assert!(
+            *sink.overflowed.borrow(),
+            "invalid nonempty callback must fail the whole feed"
+        );
+        assert!(
+            sink.replies.borrow().is_empty(),
+            "invalid callback must reject the already retained prefix"
+        );
+    }
+
+    /// Same invariant for the callback counter.
+    #[test]
+    fn pty_reply_budget_callback_arithmetic_overflow_fails_closed() {
+        let mut sink = PtyReplySink::default();
+        *sink.feed_callbacks.borrow_mut() = usize::MAX;
+        let byte = *b"q";
+        super::on_write_pty(
+            std::ptr::null_mut(),
+            &mut sink as *mut PtyReplySink as *mut std::ffi::c_void,
+            byte.as_ptr(),
+            byte.len(),
+        );
+        assert!(
+            sink.replies.borrow().is_empty(),
+            "wrapped callback arithmetic must not retain a reply, but retained {:?}",
+            sink.replies.borrow().len()
+        );
+        assert!(*sink.overflowed.borrow());
     }
 }

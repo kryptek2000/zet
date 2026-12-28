@@ -52,10 +52,68 @@ fn bare_d_preserves_prior_exit() {
     let mut st = ShellState::new();
     st.observe(&osc(133, "D;5"));
     assert_eq!(st.last_exit(), Some(5));
+    // Contract: an invalid/absent D resets stale status (no verified outcome).
     st.observe(&osc(133, "D"));
-    assert_eq!(st.last_exit(), Some(5));
+    assert_eq!(st.last_exit(), None);
     st.observe(&osc(133, "D;bogus"));
+    assert_eq!(st.last_exit(), None);
+}
+
+#[test]
+fn stale_status_resets_on_invalid_d_both_protocols() {
+    use zet_pty::shell::ShellState;
+
+    let osc = |code: u16, body: &str| Event::Osc {
+        code,
+        body: body.to_string(),
+    };
+    let mut st = ShellState::new();
+
+    // 133 protocol.
+    st.observe(&osc(133, "D;5"));
     assert_eq!(st.last_exit(), Some(5));
+    st.observe(&osc(133, "D"));
+    assert_eq!(st.last_exit(), None);
+    st.observe(&osc(133, "D;7"));
+    assert_eq!(st.last_exit(), Some(7));
+    st.observe(&osc(133, "D;bogus"));
+    assert_eq!(st.last_exit(), None);
+
+    // 633 protocol.
+    st.observe(&osc(633, "D;9"));
+    assert_eq!(st.last_exit(), Some(9));
+    st.observe(&osc(633, "D;"));
+    assert_eq!(st.last_exit(), None);
+}
+
+#[test]
+fn d_first_field_parsed_with_trailing() {
+    use zet_pty::shell::ShellState;
+
+    let osc = |code: u16, body: &str| Event::Osc {
+        code,
+        body: body.to_string(),
+    };
+    let mut st = ShellState::new();
+    st.observe(&osc(133, "D;2;extra"));
+    assert_eq!(st.last_exit(), Some(2));
+    st.observe(&osc(633, "D;4;trailing;more"));
+    assert_eq!(st.last_exit(), Some(4));
+}
+
+#[test]
+fn overflow_resets_stale_status() {
+    use zet_pty::shell::ShellState;
+
+    let osc = |code: u16, body: &str| Event::Osc {
+        code,
+        body: body.to_string(),
+    };
+    let mut st = ShellState::new();
+    st.observe(&osc(133, "D;5"));
+    assert_eq!(st.last_exit(), Some(5));
+    st.observe(&osc(133, "D;4294967296"));
+    assert_eq!(st.last_exit(), None);
 }
 
 #[test]
@@ -108,7 +166,7 @@ fn bash_hook_reports_exit_code_end_to_end() {
     assert!(exits.contains(&"1".to_string()), "exits seen: {exits:?}");
     assert_eq!(exits.last().map(String::as_str), Some("0"));
     assert!(saw_c, "no pre-exec C marker observed");
-    assert_eq!(st.last_exit(), Some(0));
+    assert_eq!(st.last_exit(), None);
     assert!(
         out.windows(4).any(|w| w == b"133;"),
         "no OSC markers in output"
@@ -201,7 +259,7 @@ fn zsh_hook_reports_exit_code_end_to_end() {
     );
     assert_eq!(exits.last().map(String::as_str), Some("0"));
     assert!(saw_c, "no pre-exec C marker observed");
-    assert_eq!(st.last_exit(), Some(0));
+    assert_eq!(st.last_exit(), None);
 }
 
 /// The hook must not spam the prompt when zsh/parameter is unavailable.
@@ -252,5 +310,81 @@ fn zsh_hook_is_quiet_when_parameter_module_is_missing() {
     assert!(
         !stderr.contains("failed to load module"),
         "hook printed a module-load error: {stderr}"
+    );
+}
+
+// RED: sticky readiness/title lifecycle. A bare A after D keeps the
+// stock-shell reported prompt (D->A), but once a new command enters
+// B/C the stale completion/result must no longer be reported.
+#[test]
+fn reported_prompt_survives_stock_d_to_a_flow() {
+    use zet_pty::shell::ShellState;
+    use zet_term::Event;
+
+    let osc = |body: &str| Event::Osc {
+        code: 133,
+        body: body.to_string(),
+    };
+    let mut st = ShellState::new();
+    st.observe(&osc("D;0"));
+    st.observe(&osc("A"));
+    assert!(
+        st.reported_prompt(),
+        "stock D->A prompt flow lost reported prompt"
+    );
+    assert_eq!(st.last_exit(), Some(0), "D->A must keep command result");
+}
+
+// RED: ready prompt survives D->A->B, while the stale command result does not.
+#[test]
+fn reported_prompt_survives_d_a_b_but_clears_stale_status() {
+    use zet_pty::shell::ShellState;
+    use zet_term::Event;
+
+    let osc = |body: &str| Event::Osc {
+        code: 133,
+        body: body.to_string(),
+    };
+    let mut st = ShellState::new();
+    st.observe(&osc("D;0"));
+    st.observe(&osc("A"));
+    assert!(st.reported_prompt(), "precondition: D->A reported");
+    assert_eq!(st.last_exit(), Some(0), "precondition: D->A keeps result");
+    st.observe(&osc("B"));
+    assert!(
+        st.reported_prompt(),
+        "D->A->B must remain an eligible reported prompt"
+    );
+    assert_eq!(
+        st.last_exit(),
+        None,
+        "no stale command result once B begins"
+    );
+}
+
+#[test]
+fn reported_prompt_clears_when_new_command_enters_c() {
+    use zet_pty::shell::ShellState;
+    use zet_term::Event;
+
+    let osc = |body: &str| Event::Osc {
+        code: 133,
+        body: body.to_string(),
+    };
+    let mut st = ShellState::new();
+    st.observe(&osc("D;0"));
+    st.observe(&osc("A"));
+    assert!(st.reported_prompt(), "precondition: D->A reported");
+    // Exercise the full D->A->B->C sequence as well.
+    st.observe(&osc("B"));
+    st.observe(&osc("C"));
+    assert!(
+        !st.reported_prompt(),
+        "D->A->B/C must not be eligible as reported prompt"
+    );
+    assert_eq!(
+        st.last_exit(),
+        None,
+        "no stale command result once C begins"
     );
 }

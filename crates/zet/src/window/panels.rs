@@ -15,6 +15,87 @@ pub enum Provenance {
     Unknown,
 }
 
+pub type StatusTone = zet_blocks::StatusTone;
+
+pub fn status_color(tone: StatusTone) -> zet_gpu::quad::Rgba {
+    match tone {
+        StatusTone::Success => zet_gpu::renderer::PANEL_TEAL,
+        StatusTone::Failure => zet_gpu::renderer::PANEL_RED,
+        StatusTone::Neutral => zet_gpu::renderer::PANEL_MUTED,
+    }
+}
+
+pub fn status_ink(tone: StatusTone) -> zet_gpu::quad::Rgba {
+    status_color(tone)
+}
+
+pub fn tone_color(tone: StatusTone) -> zet_gpu::quad::Rgba {
+    status_color(tone)
+}
+
+pub fn color_for_status(tone: StatusTone) -> zet_gpu::quad::Rgba {
+    status_color(tone)
+}
+
+pub fn status_tone_color(tone: StatusTone) -> zet_gpu::quad::Rgba {
+    status_color(tone)
+}
+
+pub fn status_tone(status: zet_blocks::ExitStatus) -> StatusTone {
+    status.tone()
+}
+
+pub fn exit_status_color(status: zet_blocks::ExitStatus) -> zet_gpu::quad::Rgba {
+    status_color(status.tone())
+}
+
+/// Color for a selected rail command's status-bearing text. Neutral uses
+/// the shared `status_color` even when selected; focus chrome may stay cyan.
+pub fn rail_command_status_ink(tone: StatusTone, selected: bool) -> zet_gpu::quad::Rgba {
+    if tone == StatusTone::Failure {
+        zet_gpu::renderer::PANEL_RED
+    } else if selected && tone != StatusTone::Neutral {
+        zet_gpu::renderer::PANEL_CYAN
+    } else {
+        status_color(tone)
+    }
+}
+
+/// Alias for `rail_command_status_ink`.
+pub fn rail_command_exit_ink(tone: StatusTone, selected: bool) -> zet_gpu::quad::Rgba {
+    rail_command_status_ink(tone, selected)
+}
+
+/// Alias for `rail_command_status_ink`.
+pub fn expanded_exit_ink(tone: StatusTone, selected: bool) -> zet_gpu::quad::Rgba {
+    rail_command_status_ink(tone, selected)
+}
+
+/// Alias for `rail_command_status_ink`.
+pub fn selected_rail_command_status_ink(tone: StatusTone, selected: bool) -> zet_gpu::quad::Rgba {
+    rail_command_status_ink(tone, selected)
+}
+
+pub fn command_status_color(status: zet_blocks::ExitStatus) -> zet_gpu::quad::Rgba {
+    status_color(status.tone())
+}
+
+pub fn status_classification(status: zet_blocks::ExitStatus) -> StatusTone {
+    status.tone()
+}
+
+pub fn classify_status(status: zet_blocks::ExitStatus) -> StatusTone {
+    status.tone()
+}
+
+pub fn exit_status_tone(status: zet_blocks::ExitStatus) -> StatusTone {
+    status.tone()
+}
+
+pub fn command_status_tone(status: zet_blocks::ExitStatus) -> StatusTone {
+    status.tone()
+}
+
 /// One row in a panel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PanelRow {
@@ -53,11 +134,51 @@ pub struct CommandRow {
     pub id: i64,
     pub session: String,
     pub command: String,
-    pub exit: String,
+    pub exit_status: zet_blocks::ExitStatus,
     pub duration: String,
     pub cwd: String,
-    pub git_branch: String,
+    pub command_provenance: zet_blocks::CommandProvenance,
+    pub git_branch: zet_blocks::GitBranch,
     pub provenance: Provenance,
+}
+
+/// Leave room for command text even in compact evidence rows.
+pub(super) fn labeled_command(
+    provenance: zet_blocks::CommandProvenance,
+    command: &str,
+    cells: usize,
+) -> String {
+    let label = provenance.label();
+    let prefix = if cells >= label.len() + 9 {
+        label
+    } else {
+        match provenance {
+            zet_blocks::CommandProvenance::Reconstructed => "[cmd:grid]",
+            zet_blocks::CommandProvenance::Unknown => "[cmd:?]",
+        }
+    };
+    truncate_to_cells(&format!("{prefix} {}", single_line(command)), cells)
+}
+
+impl CommandRow {
+    pub fn labeled_command(&self, cells: usize) -> String {
+        labeled_command(self.command_provenance, &self.command, cells)
+    }
+
+    pub fn summary(&self, cells: usize) -> String {
+        let command = self.labeled_command(cells);
+        if text_cells(&command) >= cells
+            || matches!(self.git_branch, zet_blocks::GitBranch::Unknown)
+        {
+            return command;
+        }
+        let tag = self.git_branch.tag();
+        if text_cells(&command) + text_cells(&tag) <= cells {
+            format!("{command}{tag}")
+        } else {
+            command
+        }
+    }
 }
 
 /// Whether the cross-session timeline was actually readable from the
@@ -869,10 +990,22 @@ mod inspector_layout_tests {
             id,
             session: session.to_string(),
             command: text.to_string(),
-            exit: exit.to_string(),
+            exit_status: if exit == "—" {
+                zet_blocks::ExitStatus::Unknown
+            } else if let Some(code) = exit.strip_suffix(" (legacy/unverified)") {
+                code.trim()
+                    .parse::<i32>()
+                    .map(zet_blocks::ExitStatus::Legacy)
+                    .unwrap_or(zet_blocks::ExitStatus::Unknown)
+            } else {
+                exit.parse::<i32>()
+                    .map(zet_blocks::ExitStatus::Known)
+                    .unwrap_or(zet_blocks::ExitStatus::Unknown)
+            },
             duration: duration.to_string(),
             cwd: "/tmp".to_string(),
-            git_branch: String::new(),
+            command_provenance: zet_blocks::CommandProvenance::Unknown,
+            git_branch: zet_blocks::GitBranch::Unknown,
             provenance: Provenance::Observed,
         }
     }
@@ -1024,6 +1157,25 @@ mod inspector_layout_tests {
     }
 
     #[test]
+    fn compact_rows_only_show_complete_branch_tags() {
+        let mut row = command(1, "s", "ls", "0", "7ms");
+        row.git_branch = zet_blocks::GitBranch::QueriedAtPump("topic".into());
+        assert_eq!(row.summary(12), "[cmd:?] ls");
+        assert_eq!(
+            row.summary(80),
+            "[command unknown] ls [branch Git query at pump: topic]"
+        );
+        row.command_provenance = zet_blocks::CommandProvenance::Reconstructed;
+        assert_eq!(row.summary(16), "[cmd:grid] ls");
+        row.git_branch = zet_blocks::GitBranch::Legacy("old".into());
+        let rows = timeline_display_rows(&[row], 24, false, 100);
+        assert_eq!(
+            rows[0].command_text,
+            "[command reconstructed] ls [branch legacy/unverified: old]"
+        );
+    }
+
+    #[test]
     fn thirty_two_column_rows_keep_a_readable_command_summary() {
         let layout = timeline_row_layout(32, "0", "14ms");
         assert_eq!(layout.command_col, TIMELINE_COMMAND_COL);
@@ -1051,7 +1203,10 @@ mod inspector_layout_tests {
         );
         assert_eq!(rows[0].index_label, "01");
         assert_eq!(rows[0].session_badge, "S1");
-        assert_eq!(rows[0].command_text, sample);
+        assert_eq!(
+            rows[0].command_text,
+            layout.command_text(&format!("[cmd:?] {sample}"))
+        );
         assert_eq!(rows[0].status_text, None);
         assert!(rows[0].command_col >= 8);
     }
@@ -1481,6 +1636,10 @@ mod tests {
     }
 }
 
+pub fn recorded_cwd(cwd: &zet_blocks::Cwd) -> String {
+    sanitize_inspector_text(&cwd.to_string(), 64)
+}
+
 /// Remove control and escape sequences, collapse line breaks, and bound
 /// the result to `max_cells`. This keeps untrusted terminal text from
 /// affecting Inspector layout or injecting control sequences.
@@ -1737,7 +1896,8 @@ pub fn timeline_display_rows(
         .take(layout.visible_commands)
         .enumerate()
         .map(|(position, command)| {
-            let row_layout = timeline_row_layout(cols, &command.exit, &command.duration);
+            let row_layout =
+                timeline_row_layout(cols, &command.exit_status.to_string(), &command.duration);
             let status_text = row_layout
                 .status_col
                 .map(|_| row_layout.status.clone())
@@ -1750,11 +1910,11 @@ pub fn timeline_display_rows(
                     .get(position)
                     .cloned()
                     .unwrap_or_else(|| "S?".to_string()),
-                command_text: row_layout.command_text(&command.command),
+                command_text: command.summary(row_layout.command_budget),
                 command_col: row_layout.command_col,
                 status_text,
                 status_col: row_layout.status_col,
-                failed: !matches!(command.exit.as_str(), "0" | "—"),
+                failed: status_tone(command.exit_status) == StatusTone::Failure,
             }
         })
         .collect()
@@ -2222,7 +2382,8 @@ pub struct AgentRecordedEvidence {
     pub exit: String,
     pub duration: String,
     pub cwd: String,
-    pub git_branch: String,
+    pub command_provenance: zet_blocks::CommandProvenance,
+    pub git_branch: zet_blocks::GitBranch,
     pub output: Option<String>,
     pub output_truncated: bool,
     pub available: bool,
@@ -2385,7 +2546,7 @@ pub fn agent_evidence_layout(
                 (
                     metadata_start,
                     AgentEvidenceRowKind::Command,
-                    format!("COMMAND: {}", ev.command),
+                    labeled_command(ev.command_provenance, &ev.command, width),
                 ),
                 (
                     metadata_start + 1,
@@ -2400,7 +2561,7 @@ pub fn agent_evidence_layout(
                 (
                     metadata_start + 3,
                     AgentEvidenceRowKind::Duration,
-                    format!("DURATION: {}", ev.duration),
+                    format!("DURATION: {}{}", ev.duration, ev.git_branch.tag()),
                 ),
             ] {
                 if row < status_row {
@@ -3071,10 +3232,11 @@ mod p4a3_panels_tests {
                 session: "s".to_string(),
                 command: "opencode run".to_string(),
                 output: "ok".to_string(),
-                exit_code: 0,
-                cwd: "/tmp".to_string(),
-                git_branch: String::new(),
-                duration_ms: 5,
+                exit_status: zet_blocks::ExitStatus::Known(0),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                command_provenance: zet_blocks::CommandProvenance::Unknown,
+                git_branch: zet_blocks::GitBranch::Unknown,
+                duration: zet_blocks::Duration::Observed(5),
             })
             .unwrap();
         let mut obs_store = zet_agent_observe::AgentObservationStore::new(8);

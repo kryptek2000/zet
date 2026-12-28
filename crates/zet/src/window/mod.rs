@@ -31,6 +31,8 @@ mod finalize;
 pub mod layout;
 mod mouse_report;
 pub mod panels;
+mod perf_activity;
+mod perf_stage;
 mod welcome;
 
 const HOOKS: [(&str, &str); 2] = [
@@ -43,7 +45,15 @@ const HOOKS: [(&str, &str); 2] = [
 const APP_CHROME_ROWS: usize = 3;
 
 fn shell_program() -> (String, Option<String>) {
-    let prog = std::env::var("SHELL").unwrap_or_else(|_| "bash".to_string());
+    shell_program_for(std::env::var("SHELL").ok().as_deref())
+}
+
+/// Resolve the shell program and its integration hook from an explicit
+/// `SHELL` value (or `None` for the default). Kept separate from
+/// `shell_program` so tests and callers can pass the value directly
+/// instead of mutating the process environment.
+fn shell_program_for(shell: Option<&str>) -> (String, Option<String>) {
+    let prog = shell.unwrap_or("bash").to_string();
     let stem = std::path::Path::new(&prog)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -80,12 +90,24 @@ struct Tab {
     term: Terminal,
     shell_state: ShellState,
     session_id: u64,
-    rx: Option<Receiver<Vec<u8>>>,
+    rx: Option<Receiver<(Vec<u8>, std::time::Instant)>>,
     dead: bool,
     /// Set by the first `finalize_tab_for_closure` call. Shutdown is
     /// idempotent: a second pass must not re-report recorder loss,
     /// persistence failures, or incomplete delivery.
     finalized: bool,
+    /// Per-tab terminal engine failure. A feed or frame failure on one tab
+    /// is isolated here instead of poisoning the app-global `engine_error`,
+    /// so other tabs remain usable.
+    engine_error: Option<String>,
+    #[cfg(test)]
+    test_feed_error_chunk: Option<usize>,
+    #[cfg(test)]
+    test_resize_error: bool,
+    #[cfg(test)]
+    test_resize_reply_write_error: bool,
+    #[cfg(test)]
+    test_frame_error: bool,
     erase: u8,
     recorder: Option<zet_blocks::Recorder>,
     ghost: zet_suggest::Ghost,
@@ -113,6 +135,8 @@ struct Tab {
     ghostty_frame: Option<zet_gpu::renderer::GhosttyRichFrame>,
     #[cfg(feature = "ghostty-vt")]
     ghostty_background: Option<zet_gpu::quad::Rgba>,
+    #[cfg(feature = "ghostty-vt")]
+    ghostty_cursor_shape: zet_gpu::renderer::GhosttyCursorShape,
 }
 
 /// Scrollback find state (per tab): the query, absolute-row matches,
@@ -155,17 +179,42 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static TEST_CLIPBOARD_FAILURE: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
+    static TEST_CLIPBOARD_STALE_READBACK: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+    static TEST_CLIPBOARD_OWNER_ACTIVE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(not(test))]
+thread_local! {
+    // Linux clipboards are hosted by the application that wrote them. Keep
+    // this owner alive on the UI thread so other applications can request the
+    // copied text after the write returns.
+    static OS_CLIPBOARD_OWNER: std::cell::RefCell<Option<arboard::Clipboard>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(all(test, feature = "ghostty-vt"))]
 fn reset_test_clipboard(value: Option<&str>) {
     TEST_CLIPBOARD.with(|clip| *clip.borrow_mut() = value.map(str::to_string));
     TEST_CLIPBOARD_FAILURE.with(|failure| *failure.borrow_mut() = None);
+    TEST_CLIPBOARD_STALE_READBACK.with(|stale| *stale.borrow_mut() = None);
+    TEST_CLIPBOARD_OWNER_ACTIVE.with(|active| active.set(false));
+}
+
+#[cfg(all(test, feature = "ghostty-vt"))]
+fn next_test_clipboard_write_leaves_stale_text(text: &str) {
+    TEST_CLIPBOARD_STALE_READBACK.with(|stale| *stale.borrow_mut() = Some(text.to_string()));
 }
 
 #[cfg(all(test, feature = "ghostty-vt"))]
 fn test_clipboard() -> Option<String> {
     TEST_CLIPBOARD.with(|clip| clip.borrow().clone())
+}
+
+#[cfg(all(test, feature = "ghostty-vt"))]
+fn test_clipboard_owner_active() -> bool {
+    TEST_CLIPBOARD_OWNER_ACTIVE.with(std::cell::Cell::get)
 }
 
 #[cfg(all(test, feature = "ghostty-vt"))]
@@ -182,7 +231,14 @@ fn clipboard_set_text(text: &str) -> Result<(), String> {
         if let Some(message) = failure.borrow_mut().take() {
             return Err(message);
         }
-        TEST_CLIPBOARD.with(|clip| *clip.borrow_mut() = Some(text.to_string()));
+        let stale = TEST_CLIPBOARD_STALE_READBACK.with(|value| value.borrow_mut().take());
+        TEST_CLIPBOARD
+            .with(|clip| *clip.borrow_mut() = Some(stale.unwrap_or_else(|| text.to_string())));
+        TEST_CLIPBOARD_OWNER_ACTIVE.with(|active| active.set(true));
+        let actual = TEST_CLIPBOARD.with(|clip| clip.borrow().clone());
+        if actual.as_deref() != Some(text) {
+            return Err("clipboard read-back mismatch".to_string());
+        }
         Ok(())
     })
 }
@@ -192,9 +248,81 @@ fn clipboard_set_text(text: &str) -> Result<(), String> {
 /// content.
 #[cfg(not(test))]
 fn clipboard_set_text(text: &str) -> Result<(), String> {
-    arboard::Clipboard::new()
-        .and_then(|mut clip| clip.set_text(text.to_string()))
-        .map_err(|e| e.to_string())
+    OS_CLIPBOARD_OWNER.with(|owner| {
+        let mut owner = owner.borrow_mut();
+        if owner.is_none() {
+            *owner = Some(arboard::Clipboard::new().map_err(|e| e.to_string())?);
+        }
+        let clipboard = owner
+            .as_mut()
+            .ok_or_else(|| "clipboard owner unavailable".to_string())?;
+        clipboard
+            .set_text(text.to_string())
+            .map_err(|e| e.to_string())?;
+        let actual = clipboard.get_text().map_err(|e| e.to_string())?;
+        if actual != text {
+            return Err("clipboard read-back mismatch".to_string());
+        }
+        Ok(())
+    })
+}
+
+type PtyOutputQueue = (
+    mpsc::SyncSender<(Vec<u8>, std::time::Instant)>,
+    mpsc::Receiver<(Vec<u8>, std::time::Instant)>,
+);
+
+/// Bounded PTY reader output queue: 256 chunks of at most 4096 bytes
+/// (1 MiB). The reader blocks once this is full and resumes losslessly
+/// after the receiver drains. The 4096-byte reader maximum is what keeps
+/// the chunk-count bound equivalent to a 1 MiB byte bound.
+const PTY_OUTPUT_QUEUE_CAPACITY: usize = 256;
+
+/// Construct the bounded queue used to carry PTY reader output.
+fn pty_output_queue() -> PtyOutputQueue {
+    mpsc::sync_channel(PTY_OUTPUT_QUEUE_CAPACITY)
+}
+
+fn submit_reply_batch(
+    replies: &[Vec<u8>],
+    mut write: impl FnMut(&[u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let total_len = replies.iter().map(Vec::len).sum();
+    let mut batch = Vec::with_capacity(total_len);
+    for reply in replies {
+        batch.extend_from_slice(reply);
+    }
+    if batch.is_empty() {
+        return Ok(());
+    }
+    write(&batch)
+}
+
+fn spawn_pty_reader(
+    reader: Box<dyn std::io::Read + Send>,
+    tx: mpsc::SyncSender<(Vec<u8>, std::time::Instant)>,
+    wake: impl Fn(usize, std::time::Instant) + Send + 'static,
+) {
+    std::thread::spawn(move || {
+        let mut reader = reader;
+        let mut buf = [0u8; 4096];
+        use std::io::Read;
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    // Capture the observation instant at true reader read
+                    // completion, before the bytes enter the channel.
+                    let observed = std::time::Instant::now();
+                    if tx.send((buf[..n].to_vec(), observed)).is_err() {
+                        break;
+                    }
+                    wake(n, observed);
+                }
+                Err(_) => break,
+            }
+        }
+    });
 }
 
 impl Tab {
@@ -232,29 +360,16 @@ impl Tab {
         let setup = setup_lines(&session_id, hook.as_deref());
         let _ = session.write_all(setup.as_bytes());
         let reader = session.clone_reader().unwrap();
-        let (tx, rx) = mpsc::channel::<Vec<u8>>();
-        std::thread::spawn(move || {
-            let mut reader = reader;
-            let mut buf = [0u8; 4096];
-            use std::io::Read;
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if tx.send(buf[..n].to_vec()).is_err() {
-                            break;
-                        }
-                        let _ = wake.send_event(());
-                    }
-                    Err(_) => break,
-                }
-            }
+        let (tx, rx) = pty_output_queue();
+        spawn_pty_reader(reader, tx, move |_, _| {
+            let _ = wake.send_event(());
         });
-        let recorder = zet_blocks::Store::open_default()
-            .map(|store| zet_blocks::Recorder::new(store, &session_id))
-            .ok();
+        let recorder =
+            zet_blocks::Store::open_default_with_busy_timeout(std::time::Duration::from_millis(50))
+                .map(|store| zet_blocks::Recorder::new(store, &session_id))
+                .ok();
         let ghost = zet_suggest::Ghost::new(
-            zet_blocks::Store::open_default()
+            zet_blocks::Store::open_default_with_busy_timeout(std::time::Duration::from_millis(50))
                 .or_else(|_| zet_blocks::Store::open_in_memory())
                 .expect("in-memory store"),
         );
@@ -267,6 +382,15 @@ impl Tab {
             rx: Some(rx),
             dead: false,
             finalized: false,
+            engine_error: None,
+            #[cfg(test)]
+            test_feed_error_chunk: None,
+            #[cfg(test)]
+            test_resize_error: false,
+            #[cfg(test)]
+            test_resize_reply_write_error: false,
+            #[cfg(test)]
+            test_frame_error: false,
             erase,
             recorder,
             ghost,
@@ -304,6 +428,8 @@ impl Tab {
             ghostty_frame: None,
             #[cfg(feature = "ghostty-vt")]
             ghostty_background: None,
+            #[cfg(feature = "ghostty-vt")]
+            ghostty_cursor_shape: zet_gpu::renderer::GhosttyCursorShape::Block,
         })
     }
 }
@@ -401,8 +527,10 @@ struct MissionLinkView {
     provenance: String,
     available: bool,
     command: Option<String>,
-    exit: Option<i32>,
-    duration: Option<u64>,
+    exit: Option<String>,
+    duration: Option<zet_blocks::Duration>,
+    command_provenance: zet_blocks::CommandProvenance,
+    git_branch: zet_blocks::GitBranch,
 }
 
 /// Single-owner mission state for the native UI. `rusqlite::Connection` is
@@ -505,8 +633,15 @@ impl MissionState {
                             provenance: link.provenance,
                             available: link.available,
                             command: block.as_ref().map(|b| b.command.clone()),
-                            exit: block.as_ref().map(|b| b.exit_code),
-                            duration: block.as_ref().map(|b| b.duration_ms),
+                            exit: block.as_ref().map(|b| b.exit_status.to_string()),
+                            duration: block.as_ref().map(|b| b.duration),
+                            command_provenance: block
+                                .as_ref()
+                                .map_or(zet_blocks::CommandProvenance::Unknown, |b| {
+                                    b.command_provenance
+                                }),
+                            git_branch: block
+                                .map_or(zet_blocks::GitBranch::Unknown, |b| b.git_branch),
                         }
                     })
                     .collect();
@@ -759,6 +894,189 @@ fn ghostty_flatten_match_spans(
     out
 }
 
+/// Single authoritative window title decision. Process death has precedence
+/// over any prior shell-reported exit code.
+pub fn window_title(
+    shell_name: &str,
+    dead: bool,
+    agent_busy: bool,
+    goal_mode: bool,
+    tab_count: usize,
+    active_index: usize,
+    shell_state: &zet_pty::shell::ShellState,
+) -> String {
+    let mode = if agent_busy {
+        " (agent…)"
+    } else if goal_mode {
+        " (agent)"
+    } else {
+        ""
+    };
+    let tabs = if tab_count > 1 {
+        format!(" [{}/{}]", active_index + 1, tab_count)
+    } else {
+        String::new()
+    };
+    if dead {
+        format!("ZET — {} (exited){mode}{tabs}", shell_name)
+    } else if shell_state.completed() {
+        if let Some(code) = shell_state.last_exit() {
+            format!("ZET — {} (exit {code}){mode}{tabs}", shell_name)
+        } else {
+            format!("ZET — {}{mode}{tabs}", shell_name)
+        }
+    } else {
+        format!("ZET — {}{mode}{tabs}", shell_name)
+    }
+}
+
+/// Alias for the single authoritative window title decision.
+pub fn title_for(
+    shell_name: &str,
+    dead: bool,
+    agent_busy: bool,
+    goal_mode: bool,
+    tab_count: usize,
+    active_index: usize,
+    shell_state: &zet_pty::shell::ShellState,
+) -> String {
+    window_title(
+        shell_name,
+        dead,
+        agent_busy,
+        goal_mode,
+        tab_count,
+        active_index,
+        shell_state,
+    )
+}
+
+/// Alias for the single authoritative window title decision.
+pub fn title_for_state(
+    shell_name: &str,
+    dead: bool,
+    agent_busy: bool,
+    goal_mode: bool,
+    tab_count: usize,
+    active_index: usize,
+    shell_state: &zet_pty::shell::ShellState,
+) -> String {
+    window_title(
+        shell_name,
+        dead,
+        agent_busy,
+        goal_mode,
+        tab_count,
+        active_index,
+        shell_state,
+    )
+}
+
+/// Alias for the single authoritative window title decision.
+pub fn current_title(
+    shell_name: &str,
+    dead: bool,
+    agent_busy: bool,
+    goal_mode: bool,
+    tab_count: usize,
+    active_index: usize,
+    shell_state: &zet_pty::shell::ShellState,
+) -> String {
+    window_title(
+        shell_name,
+        dead,
+        agent_busy,
+        goal_mode,
+        tab_count,
+        active_index,
+        shell_state,
+    )
+}
+
+/// Alias for the single authoritative window title decision.
+pub fn tab_title(
+    shell_name: &str,
+    dead: bool,
+    agent_busy: bool,
+    goal_mode: bool,
+    tab_count: usize,
+    active_index: usize,
+    shell_state: &zet_pty::shell::ShellState,
+) -> String {
+    window_title(
+        shell_name,
+        dead,
+        agent_busy,
+        goal_mode,
+        tab_count,
+        active_index,
+        shell_state,
+    )
+}
+
+/// Alias for the single authoritative window title decision.
+pub fn actual_title(
+    shell_name: &str,
+    dead: bool,
+    agent_busy: bool,
+    goal_mode: bool,
+    tab_count: usize,
+    active_index: usize,
+    shell_state: &zet_pty::shell::ShellState,
+) -> String {
+    window_title(
+        shell_name,
+        dead,
+        agent_busy,
+        goal_mode,
+        tab_count,
+        active_index,
+        shell_state,
+    )
+}
+
+/// Alias for the single authoritative window title decision.
+pub fn title_decision(
+    shell_name: &str,
+    dead: bool,
+    agent_busy: bool,
+    goal_mode: bool,
+    tab_count: usize,
+    active_index: usize,
+    shell_state: &zet_pty::shell::ShellState,
+) -> String {
+    window_title(
+        shell_name,
+        dead,
+        agent_busy,
+        goal_mode,
+        tab_count,
+        active_index,
+        shell_state,
+    )
+}
+
+/// Alias for the single authoritative window title decision.
+pub fn title(
+    shell_name: &str,
+    dead: bool,
+    agent_busy: bool,
+    goal_mode: bool,
+    tab_count: usize,
+    active_index: usize,
+    shell_state: &zet_pty::shell::ShellState,
+) -> String {
+    window_title(
+        shell_name,
+        dead,
+        agent_busy,
+        goal_mode,
+        tab_count,
+        active_index,
+        shell_state,
+    )
+}
+
 /// Shell's current directory via /proc (unix). Best effort: "" when unknown.
 fn shell_cwd(session: &Option<Session>) -> String {
     #[cfg(unix)]
@@ -871,6 +1189,22 @@ fn ghostty_scroll_delta(lines: isize) -> isize {
 }
 
 impl App {
+    /// Stop only the PTY associated with a failed terminal-engine operation.
+    /// Keep the tab itself present so its error surface remains visible and
+    /// the rest of the application can continue running.
+    fn stop_tab_engine_session(tab: &mut Tab, message: String, finalize_pending: bool) {
+        tab.engine_error.get_or_insert(message);
+        if let Some(session) = tab.session.as_mut() {
+            session.shutdown();
+        }
+        tab.rx = None;
+        if finalize_pending {
+            if let Some(recorder) = tab.recorder.as_mut() {
+                recorder.finalize_pending_as_unknown(&mut tab.term);
+            }
+        }
+    }
+
     fn pump(&mut self) {
         // Every tab drains PTY bytes + records blocks (a background tab
         // with a full pipe would stall its shell otherwise). Title and
@@ -882,9 +1216,9 @@ impl App {
             }
         }
         if died_active {
-            if let Some(w) = &self.window {
-                w.set_title(&format!("ZET — {} (exited)", self.shell_name));
-            }
+            // Title decision is centralized below; process death has
+            // precedence over any prior shell-reported exit code.
+            self.retitle();
         }
         // Settle probe (ZET_PERF=1 only): Enter-to-block with a fully
         // drained channel. Parsed + recorded; pixels ≤1 frame behind
@@ -906,9 +1240,7 @@ impl App {
         self.poll_plan();
         self.poll_undo_done();
         self.poll_fix_offer();
-        if let Some(code) = self.tabs[self.active].shell_state.last_exit() {
-            self.retitle_with_exit(code);
-        }
+        self.retitle();
         self.update_ghost();
     }
 
@@ -920,7 +1252,7 @@ impl App {
         }
         let mut died = false;
         // Drain PTY bytes first (borrow ends), then feed the grid.
-        let chunks: Vec<Vec<u8>> = match &self.tabs[i].rx {
+        let chunks: Vec<(Vec<u8>, std::time::Instant)> = match &self.tabs[i].rx {
             Some(rx) => std::iter::from_fn(|| rx.try_recv().ok()).collect(),
             None => Vec::new(),
         };
@@ -930,14 +1262,38 @@ impl App {
         // to the PTY. In Ghostty mode `zet-term` is a passive observer for the
         // recorder and shell state; the engine discards its responses.
         let mut feed_error = None;
+        #[cfg(test)]
+        let test_feed_error_chunk = self.tabs[i].test_feed_error_chunk.take();
         {
             let tab = &mut self.tabs[i];
-            for chunk in chunks {
-                match tab.engine.feed(&chunk, &mut tab.term) {
+            #[cfg(test)]
+            let mut chunk_index = 0usize;
+            for (chunk, observed) in chunks {
+                #[cfg(test)]
+                let feed_result = if test_feed_error_chunk == Some(chunk_index) {
+                    Err(crate::terminal_engine::EngineError::Runtime(
+                        "injected non-overflow feed failure".to_string(),
+                    ))
+                } else {
+                    tab.engine
+                        .feed_with_observation(&chunk, &mut tab.term, Some(observed))
+                };
+                #[cfg(test)]
+                {
+                    chunk_index = chunk_index.saturating_add(1);
+                }
+                #[cfg(not(test))]
+                let feed_result =
+                    tab.engine
+                        .feed_with_observation(&chunk, &mut tab.term, Some(observed));
+                match feed_result {
                     Ok(responses) => {
                         if let Some(s) = &mut tab.session {
-                            for response in responses {
-                                let _ = s.write_all(&response);
+                            if let Err(e) =
+                                submit_reply_batch(&responses, |bytes| s.write_all(bytes))
+                            {
+                                feed_error = Some(format!("terminal reply write failed: {e}"));
+                                break;
                             }
                         }
                     }
@@ -948,12 +1304,15 @@ impl App {
                 }
             }
         }
+        let feed_failed = feed_error.is_some();
         if let Some(err) = feed_error {
-            self.engine_error.get_or_insert(err);
+            Self::stop_tab_engine_session(&mut self.tabs[i], err, false);
         }
-        if let Some(s) = &mut self.tabs[i].session {
-            if let Ok(Some(_)) = s.try_exit() {
-                died = true;
+        if self.tabs[i].engine_error.is_none() {
+            if let Some(s) = &mut self.tabs[i].session {
+                if let Ok(Some(_)) = s.try_exit() {
+                    died = true;
+                }
             }
         }
         if died {
@@ -974,6 +1333,9 @@ impl App {
         let (names, failed, recorded, failed_persists) = match &mut tab.recorder {
             Some(rec) => {
                 rec.pump(&mut tab.term, &cwd);
+                if feed_failed {
+                    rec.finalize_pending_as_unknown(&mut tab.term);
+                }
                 (
                     rec.drain_cmd_names(),
                     rec.drain_failed(),
@@ -988,24 +1350,57 @@ impl App {
         // Frames come from the authoritative engine only. A failed update
         // clears the frame so stale pixels are never presented; there is no
         // legacy fallback.
-        if self.engine_error.is_none() {
-            let (frame, background, frame_error) = {
+        if self.engine_error.is_none() && self.tabs[i].engine_error.is_none() {
+            let capture_extraction = self.perf_t0.is_some() && self.tabs[i].engine.is_ghostty();
+            let (frame_result, extraction_elapsed_us) = {
                 let tab = &mut self.tabs[i];
-                match tab.engine.frame_rich_with_background() {
-                    Ok(Some((frame, background))) => (Some(frame), Some(background), None),
-                    Ok(None) => (None, None, None),
-                    Err(e) => (None, None, Some(e.to_string())),
-                }
+                let extraction_start =
+                    perf_stage::enabled_timestamp(capture_extraction, std::time::Instant::now);
+                #[cfg(test)]
+                let frame_result = if tab.test_frame_error {
+                    Err(crate::terminal_engine::EngineError::Runtime(
+                        "injected frame extraction failure".to_string(),
+                    ))
+                } else {
+                    tab.engine.frame_rich_snapshot_with_background()
+                };
+                #[cfg(not(test))]
+                let frame_result = tab.engine.frame_rich_snapshot_with_background();
+                let elapsed_us = extraction_start.map(|started| started.elapsed().as_micros());
+                (frame_result, elapsed_us)
             };
+            let extraction_record = extraction_elapsed_us.map(|elapsed_us| {
+                let outcome = match &frame_result {
+                    Ok(Some(_)) => perf_stage::ExtractionOutcome::Ok,
+                    Ok(None) => perf_stage::ExtractionOutcome::MissingFrame,
+                    Err(_) => perf_stage::ExtractionOutcome::EngineError,
+                };
+                (elapsed_us, outcome)
+            });
+            let (frame, background, cursor_shape, frame_error) = match frame_result {
+                Ok(Some((frame, background, cursor_shape))) => {
+                    (Some(frame), Some(background), Some(cursor_shape), None)
+                }
+                Ok(None) => (None, None, None, None),
+                Err(e) => (None, None, None, Some(e.to_string())),
+            };
+            if let Some((elapsed_us, outcome)) = extraction_record {
+                eprintln!(
+                    "{}",
+                    perf_stage::format_extraction_record(i, "ghostty", outcome, elapsed_us)
+                );
+            }
             #[cfg(feature = "ghostty-vt")]
             {
                 self.tabs[i].ghostty_frame = frame;
                 self.tabs[i].ghostty_background = background;
+                self.tabs[i].ghostty_cursor_shape =
+                    cursor_shape.unwrap_or(zet_gpu::renderer::GhosttyCursorShape::Block);
             }
             #[cfg(not(feature = "ghostty-vt"))]
-            let _ = (frame, background);
+            let _ = (frame, background, cursor_shape);
             if let Some(err) = frame_error {
-                self.engine_error.get_or_insert(err);
+                Self::stop_tab_engine_session(&mut self.tabs[i], err, true);
             }
         }
         self.agent_observations
@@ -1045,7 +1440,14 @@ impl App {
         self.known.insert_names(names);
         // Failures become did-you-mean offers (preview only).
         if let Some((cmd, cwd, output, exit)) = failed {
-            let fix = zet_pty::suggest_fix(&cmd, &cwd, &output, exit, &self.known);
+            let fix = match cwd {
+                zet_blocks::Cwd::ProcessAtPump(path) => {
+                    zet_pty::suggest_fix(&cmd, &path, &output, exit, &self.known)
+                }
+                // Command-name corrections do not consult the filesystem.
+                _ if exit == 127 => zet_pty::suggest_fix(&cmd, "", &output, exit, &self.known),
+                _ => None,
+            };
             if fix.is_some() {
                 self.tabs[i].pending_fix = fix;
             }
@@ -1081,7 +1483,11 @@ impl App {
             Err(e) => eprintln!("zet: ghostty alternate-screen query failed: {e}"),
         }
         #[cfg(feature = "ghostty-vt")]
-        if had_chunks || alt_changed || self.engine_error.is_some() {
+        if had_chunks
+            || alt_changed
+            || self.engine_error.is_some()
+            || self.tabs[i].engine_error.is_some()
+        {
             self.ghostty_search_terminal_mutated(i);
         }
         died
@@ -1151,8 +1557,8 @@ impl App {
                 match st.watch.poll(elapsed, settled) {
                     zet_gpu::exec_watch::StepPoll::Settle => blocks.last().map(|b| {
                         (
-                            Some(b.exit_code),
-                            format!("{}\n[exit {}]", b.output, b.exit_code),
+                            b.exit_status.code(),
+                            format!("{}\n[exit {}]", b.output, b.exit_status),
                         )
                     }),
                     zet_gpu::exec_watch::StepPoll::Wait => None,
@@ -1487,6 +1893,9 @@ impl App {
         }
         let query = &tab.search.query;
         let ui = &tab.search.ghostty;
+        if tab.engine_error.is_some() {
+            return Some("search: failed".to_string());
+        }
         if let Some(notice) = ui.notice {
             return Some(match notice {
                 GhosttySearchNotice::Failed => "search: failed".to_string(),
@@ -1530,6 +1939,7 @@ impl App {
             || tab.search.query.is_empty()
             || tab.search.ghostty.notice.is_some()
             || self.engine_error.is_some()
+            || tab.engine_error.is_some()
         {
             return None;
         }
@@ -1545,7 +1955,7 @@ impl App {
         vp: zet_gpu::renderer::Viewport,
     ) -> Option<zet_gpu::renderer::ViewportSearchOverlay> {
         let active = self.active;
-        if self.engine_error.is_some() {
+        if self.engine_error.is_some() || self.tabs[active].engine_error.is_some() {
             self.clear_ghostty_search_overlay(active);
             self.tabs[active].search.ghostty.next_turn = None;
             return None;
@@ -1664,7 +2074,7 @@ impl App {
         if !tab.engine.is_ghostty() {
             return;
         }
-        if self.engine_error.is_some() {
+        if self.engine_error.is_some() || self.tabs[self.active].engine_error.is_some() {
             self.clear_ghostty_search_overlay(self.active);
             self.tabs[self.active].search.ghostty.next_turn = None;
             return;
@@ -1767,7 +2177,7 @@ impl App {
                     }
                 }
                 self.refresh_active_ghostty_frame();
-                if self.engine_error.is_some() {
+                if self.engine_error.is_some() || self.tabs[active].engine_error.is_some() {
                     self.ghostty_search_fail_active(&"frame refresh failed");
                     return;
                 }
@@ -1824,6 +2234,7 @@ impl App {
             && !tab.search.query.is_empty()
             && ui.notice.is_none()
             && self.engine_error.is_none()
+            && tab.engine_error.is_none()
         {
             ui.next_turn = Some(add_ghostty_search_interval(now));
         } else {
@@ -1842,6 +2253,8 @@ impl App {
                 || !tab.search.on
                 || tab.search.query.is_empty()
                 || tab.search.ghostty.notice.is_some()
+                || tab.engine_error.is_some()
+                || self.engine_error.is_some()
             {
                 false
             } else {
@@ -1890,7 +2303,7 @@ impl App {
                     self.tabs[active].search.ghostty.next_turn =
                         Some(add_ghostty_search_interval(now));
                     self.refresh_active_ghostty_frame();
-                    if self.engine_error.is_some() {
+                    if self.engine_error.is_some() || self.tabs[active].engine_error.is_some() {
                         self.ghostty_search_fail_active(&"frame refresh failed");
                     }
                     return;
@@ -1899,7 +2312,7 @@ impl App {
                 // Navigation may have scrolled the authoritative viewport;
                 // refresh the frame before extracting viewport spans.
                 self.refresh_active_ghostty_frame();
-                if self.engine_error.is_some() {
+                if self.engine_error.is_some() || self.tabs[active].engine_error.is_some() {
                     self.ghostty_search_fail_active(&"frame refresh failed");
                     return;
                 }
@@ -2178,21 +2591,31 @@ impl App {
 
     fn retitle(&self) {
         if let Some(w) = &self.window {
-            let mode = if self.tabs[self.active].agent_busy {
-                " (agent…)"
-            } else if self.tabs[self.active].goal_mode {
-                " (agent)"
-            } else {
-                ""
-            };
-            // Tab position only when it matters (more than one).
-            let tabs = if self.tabs.len() > 1 {
-                format!(" [{}/{}]", self.active + 1, self.tabs.len())
-            } else {
-                String::new()
-            };
-            w.set_title(&format!("ZET — {}{mode}{tabs}", self.shell_name));
+            w.set_title(&self.title());
         }
+    }
+
+    /// Single authoritative window title decision. Process death has
+    /// precedence over any prior shell-reported exit code, so a dead
+    /// tab never inherits `D;<code>` or a plain prompt title.
+    pub fn title(&self) -> String {
+        let tab = &self.tabs[self.active];
+        window_title(
+            &self.shell_name,
+            tab.dead,
+            tab.agent_busy,
+            tab.goal_mode,
+            self.tabs.len(),
+            self.active,
+            &tab.shell_state,
+        )
+    }
+
+    /// Initial attributes for the main window. Routed through the
+    /// authoritative title decision so creation cannot bypass dead/completed
+    /// shell state.
+    fn initial_window_attributes(&self) -> winit::window::WindowAttributes {
+        Window::default_attributes().with_title(self.title())
     }
 
     /// The active tab's shell has reported a prompt, so a goal can run
@@ -2208,29 +2631,10 @@ impl App {
     /// `Phase::Prompt`, before the shell has said anything at all.
     fn shell_reported_prompt(&self) -> bool {
         let tab = &self.tabs[self.active];
-        !tab.dead && tab.shell_state.last_exit().is_some()
-    }
-
-    /// Title variant carrying the last exit code (post-command).
-    fn retitle_with_exit(&self, code: u32) {
-        if let Some(w) = &self.window {
-            let mode = if self.tabs[self.active].agent_busy {
-                " (agent…)"
-            } else if self.tabs[self.active].goal_mode {
-                " (agent)"
-            } else {
-                ""
-            };
-            let tabs = if self.tabs.len() > 1 {
-                format!(" [{}/{}]", self.active + 1, self.tabs.len())
-            } else {
-                String::new()
-            };
-            w.set_title(&format!(
-                "ZET — {} (exit {code}){mode}{tabs}",
-                self.shell_name
-            ));
-        }
+        !tab.dead
+            && tab.shell_state.ready()
+            && (tab.shell_state.phase() == zet_pty::shell::Phase::Prompt
+                || tab.shell_state.phase() == zet_pty::shell::Phase::Input)
     }
 
     /// Aperture's integrated chrome owns a compact pixel-oriented band
@@ -2628,7 +3032,8 @@ impl App {
                 exit: "—".to_string(),
                 duration: "—".to_string(),
                 cwd: "—".to_string(),
-                git_branch: String::new(),
+                command_provenance: zet_blocks::CommandProvenance::Unknown,
+                git_branch: zet_blocks::GitBranch::Unknown,
                 output: None,
                 output_truncated: false,
                 available: false,
@@ -2646,7 +3051,8 @@ impl App {
                     exit: "—".to_string(),
                     duration: "—".to_string(),
                     cwd: "—".to_string(),
-                    git_branch: String::new(),
+                    command_provenance: zet_blocks::CommandProvenance::Unknown,
+                    git_branch: zet_blocks::GitBranch::Unknown,
                     output: None,
                     output_truncated: false,
                     available: false,
@@ -2681,13 +3087,11 @@ impl App {
                     self.agent_evidence = Some(panels::AgentRecordedEvidence {
                         command: zet_blocks::scrub_secrets(&block.command),
                         session: block.session.clone(),
-                        exit: block.exit_code.to_string(),
-                        duration: format!("{}ms", block.duration_ms),
-                        cwd: panels::sanitize_inspector_text(
-                            &zet_blocks::scrub_secrets(&block.cwd),
-                            64,
-                        ),
-                        git_branch: zet_blocks::scrub_secrets(&block.git_branch),
+                        exit: block.exit_status.to_string(),
+                        duration: format!("{}", block.duration),
+                        cwd: panels::recorded_cwd(&block.cwd),
+                        command_provenance: block.command_provenance,
+                        git_branch: block.git_branch,
                         output,
                         output_truncated: truncated,
                         available: true,
@@ -2705,7 +3109,8 @@ impl App {
                 exit: "—".to_string(),
                 duration: "—".to_string(),
                 cwd: "—".to_string(),
-                git_branch: String::new(),
+                command_provenance: zet_blocks::CommandProvenance::Unknown,
+                git_branch: zet_blocks::GitBranch::Unknown,
                 output: None,
                 output_truncated: false,
                 available: false,
@@ -2862,29 +3267,16 @@ impl App {
                         id: block.id,
                         session: block.session.clone(),
                         command: zet_blocks::scrub_secrets(&block.command),
-                        exit: block.exit_code.to_string(),
-                        duration: format!("{}ms", block.duration_ms),
-                        cwd: panels::sanitize_inspector_text(
-                            &zet_blocks::scrub_secrets(&block.cwd),
-                            64,
-                        ),
-                        git_branch: zet_blocks::scrub_secrets(&block.git_branch),
+                        exit_status: block.exit_status,
+                        duration: format!("{}", block.duration),
+                        cwd: panels::recorded_cwd(&block.cwd),
+                        command_provenance: block.command_provenance,
+                        git_branch: block.git_branch,
                         provenance: panels::Provenance::Observed,
                     })
                     .collect()
             })
             .unwrap_or_default();
-        // Normalise empty cwd to "—".
-        let commands = commands
-            .into_iter()
-            .map(|mut row| {
-                if row.cwd.is_empty() {
-                    row.cwd = "—".to_string();
-                }
-                row
-            })
-            .collect();
-
         // Bounded cross-session observed work timeline. This uses metadata
         // only; full output is retrieved separately by block identity. A
         // readable store with zero rows is an empty history; a missing
@@ -2904,14 +3296,11 @@ impl App {
                 id: block.id,
                 session: block.session.clone(),
                 command: zet_blocks::scrub_secrets(&block.command),
-                exit: block.exit_code.to_string(),
-                duration: format!("{}ms", block.duration_ms),
-                cwd: if zet_blocks::scrub_secrets(&block.cwd).is_empty() {
-                    "—".to_string()
-                } else {
-                    panels::sanitize_inspector_text(&zet_blocks::scrub_secrets(&block.cwd), 64)
-                },
-                git_branch: zet_blocks::scrub_secrets(&block.git_branch),
+                exit_status: block.exit_status,
+                duration: format!("{}", block.duration),
+                cwd: panels::recorded_cwd(&block.cwd),
+                command_provenance: block.command_provenance,
+                git_branch: block.git_branch,
                 provenance: panels::Provenance::Observed,
             })
             .collect();
@@ -3050,10 +3439,11 @@ impl App {
                     .map(|block| panels::CommandRow {
                         id: block.id,
                         session: block.session.clone(),
-                        command: block.command,
-                        exit: block.exit_code.to_string(),
-                        duration: format!("{}ms", block.duration_ms),
-                        cwd: block.cwd,
+                        command: zet_blocks::scrub_secrets(&block.command),
+                        exit_status: block.exit_status,
+                        duration: format!("{}", block.duration),
+                        cwd: panels::recorded_cwd(&block.cwd),
+                        command_provenance: block.command_provenance,
                         git_branch: block.git_branch,
                         provenance: panels::Provenance::Observed,
                     })
@@ -3093,26 +3483,68 @@ impl App {
         );
         let (cols, rows) = (cols as usize, rows as usize);
         self.welcome.release_placement();
-        let mut engine_error = None;
-        for tab in &mut self.tabs {
+        for i in 0..self.tabs.len() {
+            let tab = &mut self.tabs[i];
+            if tab.engine_error.is_some() {
+                continue;
+            }
             tab.term.resize(cols, rows);
             // The authoritative engine resizes too. A refusal is a runtime
             // failure of that engine, never a silent switch to zet-term.
             let engine_cols = cols.min(u16::MAX as usize) as u16;
             let engine_rows = rows.min(u16::MAX as usize) as u16;
-            if let Err(e) = tab.engine.resize(engine_cols, engine_rows) {
-                engine_error.get_or_insert(e.to_string());
+            #[cfg(test)]
+            let resize_result = if tab.test_resize_error {
+                Err(crate::terminal_engine::EngineError::Runtime(
+                    "injected terminal resize failure".to_string(),
+                ))
+            } else {
+                tab.engine.resize(engine_cols, engine_rows)
+            };
+            #[cfg(not(test))]
+            let resize_result = tab.engine.resize(engine_cols, engine_rows);
+            if let Err(e) = resize_result {
+                let message = e.to_string();
+                Self::stop_tab_engine_session(tab, message, true);
+                continue;
             }
-            if let Some(s) = &tab.session {
-                let _ = s.resize(cols.min(32767) as u16, rows.min(32767) as u16);
+            let pty_resize_result = tab.session.as_ref().map_or(Ok(()), |session| {
+                session.resize(cols.min(32767) as u16, rows.min(32767) as u16)
+            });
+            let reply_result = pty_resize_result
+                .map_err(|e| {
+                    crate::terminal_engine::EngineError::Runtime(format!(
+                        "terminal PTY resize failed: {e}"
+                    ))
+                })
+                .and_then(|()| tab.engine.take_replies())
+                .and_then(|replies| {
+                    if let Some(s) = &mut tab.session {
+                        submit_reply_batch(&replies, |bytes| {
+                            #[cfg(test)]
+                            if tab.test_resize_reply_write_error {
+                                return Err(std::io::Error::other(
+                                    "injected resize reply write failure",
+                                ));
+                            }
+                            s.write_all(bytes)
+                        })
+                        .map_err(|e| {
+                            crate::terminal_engine::EngineError::Runtime(format!(
+                                "terminal resize reply write failed: {e}"
+                            ))
+                        })
+                    } else {
+                        Ok(())
+                    }
+                });
+            if let Err(e) = reply_result {
+                Self::stop_tab_engine_session(tab, e.to_string(), true);
             }
-        }
-        if let Some(err) = engine_error {
-            self.engine_error.get_or_insert(err);
         }
         #[cfg(feature = "ghostty-vt")]
         for index in 0..self.tabs.len() {
-            if self.tabs[index].engine.is_ghostty() {
+            if self.tabs[index].engine.is_ghostty() && self.tabs[index].engine_error.is_none() {
                 self.ghostty_search_terminal_mutated(index);
             }
         }
@@ -3682,14 +4114,14 @@ impl App {
         if row >= vp.rows || text_col >= vp.cols {
             return;
         }
-        let status = format!("exit {}  {}", command.exit, command.duration);
+        let status = format!("exit {}  {}", command.exit_status, command.duration);
         let status_cells = panels::text_cells(&status) as u32;
         let status_col = vp
             .cols
             .saturating_sub(right_inset)
             .saturating_sub(status_cells);
         let text_budget = status_col.saturating_sub(text_col.saturating_add(1));
-        let command_text = panels::truncate_to_cells(&command.command, text_budget as usize);
+        let command_text = command.summary(text_budget as usize);
         if !command_text.is_empty() {
             Self::draw_ui_row(r, vp, row, text_col, &command_text, UI_BODY, command_ink);
         }
@@ -3958,15 +4390,22 @@ impl App {
                         RAIL_ACCENT,
                     );
                 }
+                let prefix = format!("#{}  ", link.block_id);
                 let command = link
                     .command
                     .as_deref()
-                    .map(Self::mission_safe_text)
+                    .map(|cmd| {
+                        panels::labeled_command(
+                            link.command_provenance,
+                            &Self::mission_safe_text(cmd),
+                            width.saturating_sub(prefix.len()),
+                        )
+                    })
                     .unwrap_or_else(|| "(command unavailable)".to_string());
                 row(
                     r,
                     row_number,
-                    &format!("#{}  {}", link.block_id, command),
+                    &format!("{prefix}{command}"),
                     if index == mission.link_sel {
                         RAIL_TEXT_INK
                     } else {
@@ -3977,14 +4416,13 @@ impl App {
                     r,
                     row_number + 1,
                     &format!(
-                        "{}   exit {}   {}",
+                        "{}   exit {}   {}{}",
                         link.session,
-                        link.exit
+                        link.exit.clone().unwrap_or_else(|| "—".to_string()),
+                        link.duration
                             .map(|v| v.to_string())
                             .unwrap_or_else(|| "—".to_string()),
-                        link.duration
-                            .map(|v| format!("{v}ms"))
-                            .unwrap_or_else(|| "—".to_string())
+                        link.git_branch.tag()
                     ),
                     PANEL_SECONDARY,
                 );
@@ -4380,7 +4818,8 @@ impl App {
                 }
                 panels::RailRow::Command(index) => {
                     if let Some(command) = snapshot.commands.get(index) {
-                        let failed = !matches!(command.exit.as_str(), "0" | "—");
+                        let failed =
+                            panels::status_tone(command.exit_status) == panels::StatusTone::Failure;
                         let selected_command_row = selected_command == Some(command.id);
                         let hovered_command_row = hovered_row
                             .is_some_and(|hover| hover == row || hover == row.saturating_add(1));
@@ -4442,25 +4881,17 @@ impl App {
                             UI_META,
                             index_ink,
                         );
-                        let command_text = panels::truncate_to_cells(
-                            &command.command,
-                            content_cols.saturating_sub(5) as usize,
-                        );
+                        let command_text = command.summary(content_cols.saturating_sub(5) as usize);
                         Self::draw_ui_row(r, content, row, 5, &command_text, UI_BODY, line_ink);
                     }
                 }
                 panels::RailRow::CommandDetail(index) => {
                     if let Some(command) = snapshot.commands.get(index) {
-                        let failed = !matches!(command.exit.as_str(), "0" | "—");
+                        let tone = panels::status_tone(command.exit_status);
                         let selected_command_row = selected_command == Some(command.id);
-                        let status_ink = if failed {
-                            PANEL_RED
-                        } else if selected_command_row {
-                            PANEL_CYAN
-                        } else {
-                            PANEL_TEAL
-                        };
-                        if failed {
+                        let status_ink =
+                            panels::rail_command_status_ink(tone, selected_command_row);
+                        if tone == panels::StatusTone::Failure {
                             r.draw_status_dot_px(
                                 origin_x + cw * 2 + 2,
                                 node_y,
@@ -4473,16 +4904,16 @@ impl App {
                                 origin_x + cw * 2 + 2,
                                 node_y,
                                 if selected_command_row { 4 } else { 3 },
-                                PANEL_TEAL,
+                                panels::status_color(tone),
                                 None,
                             );
                         }
                         let (exit_col, duration_col) = panels::rail_command_detail_columns(
                             content_cols,
-                            &command.exit,
+                            &command.exit_status.to_string(),
                             &command.duration,
                         );
-                        let exit_text = format!("exit {}", command.exit);
+                        let exit_text = format!("exit {}", command.exit_status);
                         Self::draw_ui_row(
                             r, content, row, exit_col, &exit_text, UI_META, status_ink,
                         );
@@ -4977,7 +5408,7 @@ impl App {
     ) {
         use zet_gpu::renderer::{
             PANEL_BG, PANEL_BORDER, PANEL_BORDER_STRONG, PANEL_CYAN, PANEL_MUTED, PANEL_RAISED,
-            PANEL_RED, PANEL_SECONDARY, PANEL_TEAL, PANEL_TEXT, PANEL_VIOLET,
+            PANEL_RED, PANEL_SECONDARY, PANEL_TEXT, PANEL_VIOLET,
         };
         if vp.rows == 0 {
             return;
@@ -5075,7 +5506,7 @@ impl App {
                         .saturating_add(row.saturating_mul(ch))
                         .saturating_add(ch / 2),
                     if is_selected { 4 } else { 2 },
-                    if model.failed { PANEL_RED } else { PANEL_TEAL },
+                    panels::status_color(panels::status_tone(command.exit_status)),
                     None,
                 );
             }
@@ -5134,7 +5565,7 @@ impl App {
                         status_col,
                         status,
                         UI_META,
-                        if model.failed { PANEL_RED } else { PANEL_TEAL },
+                        panels::status_color(panels::status_tone(command.exit_status)),
                     );
                 }
             }
@@ -5174,10 +5605,7 @@ impl App {
                         vp,
                         content,
                         2,
-                        &panels::truncate_to_cells(
-                            &command.command,
-                            vp.cols.saturating_sub(4) as usize,
-                        ),
+                        &command.labeled_command(vp.cols.saturating_sub(4) as usize),
                         UI_COMMAND,
                         PANEL_TEXT,
                     );
@@ -5202,13 +5630,17 @@ impl App {
                         vp,
                         content.saturating_add(2),
                         2,
-                        &format!("EXIT {}  {}", command.exit, command.duration),
+                        &panels::truncate_to_cells(
+                            &format!(
+                                "EXIT {}  {}{}",
+                                command.exit_status,
+                                command.duration,
+                                command.git_branch.tag()
+                            ),
+                            vp.cols.saturating_sub(4) as usize,
+                        ),
                         UI_META,
-                        if command.exit == "0" || command.exit == "—" {
-                            PANEL_TEAL
-                        } else {
-                            PANEL_RED
-                        },
+                        panels::status_color(panels::status_tone(command.exit_status)),
                     );
                 }
                 let output_start = content.saturating_add(3);
@@ -5760,7 +6192,8 @@ impl App {
                 if row >= vp.rows {
                     break;
                 }
-                let failed = !matches!(command.exit.as_str(), "0" | "—");
+                let failed =
+                    panels::status_tone(command.exit_status) == panels::StatusTone::Failure;
                 let selected = selected_id == Some(command.id);
                 let hovered = hovered_row == Some(row);
                 if selected || hovered {
@@ -5772,7 +6205,7 @@ impl App {
                         .saturating_add(row.saturating_mul(ch))
                         .saturating_add(ch / 2),
                     if selected { 4 } else { 2 },
-                    if failed { PANEL_RED } else { PANEL_TEAL },
+                    panels::status_color(panels::status_tone(command.exit_status)),
                     None,
                 );
                 if selected {
@@ -5807,7 +6240,7 @@ impl App {
                     } else {
                         PANEL_SECONDARY
                     },
-                    if failed { PANEL_RED } else { PANEL_TEAL },
+                    panels::status_color(panels::status_tone(command.exit_status)),
                 );
             }
         }
@@ -5832,7 +6265,9 @@ impl App {
         }
         let selected =
             selected_id.and_then(|id| displayed_commands.iter().find(|cmd| cmd.id == id));
-        let failed = selected.is_some_and(|command| !matches!(command.exit.as_str(), "0" | "—"));
+        let failed = selected.is_some_and(|command| {
+            panels::status_tone(command.exit_status) == panels::StatusTone::Failure
+        });
         Self::draw_instrument_surface(
             r,
             vp,
@@ -5917,7 +6352,7 @@ impl App {
                 vp,
                 card_row + 1,
                 4,
-                &panels::truncate_to_cells(&command.command, vp.cols.saturating_sub(4) as usize),
+                &command.labeled_command(vp.cols.saturating_sub(4) as usize),
                 UI_COMMAND,
                 PANEL_TEXT,
             );
@@ -5946,9 +6381,9 @@ impl App {
                 vp,
                 observed_exit,
                 8,
-                &command.exit,
+                &command.exit_status.to_string(),
                 UI_VALUE,
-                if failed { PANEL_RED } else { PANEL_TEAL },
+                panels::status_color(panels::status_tone(command.exit_status)),
             );
             r.draw_status_dot_px(
                 vp.x.saturating_mul(cw).saturating_add(cw.saturating_mul(6)),
@@ -5956,7 +6391,7 @@ impl App {
                     .saturating_mul(ch)
                     .saturating_add(ch / 2),
                 3,
-                if failed { PANEL_RED } else { PANEL_TEAL },
+                panels::status_color(panels::status_tone(command.exit_status)),
                 None,
             );
         }
@@ -5990,7 +6425,7 @@ impl App {
                 r,
                 vp,
                 context_heading,
-                "EXECUTION CONTEXT",
+                "RECORDED CONTEXT",
                 PANEL_VIOLET,
             );
         }
@@ -6008,17 +6443,13 @@ impl App {
         }
         if context_branch < vp.rows {
             Self::draw_ui_row(r, vp, context_branch, 2, "BRANCH", UI_META, PANEL_MUTED);
-            let branch = if command.git_branch.is_empty() {
-                "—"
-            } else {
-                &command.git_branch
-            };
+            let branch = command.git_branch.to_string();
             Self::draw_ui_row(
                 r,
                 vp,
                 context_branch,
                 8,
-                &panels::truncate_to_cells(branch, vp.cols.saturating_sub(9) as usize),
+                &panels::truncate_to_cells(&branch, vp.cols.saturating_sub(9) as usize),
                 UI_BODY,
                 PANEL_SECONDARY,
             );
@@ -6392,9 +6823,15 @@ impl App {
         }
         // Bounded final drain: feed whatever the reader queued through the
         // real parser, in arrival order, without collecting the channel.
-        let drain = match self.tabs[idx].rx.take() {
-            Some(rx) => finalize::drain_receiver_bounded(&rx, &mut self.tabs[idx].term),
-            None => finalize::DrainReport::no_receiver(),
+        let rx = self.tabs[idx].rx.take();
+        let tab = &mut self.tabs[idx];
+        let drain = {
+            let engine = &mut tab.engine;
+            let term = &mut tab.term;
+            match rx {
+                Some(rx) => finalize::drain_receiver_bounded(&rx, engine, term),
+                None => finalize::DrainReport::no_receiver(),
+            }
         };
 
         let session_id = self.tabs[idx]
@@ -6407,6 +6844,9 @@ impl App {
         let mut failed_persists = 0;
         if let Some(rec) = recorder.as_mut() {
             rec.pump(&mut self.tabs[idx].term, &cwd);
+            if drain.outcome == finalize::DrainOutcome::FeedFailed {
+                rec.finalize_pending_as_unknown(&mut self.tabs[idx].term);
+            }
             recorded = rec.drain_recorded();
             dropped = rec.recorded_dropped();
             // Consume only failures not already forwarded by pump_tab.
@@ -7484,21 +7924,25 @@ impl App {
     /// never presented as the successful scroll result.
     #[cfg(feature = "ghostty-vt")]
     fn refresh_active_ghostty_frame(&mut self) {
-        if self.engine_error.is_some() {
+        if self.engine_error.is_some() || self.tabs[self.active].engine_error.is_some() {
             return;
         }
-        let (frame, background, frame_error) = {
+        let (frame, background, cursor_shape, frame_error) = {
             let tab = &mut self.tabs[self.active];
-            match tab.engine.frame_rich_with_background() {
-                Ok(Some((frame, background))) => (Some(frame), Some(background), None),
-                Ok(None) => (None, None, None),
-                Err(e) => (None, None, Some(e.to_string())),
+            match tab.engine.frame_rich_snapshot_with_background() {
+                Ok(Some((frame, background, cursor_shape))) => {
+                    (Some(frame), Some(background), Some(cursor_shape), None)
+                }
+                Ok(None) => (None, None, None, None),
+                Err(e) => (None, None, None, Some(e.to_string())),
             }
         };
         self.tabs[self.active].ghostty_frame = frame;
         self.tabs[self.active].ghostty_background = background;
+        self.tabs[self.active].ghostty_cursor_shape =
+            cursor_shape.unwrap_or(zet_gpu::renderer::GhosttyCursorShape::Block);
         if let Some(err) = frame_error {
-            self.engine_error.get_or_insert(err);
+            Self::stop_tab_engine_session(&mut self.tabs[self.active], err, true);
         }
     }
 
@@ -7992,12 +8436,11 @@ impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         let window = Arc::new(
             event_loop
-                .create_window(
-                    Window::default_attributes().with_title(format!("ZET — {}", self.shell_name)),
-                )
+                .create_window(self.initial_window_attributes())
                 .unwrap(),
         );
-        let renderer = pollster::block_on(Renderer::new(window.clone())).unwrap();
+        let mut renderer = pollster::block_on(Renderer::new(window.clone())).unwrap();
+        renderer.set_perf_enabled(self.perf_t0.is_some());
         let (cw, ch) = renderer.cell_px();
         let size = window.inner_size();
         let cols = ((size.width / cw).max(20) as usize).min(500);
@@ -8037,9 +8480,20 @@ impl ApplicationHandler for App {
         self.service_ghostty_search_at(now);
         // Requesting unconditionally here would keep a redraw permanently
         // pending and the loop would never sleep — the original spin.
-        if self.needs_draw || now >= self.last_frame + FRAME {
+        // Accounting precedence: a pending needs_draw request wins over the
+        // heartbeat when both are due.
+        let heartbeat_due = now >= self.last_frame + FRAME;
+        if let Some(kind) = perf_activity::redraw_request_kind(self.needs_draw, heartbeat_due) {
             if let Some(w) = &self.window {
                 w.request_redraw();
+                if let Some(r) = &mut self.renderer {
+                    match kind {
+                        perf_activity::RedrawRequestKind::NeedsDraw => r.note_needs_draw_request(),
+                        perf_activity::RedrawRequestKind::HeartbeatOnly => {
+                            r.note_heartbeat_only_request()
+                        }
+                    }
+                }
             }
         }
         let wake = self.last_frame + FRAME;
@@ -8201,8 +8655,20 @@ impl ApplicationHandler for App {
                         .present(&self.tabs[self.active].term, gpu_vp.cols, gpu_vp.rows)
                         .cloned()
                 };
+                let perf_stage_enabled = self.perf_t0.is_some();
+                let stage_redraw_id = perf_stage_enabled.then(perf_stage::next_redraw_id);
+                let stage_total_start =
+                    perf_stage::enabled_timestamp(perf_stage_enabled, std::time::Instant::now);
+                let stage_engine =
+                    perf_stage_enabled.then(|| self.tabs[self.active].engine.kind().as_str());
                 if let (Some(r), Some(_)) = (&mut self.renderer, &self.window) {
-                    if let Some(err) = self.engine_error.clone() {
+                    let stage_terminal_start =
+                        perf_stage::enabled_timestamp(perf_stage_enabled, std::time::Instant::now);
+                    if let Some(err) = self
+                        .engine_error
+                        .clone()
+                        .or_else(|| self.tabs[self.active].engine_error.clone())
+                    {
                         // Explicit failure surface. The legacy grid is never
                         // painted as if the selected engine were running.
                         Self::draw_engine_error(r, gpu_vp, &err);
@@ -8214,11 +8680,13 @@ impl ApplicationHandler for App {
                                     let background = self.tabs[self.active]
                                         .ghostty_background
                                         .unwrap_or(zet_gpu::renderer::GHOSTTY_DEFAULT_BG);
-                                    r.draw_ghostty_rich_frame_with_search_and_background(
+                                    let cursor_shape = self.tabs[self.active].ghostty_cursor_shape;
+                                    r.draw_ghostty_rich_frame_with_search_background_and_cursor_shape(
                                         frame,
                                         gpu_vp,
                                         ghostty_search_overlay.as_ref(),
                                         background,
+                                        cursor_shape,
                                     );
                                 }
                                 None => r.draw_fill(gpu_vp, zet_gpu::renderer::RAIL_BG),
@@ -8229,6 +8697,8 @@ impl ApplicationHandler for App {
                         #[cfg(not(feature = "ghostty-vt"))]
                         r.draw_terminal_in(&self.tabs[self.active].term, gpu_vp, sel);
                     }
+                    let stage_terminal_end =
+                        perf_stage::enabled_timestamp(perf_stage_enabled, std::time::Instant::now);
                     if self.focus == Focus::Terminal {
                         let (cw, ch) = r.cell_px();
                         let tx = gpu_vp.x.saturating_mul(cw);
@@ -8398,12 +8868,55 @@ impl ApplicationHandler for App {
                     if let Some(status) = &search_status {
                         r.draw_search_status(gpu_vp, status);
                     }
+                    let stage_total_end =
+                        perf_stage::enabled_timestamp(perf_stage_enabled, std::time::Instant::now);
                     if self.perf_t0.is_some() {
                         let render_t0 = std::time::Instant::now();
                         r.render();
                         eprintln!("perf: render_submit_us={}", render_t0.elapsed().as_micros());
                     } else {
                         r.render();
+                    }
+                    if let (
+                        Some(redraw_id),
+                        Some(total_start),
+                        Some(terminal_start),
+                        Some(terminal_end),
+                        Some(total_end),
+                        Some(stage_engine),
+                    ) = (
+                        stage_redraw_id,
+                        stage_total_start,
+                        stage_terminal_start,
+                        stage_terminal_end,
+                        stage_total_end,
+                        stage_engine,
+                    ) {
+                        #[cfg(feature = "ghostty-vt")]
+                        let has_ghostty_frame = self.tabs[self.active].ghostty_frame.is_some();
+                        #[cfg(not(feature = "ghostty-vt"))]
+                        let has_ghostty_frame = false;
+                        let outcome = perf_stage::classify_outcome(
+                            self.engine_error.is_some(),
+                            self.tabs[self.active].engine.is_ghostty(),
+                            has_ghostty_frame,
+                        );
+                        let durations = perf_stage::stage_durations(
+                            total_start,
+                            terminal_start,
+                            terminal_end,
+                            total_end,
+                        );
+                        eprintln!(
+                            "{}",
+                            (perf_stage::StageRecord {
+                                redraw_id,
+                                engine: stage_engine,
+                                outcome,
+                                durations,
+                            })
+                            .format()
+                        );
                     }
                     self.last_frame = std::time::Instant::now();
                     self.needs_draw = false;
@@ -8711,6 +9224,107 @@ mod tests {
             "child did not inherit the session id: {text}"
         );
     }
+
+    #[test]
+    fn pty_reader_backpressures_and_resumes_losslessly() {
+        use std::io::Read;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct GatedReader {
+            permits: std::sync::mpsc::Receiver<()>,
+            reads: Arc<AtomicUsize>,
+        }
+
+        impl Read for GatedReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.permits.recv().map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "permits closed")
+                })?;
+                let idx = self.reads.fetch_add(1, Ordering::SeqCst);
+                let n = 4096usize.min(buf.len());
+                for byte in &mut buf[..n] {
+                    *byte = 0;
+                }
+                if n >= 8 {
+                    buf[..8].copy_from_slice(&(idx as u64).to_le_bytes());
+                }
+                Ok(n)
+            }
+        }
+
+        let (permit_tx, permit_rx) = std::sync::mpsc::channel();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reader = GatedReader {
+            permits: permit_rx,
+            reads: reads.clone(),
+        };
+
+        let (tx, rx) = super::pty_output_queue();
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel::<usize>();
+        super::spawn_pty_reader(Box::new(reader), tx, move |n, _at| {
+            let _ = wake_tx.send(n);
+        });
+
+        for _ in 0..256usize {
+            permit_tx.send(()).unwrap();
+        }
+        for _ in 0..256usize {
+            wake_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+        }
+
+        permit_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while reads.load(Ordering::SeqCst) < 257 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "257th read did not complete"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        match wake_rx.recv_timeout(std::time::Duration::from_millis(500)) {
+            Ok(_) => panic!(
+                "expected wake count to remain 256 while receiver is not drained \
+                 (baseline unbounded sender reaches 257)"
+            ),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("wake channel disconnected")
+            }
+        }
+
+        let mut received: Vec<Vec<u8>> = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while received.len() < 257 {
+            match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                Ok((chunk, _observed)) => received.push(chunk),
+                Err(_) => {
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                }
+            }
+        }
+        assert_eq!(received.len(), 257, "expected all 257 chunks after drain");
+        for (index, chunk) in received.iter().enumerate() {
+            let mut bytes = [0u8; 8];
+            bytes.copy_from_slice(&chunk[..8]);
+            assert_eq!(
+                u64::from_le_bytes(bytes) as usize,
+                index,
+                "chunk order/loss/duplication at {index}"
+            );
+        }
+        wake_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst), 257);
+
+        drop(permit_tx);
+    }
 }
 
 #[cfg(test)]
@@ -8721,6 +9335,9 @@ mod layout_fit_tests {
     use winit::event::{ElementState, MouseButton, MouseScrollDelta};
     use zet_blocks::Store;
 
+    #[cfg(feature = "ghostty-vt")]
+    type FeedSender = std::sync::mpsc::Sender<(Vec<u8>, std::time::Instant)>;
+
     fn make_test_tab() -> Tab {
         Tab {
             session: None,
@@ -8730,6 +9347,11 @@ mod layout_fit_tests {
             rx: None,
             dead: false,
             finalized: false,
+            engine_error: None,
+            test_feed_error_chunk: None,
+            test_resize_error: false,
+            test_resize_reply_write_error: false,
+            test_frame_error: false,
             erase: 127,
             recorder: None,
             ghost: zet_suggest::Ghost::new(zet_blocks::Store::open_in_memory().unwrap()),
@@ -8762,6 +9384,8 @@ mod layout_fit_tests {
             ghostty_frame: None,
             #[cfg(feature = "ghostty-vt")]
             ghostty_background: None,
+            #[cfg(feature = "ghostty-vt")]
+            ghostty_cursor_shape: zet_gpu::renderer::GhosttyCursorShape::Block,
         }
     }
 
@@ -8869,8 +9493,14 @@ mod layout_fit_tests {
         Store::open(db.to_str().unwrap()).unwrap()
     }
 
-    fn recorder_tab(store: Store, session: &str) -> (Tab, std::sync::mpsc::Sender<Vec<u8>>) {
-        let (tx, rx) = std::sync::mpsc::channel();
+    fn recorder_tab(
+        store: Store,
+        session: &str,
+    ) -> (
+        Tab,
+        std::sync::mpsc::SyncSender<(Vec<u8>, std::time::Instant)>,
+    ) {
+        let (tx, rx) = super::pty_output_queue();
         let mut tab = make_test_tab();
         tab.recorder = Some(zet_blocks::Recorder::new(store, session));
         tab.rx = Some(rx);
@@ -8888,8 +9518,547 @@ mod layout_fit_tests {
         app
     }
 
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn frame_extraction_failure_stops_only_affected_session() {
+        let mut failed = make_test_tab();
+        failed.engine = super::TerminalEngine::init(super::EngineKind::Ghostty).unwrap();
+        failed.session = Some(zet_pty::Session::spawn("sleep", &["30"], 80, 24).unwrap());
+        failed.test_frame_error = true;
+
+        let mut healthy = make_test_tab();
+        healthy.session = Some(zet_pty::Session::spawn("sleep", &["30"], 80, 24).unwrap());
+        let mut app = app_with_tabs(vec![failed, healthy]);
+        app.active = 1;
+
+        let failed_tab_triggers_exit = app.pump_tab(0);
+        let global_error = app.engine_error.is_some();
+        let affected_error = app.tabs[0].engine_error.is_some();
+        let affected_dead = app.tabs[0].dead;
+        let affected_session_stopped = app.tabs[0]
+            .session
+            .as_mut()
+            .unwrap()
+            .try_exit()
+            .unwrap()
+            .is_some();
+        let healthy_error = app.tabs[1].engine_error.is_some();
+        let healthy_running = app.tabs[1]
+            .session
+            .as_mut()
+            .unwrap()
+            .try_exit()
+            .unwrap()
+            .is_none();
+        app.finalize_tab_for_closure(0);
+        app.finalize_tab_for_closure(1);
+
+        assert!(affected_error, "failed tab must surface its frame error");
+        assert!(affected_session_stopped, "failed tab PTY must stop");
+        assert!(!affected_dead, "engine failure is not shell death");
+        assert!(!global_error, "frame failure must not poison the app");
+        assert!(!healthy_error, "healthy tab must remain usable");
+        assert!(healthy_running, "healthy tab PTY must remain running");
+        assert!(
+            !failed_tab_triggers_exit,
+            "failed tab must not trigger application exit"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn explicit_frame_refresh_failure_stops_only_affected_session() {
+        let mut failed = make_test_tab();
+        failed.engine = super::TerminalEngine::init(super::EngineKind::Ghostty).unwrap();
+        failed.session = Some(zet_pty::Session::spawn("sleep", &["30"], 80, 24).unwrap());
+        match &mut failed.engine {
+            super::TerminalEngine::Ghostty(ghostty) => ghostty.fail_next_terminal_background(),
+            _ => unreachable!("test tab engine is Ghostty"),
+        }
+
+        let mut healthy = make_test_tab();
+        healthy.session = Some(zet_pty::Session::spawn("sleep", &["30"], 80, 24).unwrap());
+        let mut app = app_with_tabs(vec![failed, healthy]);
+        app.refresh_active_ghostty_frame();
+
+        let global_error = app.engine_error.is_some();
+        let affected_error = app.tabs[0].engine_error.is_some();
+        let affected_dead = app.tabs[0].dead;
+        let affected_stopped = app.tabs[0]
+            .session
+            .as_mut()
+            .unwrap()
+            .try_exit()
+            .unwrap()
+            .is_some();
+        let healthy_error = app.tabs[1].engine_error.is_some();
+        let healthy_running = app.tabs[1]
+            .session
+            .as_mut()
+            .unwrap()
+            .try_exit()
+            .unwrap()
+            .is_none();
+        app.finalize_tab_for_closure(0);
+        app.finalize_tab_for_closure(1);
+
+        assert!(affected_error, "failed tab must surface its frame error");
+        assert!(affected_stopped, "failed tab PTY must stop");
+        assert!(!affected_dead, "engine failure is not shell death");
+        assert!(
+            !global_error,
+            "explicit frame failure must not poison the app"
+        );
+        assert!(!healthy_error, "healthy tab must remain usable");
+        assert!(healthy_running, "healthy tab PTY must remain running");
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn explicit_frame_failure_cancels_ghostty_search_work() {
+        let (mut app, _tx) = s2c5_ghostty_search_app(80, 24, b"alpha\r\nalpha");
+        app.pump_tab(0);
+        s2c5_enter_and_type(&mut app, "alpha");
+        let deadline = app.tabs[0]
+            .search
+            .ghostty
+            .next_turn
+            .expect("query must schedule its first turn");
+        assert!(app.ghostty_search_deadline().is_some());
+
+        s2c5_with_ghostty(&mut app, |ghostty| ghostty.fail_next_terminal_background());
+        app.refresh_active_ghostty_frame();
+        assert!(app.tabs[0].engine_error.is_some());
+        assert!(
+            app.ghostty_search_deadline().is_none(),
+            "tab-local frame failure must cancel the Ghostty search deadline"
+        );
+
+        let before = s2c5_ffi_counts(&app);
+        app.service_ghostty_search_at(deadline);
+        assert_eq!(
+            s2c5_ffi_counts(&app),
+            before,
+            "failed tab must not run a scheduled Ghostty search turn"
+        );
+        app.ghostty_search_terminal_mutated(0);
+        assert!(app.tabs[0].search.ghostty.next_turn.is_none());
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn explicit_frame_failure_blocks_ghostty_search_navigation() {
+        let (mut app, _tx) = s2c5_ghostty_search_app(80, 24, b"alpha\r\nalpha");
+        app.pump_tab(0);
+        s2c5_enter_and_type(&mut app, "alpha");
+        s2c5_drive_search_to_complete(&mut app);
+        assert!(app.tabs[0]
+            .search
+            .ghostty
+            .progress
+            .is_some_and(|progress| progress.total_matches > 0));
+
+        s2c5_with_ghostty(&mut app, |ghostty| ghostty.fail_next_terminal_background());
+        app.refresh_active_ghostty_frame();
+        assert!(app.tabs[0].engine_error.is_some());
+        let before = s2c5_ffi_counts(&app);
+
+        app.ghostty_search_navigate(1, std::time::Instant::now());
+        assert_eq!(
+            s2c5_ffi_counts(&app),
+            before,
+            "tab-local frame failure must block further Ghostty search navigation"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn app_global_engine_error_blocks_ghostty_search_navigation() {
+        let (mut app, _tx) = s2c5_ghostty_search_app(80, 24, b"alpha\r\nalpha");
+        app.pump_tab(0);
+        s2c5_enter_and_type(&mut app, "alpha");
+        s2c5_drive_search_to_complete(&mut app);
+        assert!(app.tabs[0]
+            .search
+            .ghostty
+            .progress
+            .is_some_and(|progress| progress.total_matches > 0));
+        app.engine_error = Some("injected app-global engine error".to_string());
+        let before = s2c5_ffi_counts(&app);
+
+        app.ghostty_search_navigate(1, std::time::Instant::now());
+        assert_eq!(
+            s2c5_ffi_counts(&app),
+            before,
+            "app-global engine failure must block Ghostty search navigation"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn app_global_engine_error_blocks_explicit_ghostty_frame_refresh() {
+        let (mut app, _tx) = s2c5_ghostty_search_app(80, 24, b"alpha");
+        app.pump_tab(0);
+        s2c5_with_ghostty(&mut app, |ghostty| ghostty.fail_next_terminal_background());
+        app.engine_error = Some("injected app-global engine error".to_string());
+
+        app.refresh_active_ghostty_frame();
+        assert!(
+            app.tabs[0].engine_error.is_none(),
+            "global failure must prevent explicit refresh from touching the tab engine"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn fit_all_resize_reply_failure_isolated_from_other_tabs() {
+        let mut failed = make_test_tab();
+        failed.engine = super::TerminalEngine::init(super::EngineKind::Ghostty).unwrap();
+        failed.session = Some(zet_pty::Session::spawn("sleep", &["30"], 80, 24).unwrap());
+        failed.test_resize_reply_write_error = true;
+        let mut observer = zet_term::Terminal::new(80, 24);
+        failed
+            .engine
+            .feed(
+                &[0x1b, b'[', b'?', b'2', b'0', b'4', b'8', b'h'],
+                &mut observer,
+            )
+            .unwrap();
+
+        let mut healthy = make_test_tab();
+        healthy.session = Some(zet_pty::Session::spawn("sleep", &["30"], 80, 24).unwrap());
+        let mut app = app_with_tabs(vec![failed, healthy]);
+        app.active = 1;
+        app.fit_all();
+
+        let global_error = app.engine_error.is_some();
+        let affected_error = app.tabs[0].engine_error.is_some();
+        let affected_dead = app.tabs[0].dead;
+        let healthy_error = app.tabs[1].engine_error.is_some();
+        let healthy_dead = app.tabs[1].dead;
+        let healthy_running = app.tabs[1]
+            .session
+            .as_mut()
+            .unwrap()
+            .try_exit()
+            .unwrap()
+            .is_none();
+        let failed_tab_triggers_exit = app.pump_tab(0);
+        app.finalize_tab_for_closure(0);
+        app.finalize_tab_for_closure(1);
+        assert!(!global_error, "resize failure must not poison the app");
+        assert!(affected_error);
+        assert!(!affected_dead, "an engine failure is not shell death");
+        assert!(!healthy_error);
+        assert!(!healthy_dead);
+        assert!(healthy_running, "unaffected PTY must remain operational");
+        assert!(
+            !failed_tab_triggers_exit,
+            "failed tab must not trigger app exit"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn fit_all_engine_resize_failure_stops_only_affected_session() {
+        let mut failed = make_test_tab();
+        failed.engine = super::TerminalEngine::init(super::EngineKind::Ghostty).unwrap();
+        failed.session = Some(zet_pty::Session::spawn("sleep", &["30"], 80, 24).unwrap());
+        failed.test_resize_error = true;
+
+        let mut healthy = make_test_tab();
+        healthy.session = Some(zet_pty::Session::spawn("sleep", &["30"], 80, 24).unwrap());
+        let mut app = app_with_tabs(vec![failed, healthy]);
+        app.active = 1;
+        app.fit_all();
+
+        let global_error = app.engine_error.is_some();
+        let affected_error = app.tabs[0].engine_error.is_some();
+        let affected_dead = app.tabs[0].dead;
+        let healthy_error = app.tabs[1].engine_error.is_some();
+        let healthy_running = app.tabs[1]
+            .session
+            .as_mut()
+            .unwrap()
+            .try_exit()
+            .unwrap()
+            .is_none();
+        app.finalize_tab_for_closure(0);
+        app.finalize_tab_for_closure(1);
+        assert!(!global_error, "resize failure must not poison the app");
+        assert!(affected_error);
+        assert!(!affected_dead, "an engine failure is not shell death");
+        assert!(!healthy_error);
+        assert!(healthy_running, "unaffected PTY must remain operational");
+    }
+
+    #[test]
+    fn generic_feed_failure_stops_only_affected_session_and_records_unknown() {
+        let store = Store::open_in_memory().unwrap();
+        let (mut affected, affected_tx) = recorder_tab(store, "generic-feed-failure");
+        affected.session = Some(zet_pty::Session::spawn("sleep", &["30"], 80, 24).unwrap());
+        affected.test_feed_error_chunk = Some(2);
+        affected_tx
+            .send((
+                b"$ \x1b]133;B\x07echo previous\x1b]133;C\x07\r\nprevious output\r\n\x1b]133;D;0\x07".to_vec(),
+                std::time::Instant::now(),
+            ))
+            .unwrap();
+        affected_tx
+            .send((
+                b"$ \x1b]133;B\x07echo pending\x1b]133;C\x07\r\n".to_vec(),
+                std::time::Instant::now(),
+            ))
+            .unwrap();
+        affected_tx
+            .send((b"feed-failure-trigger".to_vec(), std::time::Instant::now()))
+            .unwrap();
+        affected_tx
+            .send((b"must-not-be-fed".to_vec(), std::time::Instant::now()))
+            .unwrap();
+
+        let (other_tx, other_rx) = super::pty_output_queue();
+        let mut other = make_test_tab();
+        other.session = Some(zet_pty::Session::spawn("sleep", &["30"], 80, 24).unwrap());
+        other.rx = Some(other_rx);
+        other_tx
+            .send((b"unaffected-second-tab".to_vec(), std::time::Instant::now()))
+            .unwrap();
+        drop(affected_tx);
+        drop(other_tx);
+
+        let mut app = app_with_tabs(vec![affected, other]);
+        app.pump_tab(0);
+        app.pump_tab(1);
+
+        let affected_exited = app.tabs[0]
+            .session
+            .as_mut()
+            .unwrap()
+            .try_exit()
+            .unwrap()
+            .is_some();
+        let unaffected_exited = app.tabs[1]
+            .session
+            .as_mut()
+            .unwrap()
+            .try_exit()
+            .unwrap()
+            .is_some();
+        let blocks = app.tabs[0]
+            .recorder
+            .as_ref()
+            .unwrap()
+            .store()
+            .list("generic-feed-failure")
+            .unwrap();
+        let affected_error = app.tabs[0].engine_error.clone().unwrap_or_default();
+        let affected_receiver_dropped = app.tabs[0].rx.is_none();
+        let rejected_chunk_was_rendered = (0..app.tabs[0].term.rows())
+            .any(|row| app.tabs[0].term.line_text(row).contains("must-not-be-fed"))
+            || (0..app.tabs[0].term.scrollback_len()).any(|row| {
+                app.tabs[0]
+                    .term
+                    .scrollback_line(row)
+                    .is_some_and(|line| line.contains("must-not-be-fed"))
+            });
+        let affected_chunk_was_skipped = !rejected_chunk_was_rendered;
+        let unaffected_output = app.tabs[1].term.line_text(0);
+        let global_error = app.engine_error.clone();
+        app.finalize_tab_for_closure(0);
+        app.finalize_tab_for_closure(1);
+
+        assert!(affected_exited, "failed session child must be reaped");
+        assert!(
+            affected_receiver_dropped,
+            "failed session receiver must be dropped"
+        );
+        assert!(affected_error.contains("injected non-overflow feed failure"));
+        assert!(
+            affected_chunk_was_skipped,
+            "chunks after failure must not be fed"
+        );
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].command, "echo previous");
+        assert_eq!(blocks[0].output, "previous output");
+        assert!(matches!(
+            blocks[0].exit_status,
+            zet_blocks::ExitStatus::Known(0)
+        ));
+        assert_eq!(blocks[1].command, "echo pending");
+        assert_eq!(blocks[1].exit_status, zet_blocks::ExitStatus::Unknown);
+        assert!(!unaffected_exited, "unaffected PTY must remain operational");
+        assert!(
+            unaffected_output.contains("unaffected-second-tab"),
+            "unaffected terminal must continue consuming output: {unaffected_output:?}"
+        );
+        assert!(global_error.is_none(), "global error must remain clear");
+    }
+
     const OSC_BLOCK: &[u8] =
         b"$ \x1b]133;B\x07opencode run\x1b]133;C\x07\r\nstarted\r\n\x1b]133;D;0\x07";
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn ghostty_reply_overflow_stops_only_affected_session() {
+        use super::EngineKind;
+
+        let (affected_tx, affected_rx) = super::pty_output_queue();
+        let mut affected = make_test_tab();
+        affected.engine = super::TerminalEngine::init(EngineKind::Ghostty).unwrap();
+        affected.session = Some(zet_pty::Session::spawn("sleep", &["30"], 80, 24).unwrap());
+        affected.rx = Some(affected_rx);
+        let mut overflow = Vec::with_capacity(2 * 4097);
+        for _ in 0..4097 {
+            overflow.extend_from_slice(b"\x1bZ");
+        }
+        affected_tx
+            .send((overflow, std::time::Instant::now()))
+            .unwrap();
+
+        let (other_tx, other_rx) = super::pty_output_queue();
+        let mut other = make_test_tab();
+        other.session = Some(zet_pty::Session::spawn("sleep", &["30"], 80, 24).unwrap());
+        other.rx = Some(other_rx);
+        other_tx
+            .send((b"unaffected-second-tab".to_vec(), std::time::Instant::now()))
+            .unwrap();
+        drop(affected_tx);
+        drop(other_tx);
+
+        let mut app = app_with_tabs(vec![affected, other]);
+        app.pump_tab(0);
+        app.pump_tab(1);
+
+        let affected_exited = app.tabs[0]
+            .session
+            .as_mut()
+            .unwrap()
+            .try_exit()
+            .unwrap()
+            .is_some();
+        let unaffected_exited = app.tabs[1]
+            .session
+            .as_mut()
+            .unwrap()
+            .try_exit()
+            .unwrap()
+            .is_some();
+        let unaffected_output = app.tabs[1].term.line_text(0);
+        let global_error = app.engine_error.clone();
+        app.finalize_tab_for_closure(0);
+        app.finalize_tab_for_closure(1);
+
+        assert!(
+            affected_exited,
+            "reply overflow must stop and reap only the affected PTY"
+        );
+        assert!(!unaffected_exited, "unaffected PTY must remain operational");
+        assert!(
+            unaffected_output.contains("unaffected-second-tab"),
+            "unaffected terminal must continue consuming output: {unaffected_output:?}"
+        );
+        assert!(
+            global_error.is_none(),
+            "one failed tab must not poison the app-global terminal error: {global_error:?}"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn ghostty_feed_failure_preserves_prior_block_and_records_unknown_command() {
+        use super::EngineKind;
+
+        let store = zet_blocks::Store::open_in_memory().unwrap();
+        let (mut tab, tx) = recorder_tab(store, "overflow-evidence");
+        tab.engine = super::TerminalEngine::init(EngineKind::Ghostty).unwrap();
+        let mut stream = b"$ \x1b]133;B\x07echo previous\x1b]133;C\x07\r\nprevious output\r\n\x1b]133;D;0\x07$ \x1b]133;B\x07echo pending\x1b]133;C\x07\r\n".to_vec();
+        for _ in 0..4097 {
+            stream.extend_from_slice(b"\x1bZ");
+        }
+        tx.send((stream, std::time::Instant::now())).unwrap();
+        drop(tx);
+
+        let mut app = app_with_tabs(vec![tab]);
+        app.pump_tab(0);
+        let blocks = app.tabs[0]
+            .recorder
+            .as_ref()
+            .unwrap()
+            .store()
+            .list("overflow-evidence")
+            .unwrap();
+
+        assert_eq!(
+            blocks.len(),
+            2,
+            "completed and interrupted evidence must remain"
+        );
+        assert_eq!(blocks[0].command, "echo previous");
+        assert_eq!(blocks[0].output, "previous output");
+        assert!(matches!(
+            blocks[0].exit_status,
+            zet_blocks::ExitStatus::Known(0)
+        ));
+        assert_eq!(blocks[1].command, "echo pending");
+        assert_eq!(blocks[1].exit_status, zet_blocks::ExitStatus::Unknown);
+    }
+
+    #[test]
+    fn reply_batch_write_error_is_returned_once_without_retry() {
+        let replies = vec![b"first".to_vec(), b"second".to_vec()];
+        let calls = std::cell::Cell::new(0usize);
+        let submitted = std::cell::RefCell::new(Vec::new());
+        let result = super::submit_reply_batch(&replies, |bytes| {
+            calls.set(calls.get() + 1);
+            submitted.borrow_mut().extend_from_slice(bytes);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "injected partial write failure",
+            ))
+        });
+
+        assert_eq!(
+            calls.get(),
+            1,
+            "the complete batch must have one submission"
+        );
+        assert_eq!(*submitted.borrow(), b"firstsecond");
+        assert!(
+            result.is_err(),
+            "a partially consumed write must not be hidden"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn ghostty_shutdown_drain_failure_records_unknown_command() {
+        use super::EngineKind;
+
+        let temp = TempDir::new("shutdown-overflow-evidence");
+        let store = zet_blocks::Store::open(temp.db().to_str().unwrap()).unwrap();
+        let (mut tab, tx) = recorder_tab(store, "shutdown-overflow-evidence");
+        tab.engine = super::TerminalEngine::init(EngineKind::Ghostty).unwrap();
+        let mut stream = b"$ \x1b]133;B\x07echo interrupted\x1b]133;C\x07\r\n".to_vec();
+        for _ in 0..4097 {
+            stream.extend_from_slice(b"\x1bZ");
+        }
+        tx.send((stream, std::time::Instant::now())).unwrap();
+        drop(tx);
+
+        let mut app = app_with_tabs(vec![tab]);
+        app.finalize_tab_for_closure(0);
+        let reopened = zet_blocks::Store::open(temp.db().to_str().unwrap()).unwrap();
+        let blocks = reopened.list("shutdown-overflow-evidence").unwrap();
+
+        assert_eq!(
+            blocks.len(),
+            1,
+            "interrupted executed command must be retained"
+        );
+        assert_eq!(blocks[0].command, "echo interrupted");
+        assert_eq!(blocks[0].exit_status, zet_blocks::ExitStatus::Unknown);
+    }
 
     #[test]
     fn finalize_tab_for_closure_is_safe_without_recorder() {
@@ -9136,6 +10305,52 @@ mod layout_fit_tests {
         }
     }
 
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn fit_all_writes_ghostty_resize_reply_to_pty() {
+        use std::io::Read;
+
+        let session =
+            zet_pty::Session::spawn("sh", &["-c", "stty raw -echo; cat"], 80, 24).unwrap();
+        let mut reader = session.clone_reader().unwrap();
+        let mut app = make_test_app(
+            104,
+            24,
+            crate::window::layout::LayoutMode::Workspace.layout(),
+        );
+        app.tabs = vec![make_test_tab()];
+        app.tabs[0].session = Some(session);
+        app.tabs[0].engine = super::TerminalEngine::init(super::EngineKind::Ghostty).unwrap();
+        let mut observer = zet_term::Terminal::new(80, 24);
+        app.tabs[0]
+            .engine
+            .feed(
+                &[0x1b, b'[', b'?', b'2', b'0', b'4', b'8', b'h'],
+                &mut observer,
+            )
+            .unwrap();
+
+        app.fit_all();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = [0u8; 128];
+            let result = reader.read(&mut bytes).map(|n| bytes[..n].to_vec());
+            let _ = tx.send(result);
+        });
+        let received = rx.recv_timeout(std::time::Duration::from_millis(250));
+        if let Some(session) = &mut app.tabs[0].session {
+            session.shutdown();
+        }
+        let reply = received
+            .expect("resize reply should reach the PTY child")
+            .unwrap();
+        assert!(
+            reply.starts_with(&[0x1b, b'[', b'4', b'8', b';', b'2', b'1', b';', b'8', b'2', b';']),
+            "reply={reply:?}"
+        );
+    }
+
     #[test]
     fn fit_all_caps_pty_dimensions() {
         let session = zet_pty::Session::spawn("sleep", &["30"], 80, 24).unwrap();
@@ -9242,10 +10457,11 @@ mod layout_fit_tests {
                 session: "session-a".to_string(),
                 command: "echo hi".to_string(),
                 output: "hi".to_string(),
-                exit_code: 0,
-                cwd: "/tmp".to_string(),
-                git_branch: String::new(),
-                duration_ms: 1,
+                exit_status: zet_blocks::ExitStatus::Known(0),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                command_provenance: zet_blocks::CommandProvenance::Unknown,
+                git_branch: zet_blocks::GitBranch::Unknown,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
 
@@ -9270,10 +10486,11 @@ mod layout_fit_tests {
                 session: "session-a".to_string(),
                 command: "echo a".to_string(),
                 output: "a".to_string(),
-                exit_code: 0,
-                cwd: "/tmp".to_string(),
-                git_branch: String::new(),
-                duration_ms: 1,
+                exit_status: zet_blocks::ExitStatus::Known(0),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                command_provenance: zet_blocks::CommandProvenance::Unknown,
+                git_branch: zet_blocks::GitBranch::Unknown,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
         let store_b = zet_blocks::Store::open_in_memory().unwrap();
@@ -9283,10 +10500,11 @@ mod layout_fit_tests {
                 session: "session-b".to_string(),
                 command: "echo b".to_string(),
                 output: "b".to_string(),
-                exit_code: 0,
-                cwd: "/tmp".to_string(),
-                git_branch: String::new(),
-                duration_ms: 1,
+                exit_status: zet_blocks::ExitStatus::Known(0),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                command_provenance: zet_blocks::CommandProvenance::Unknown,
+                git_branch: zet_blocks::GitBranch::Unknown,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
         let mut tab_a = make_test_tab();
@@ -9640,10 +10858,11 @@ mod layout_fit_tests {
                 session: "session-a".to_string(),
                 command: command.to_string(),
                 output: String::new(),
-                exit_code: 0,
-                cwd: "/tmp".to_string(),
-                git_branch: String::new(),
-                duration_ms: 14,
+                exit_status: zet_blocks::ExitStatus::Known(0),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                command_provenance: zet_blocks::CommandProvenance::Unknown,
+                git_branch: zet_blocks::GitBranch::Unknown,
+                duration: zet_blocks::Duration::Observed(14),
             })
             .unwrap();
         let mut tab = make_test_tab();
@@ -9654,7 +10873,7 @@ mod layout_fit_tests {
         assert_eq!(snapshot.commands[0].command, command);
         let row = super::panels::format_command_row(
             &snapshot.commands[0].command,
-            &snapshot.commands[0].exit,
+            &snapshot.commands[0].exit_status.to_string(),
             &snapshot.commands[0].duration,
             24,
         );
@@ -9664,6 +10883,56 @@ mod layout_fit_tests {
             super::panels::text_cells(&row) <= 24,
             "{row:?} exceeds the 24-column rail"
         );
+    }
+
+    #[test]
+    fn build_rail_snapshot_scrubs_legacy_command_and_branch() {
+        let temp = TempDir::new("rail-legacy");
+        let db = temp.db();
+        let store = Store::open(db.to_str().unwrap()).unwrap();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        // Bypass write-time scrubbing to reproduce pre-existing history.
+        let command = "echo sk-fakecommand00000000";
+        let branch = "topic/ghp_fakebranch00000000";
+        conn.execute(
+            "INSERT INTO blocks (session, command, git_branch, cwd)
+             VALUES ('rail', ?1, ?2, '/project'), ('rail', 'git status', 'main', '/project')",
+            (command, branch),
+        )
+        .unwrap();
+
+        let mut app = make_test_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::Workspace.layout(),
+        );
+        let mut tab = make_test_tab();
+        tab.recorder = Some(zet_blocks::Recorder::new(store, "rail"));
+        app.tabs = vec![tab];
+        let snapshot = app.build_rail_snapshot();
+        assert_eq!(snapshot.commands.len(), 2);
+        let legacy = &snapshot.commands[0];
+        assert!(legacy
+            .summary(80)
+            .starts_with("[command unknown] echo [REDACTED]"));
+        assert!(legacy.command == "echo [REDACTED]");
+        assert!(legacy.git_branch.to_string() == "legacy/unverified: topic/[REDACTED]");
+        assert_eq!(legacy.cwd, "legacy/unverified: /project");
+        assert_eq!((legacy.session.as_str(), legacy.id), ("rail", 1));
+        assert_eq!(snapshot.commands[1].command, "git status");
+        assert_eq!(
+            snapshot.commands[1].git_branch,
+            zet_blocks::GitBranch::Legacy("main".into())
+        );
+
+        let unchanged: bool = conn
+            .query_row(
+                "SELECT command = ?1 AND git_branch = ?2 FROM blocks WHERE id = 1",
+                (command, branch),
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(unchanged);
     }
 
     #[test]
@@ -9681,10 +10950,11 @@ mod layout_fit_tests {
                     session: "session-a".to_string(),
                     command: format!("cmd {i}"),
                     output: "output".to_string(),
-                    exit_code: i,
-                    cwd: "/tmp".to_string(),
-                    git_branch: String::new(),
-                    duration_ms: i as u64,
+                    exit_status: zet_blocks::ExitStatus::Known(i),
+                    cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                    command_provenance: zet_blocks::CommandProvenance::Unknown,
+                    git_branch: zet_blocks::GitBranch::Unknown,
+                    duration: zet_blocks::Duration::Observed(i as u64),
                 })
                 .unwrap();
         }
@@ -9695,10 +10965,11 @@ mod layout_fit_tests {
                 session: "session-b".to_string(),
                 command: "other command".to_string(),
                 output: "other".to_string(),
-                exit_code: 7,
-                cwd: "/tmp".to_string(),
-                git_branch: String::new(),
-                duration_ms: 9,
+                exit_status: zet_blocks::ExitStatus::Known(7),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                command_provenance: zet_blocks::CommandProvenance::Unknown,
+                git_branch: zet_blocks::GitBranch::Unknown,
+                duration: zet_blocks::Duration::Observed(9),
             })
             .unwrap();
 
@@ -9823,10 +11094,11 @@ mod layout_fit_tests {
                     session: "session-a".to_string(),
                     command: format!("echo {i}"),
                     output: String::new(),
-                    exit_code: 0,
-                    cwd: "/tmp".to_string(),
-                    git_branch: String::new(),
-                    duration_ms: 1,
+                    exit_status: zet_blocks::ExitStatus::Known(0),
+                    cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                    command_provenance: zet_blocks::CommandProvenance::Unknown,
+                    git_branch: zet_blocks::GitBranch::Unknown,
+                    duration: zet_blocks::Duration::Observed(1),
                 })
                 .unwrap();
         }
@@ -9868,10 +11140,11 @@ mod layout_fit_tests {
                     session: "session-a".to_string(),
                     command: format!("echo {i}"),
                     output: String::new(),
-                    exit_code: 0,
-                    cwd: "/tmp".to_string(),
-                    git_branch: String::new(),
-                    duration_ms: 1,
+                    exit_status: zet_blocks::ExitStatus::Known(0),
+                    cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                    command_provenance: zet_blocks::CommandProvenance::Unknown,
+                    git_branch: zet_blocks::GitBranch::Unknown,
+                    duration: zet_blocks::Duration::Observed(1),
                 })
                 .unwrap();
         }
@@ -9985,10 +11258,11 @@ mod layout_fit_tests {
                     session: "session-a".to_string(),
                     command: format!("echo {i}"),
                     output: String::new(),
-                    exit_code: 0,
-                    cwd: "/tmp".to_string(),
-                    git_branch: String::new(),
-                    duration_ms: 1,
+                    exit_status: zet_blocks::ExitStatus::Known(0),
+                    cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                    command_provenance: zet_blocks::CommandProvenance::Unknown,
+                    git_branch: zet_blocks::GitBranch::Unknown,
+                    duration: zet_blocks::Duration::Observed(1),
                 })
                 .unwrap();
             ids.push(id);
@@ -10024,10 +11298,11 @@ mod layout_fit_tests {
                 session: "session-a".to_string(),
                 command: "echo 9".to_string(),
                 output: String::new(),
-                exit_code: 0,
-                cwd: "/tmp".to_string(),
-                git_branch: String::new(),
-                duration_ms: 1,
+                exit_status: zet_blocks::ExitStatus::Known(0),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                command_provenance: zet_blocks::CommandProvenance::Unknown,
+                git_branch: zet_blocks::GitBranch::Unknown,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
 
@@ -10059,10 +11334,11 @@ mod layout_fit_tests {
                     session: "session-a".to_string(),
                     command: format!("echo {i}"),
                     output: String::new(),
-                    exit_code: 0,
-                    cwd: "/tmp".to_string(),
-                    git_branch: String::new(),
-                    duration_ms: 1,
+                    exit_status: zet_blocks::ExitStatus::Known(0),
+                    cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                    command_provenance: zet_blocks::CommandProvenance::Unknown,
+                    git_branch: zet_blocks::GitBranch::Unknown,
+                    duration: zet_blocks::Duration::Observed(1),
                 })
                 .unwrap();
             ids.push(id);
@@ -10098,10 +11374,11 @@ mod layout_fit_tests {
                 session: "session-a".to_string(),
                 command: "echo hi".to_string(),
                 output: "hi\n".to_string(),
-                exit_code: 0,
-                cwd: "/tmp".to_string(),
-                git_branch: String::new(),
-                duration_ms: 1,
+                exit_status: zet_blocks::ExitStatus::Known(0),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                command_provenance: zet_blocks::CommandProvenance::Unknown,
+                git_branch: zet_blocks::GitBranch::Unknown,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
         let recorder = zet_blocks::Recorder::new(store, "session-a");
@@ -10130,10 +11407,11 @@ mod layout_fit_tests {
                 session: "session-a".to_string(),
                 command: "false".to_string(),
                 output: String::new(),
-                exit_code: 1,
-                cwd: "/tmp".to_string(),
-                git_branch: String::new(),
-                duration_ms: 1,
+                exit_status: zet_blocks::ExitStatus::Known(1),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                command_provenance: zet_blocks::CommandProvenance::Unknown,
+                git_branch: zet_blocks::GitBranch::Unknown,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
         let recorder = zet_blocks::Recorder::new(store, "session-a");
@@ -10164,10 +11442,11 @@ mod layout_fit_tests {
                 session: "session-a".to_string(),
                 command: "echo hi".to_string(),
                 output: "hi".to_string(),
-                exit_code: 0,
-                cwd: "/tmp".to_string(),
-                git_branch: String::new(),
-                duration_ms: 1,
+                exit_status: zet_blocks::ExitStatus::Known(0),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                command_provenance: zet_blocks::CommandProvenance::Unknown,
+                git_branch: zet_blocks::GitBranch::Unknown,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
         let recorder = zet_blocks::Recorder::new(store, "session-a");
@@ -10199,10 +11478,11 @@ mod layout_fit_tests {
                 session: "session-a".to_string(),
                 command: "echo first".to_string(),
                 output: "first output".to_string(),
-                exit_code: 0,
-                cwd: "/tmp".to_string(),
-                git_branch: String::new(),
-                duration_ms: 1,
+                exit_status: zet_blocks::ExitStatus::Known(0),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                command_provenance: zet_blocks::CommandProvenance::Unknown,
+                git_branch: zet_blocks::GitBranch::Unknown,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
         let second = store
@@ -10211,10 +11491,11 @@ mod layout_fit_tests {
                 session: "session-a".to_string(),
                 command: "echo second".to_string(),
                 output: "second output".to_string(),
-                exit_code: 0,
-                cwd: "/tmp".to_string(),
-                git_branch: String::new(),
-                duration_ms: 1,
+                exit_status: zet_blocks::ExitStatus::Known(0),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                command_provenance: zet_blocks::CommandProvenance::Unknown,
+                git_branch: zet_blocks::GitBranch::Unknown,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
         let recorder = zet_blocks::Recorder::new(store, "session-a");
@@ -10254,10 +11535,11 @@ mod layout_fit_tests {
                 session: "session-a".to_string(),
                 command: "echo a".to_string(),
                 output: "a".to_string(),
-                exit_code: 1,
-                cwd: "/tmp".to_string(),
-                git_branch: String::new(),
-                duration_ms: 2,
+                exit_status: zet_blocks::ExitStatus::Known(1),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                command_provenance: zet_blocks::CommandProvenance::Unknown,
+                git_branch: zet_blocks::GitBranch::Unknown,
+                duration: zet_blocks::Duration::Observed(2),
             })
             .unwrap();
         store
@@ -10266,10 +11548,11 @@ mod layout_fit_tests {
                 session: "session-b".to_string(),
                 command: "echo b".to_string(),
                 output: "b".to_string(),
-                exit_code: 0,
-                cwd: "/tmp".to_string(),
-                git_branch: String::new(),
-                duration_ms: 3,
+                exit_status: zet_blocks::ExitStatus::Known(0),
+                cwd: zet_blocks::Cwd::Unknown,
+                command_provenance: zet_blocks::CommandProvenance::Unknown,
+                git_branch: zet_blocks::GitBranch::Unknown,
+                duration: zet_blocks::Duration::Observed(3),
             })
             .unwrap();
         let recorder = zet_blocks::Recorder::new(store, "session-a");
@@ -10279,8 +11562,17 @@ mod layout_fit_tests {
         assert_eq!(snapshot.timeline.len(), 2);
         assert_eq!(snapshot.timeline[0].session, "session-a");
         assert_eq!(snapshot.timeline[1].session, "session-b");
-        assert_eq!(snapshot.timeline[0].exit, "1");
-        assert_eq!(snapshot.timeline[1].exit, "0");
+        assert_eq!(snapshot.timeline[0].cwd, "legacy/unverified: /tmp");
+        assert_eq!(snapshot.timeline[1].cwd, "unknown");
+        assert_eq!(snapshot.commands[0].cwd, "legacy/unverified: /tmp");
+        assert_eq!(
+            snapshot.timeline[0].exit_status,
+            zet_blocks::ExitStatus::Known(1)
+        );
+        assert_eq!(
+            snapshot.timeline[1].exit_status,
+            zet_blocks::ExitStatus::Known(0)
+        );
     }
 
     #[test]
@@ -10321,10 +11613,11 @@ mod layout_fit_tests {
                 session: "session-a".to_string(),
                 command: "echo a".to_string(),
                 output: "output a".to_string(),
-                exit_code: 0,
-                cwd: "/tmp".to_string(),
-                git_branch: String::new(),
-                duration_ms: 1,
+                exit_status: zet_blocks::ExitStatus::Known(0),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                command_provenance: zet_blocks::CommandProvenance::Unknown,
+                git_branch: zet_blocks::GitBranch::Unknown,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
         let second = store
@@ -10333,10 +11626,11 @@ mod layout_fit_tests {
                 session: "session-b".to_string(),
                 command: "echo b".to_string(),
                 output: "output b".to_string(),
-                exit_code: 0,
-                cwd: "/tmp".to_string(),
-                git_branch: String::new(),
-                duration_ms: 1,
+                exit_status: zet_blocks::ExitStatus::Known(0),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                command_provenance: zet_blocks::CommandProvenance::Unknown,
+                git_branch: zet_blocks::GitBranch::Unknown,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
         let recorder = zet_blocks::Recorder::new(store, "session-a");
@@ -10366,10 +11660,11 @@ mod layout_fit_tests {
                 session: "session-a".to_string(),
                 command: "echo a".to_string(),
                 output: "a".to_string(),
-                exit_code: 0,
-                cwd: "/tmp".to_string(),
-                git_branch: String::new(),
-                duration_ms: 1,
+                exit_status: zet_blocks::ExitStatus::Known(0),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                command_provenance: zet_blocks::CommandProvenance::Unknown,
+                git_branch: zet_blocks::GitBranch::Unknown,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
         let recorder = zet_blocks::Recorder::new(store, "session-a");
@@ -10387,10 +11682,11 @@ mod layout_fit_tests {
                 session: "session-b".to_string(),
                 command: "echo b".to_string(),
                 output: "b".to_string(),
-                exit_code: 0,
-                cwd: "/tmp".to_string(),
-                git_branch: String::new(),
-                duration_ms: 1,
+                exit_status: zet_blocks::ExitStatus::Known(0),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                command_provenance: zet_blocks::CommandProvenance::Unknown,
+                git_branch: zet_blocks::GitBranch::Unknown,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
 
@@ -10416,10 +11712,11 @@ mod layout_fit_tests {
                 session: "session-a".to_string(),
                 command: "echo a".to_string(),
                 output: "a".to_string(),
-                exit_code: 0,
-                cwd: "/tmp".to_string(),
-                git_branch: String::new(),
-                duration_ms: 1,
+                exit_status: zet_blocks::ExitStatus::Known(0),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                command_provenance: zet_blocks::CommandProvenance::Unknown,
+                git_branch: zet_blocks::GitBranch::Unknown,
+                duration: zet_blocks::Duration::Observed(1),
             })
             .unwrap();
         let recorder = zet_blocks::Recorder::new(store, "session-a");
@@ -10481,30 +11778,33 @@ mod layout_fit_tests {
                 id: 1,
                 session: "shared-prefix-a".to_string(),
                 command: "echo a".to_string(),
-                exit: "0".to_string(),
+                exit_status: zet_blocks::ExitStatus::Known(0),
                 duration: "1ms".to_string(),
                 cwd: "/tmp".to_string(),
-                git_branch: String::new(),
+                command_provenance: zet_blocks::CommandProvenance::Unknown,
+                git_branch: zet_blocks::GitBranch::Unknown,
                 provenance: super::panels::Provenance::Observed,
             },
             super::panels::CommandRow {
                 id: 2,
                 session: "shared-prefix-b".to_string(),
                 command: "echo b".to_string(),
-                exit: "0".to_string(),
+                exit_status: zet_blocks::ExitStatus::Known(0),
                 duration: "1ms".to_string(),
                 cwd: "/tmp".to_string(),
-                git_branch: String::new(),
+                command_provenance: zet_blocks::CommandProvenance::Unknown,
+                git_branch: zet_blocks::GitBranch::Unknown,
                 provenance: super::panels::Provenance::Observed,
             },
             super::panels::CommandRow {
                 id: 3,
                 session: "shared-prefix-a".to_string(),
                 command: "echo c".to_string(),
-                exit: "0".to_string(),
+                exit_status: zet_blocks::ExitStatus::Known(0),
                 duration: "1ms".to_string(),
                 cwd: "/tmp".to_string(),
-                git_branch: String::new(),
+                command_provenance: zet_blocks::CommandProvenance::Unknown,
+                git_branch: zet_blocks::GitBranch::Unknown,
                 provenance: super::panels::Provenance::Observed,
             },
         ];
@@ -10526,10 +11826,11 @@ mod layout_fit_tests {
                 session: "session-a".to_string(),
                 command: "echo a".to_string(),
                 output: "output a".to_string(),
-                exit_code: 1,
-                cwd: "/tmp".to_string(),
-                git_branch: String::new(),
-                duration_ms: 2,
+                exit_status: zet_blocks::ExitStatus::Known(1),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                command_provenance: zet_blocks::CommandProvenance::Unknown,
+                git_branch: zet_blocks::GitBranch::Unknown,
+                duration: zet_blocks::Duration::Observed(2),
             })
             .unwrap();
         let second = store
@@ -10538,10 +11839,11 @@ mod layout_fit_tests {
                 session: "session-b".to_string(),
                 command: "echo b".to_string(),
                 output: "output b".to_string(),
-                exit_code: 0,
-                cwd: "/tmp".to_string(),
-                git_branch: String::new(),
-                duration_ms: 3,
+                exit_status: zet_blocks::ExitStatus::Known(0),
+                cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                command_provenance: zet_blocks::CommandProvenance::Unknown,
+                git_branch: zet_blocks::GitBranch::Unknown,
+                duration: zet_blocks::Duration::Observed(3),
             })
             .unwrap();
         app.tabs[0].recorder = Some(zet_blocks::Recorder::new(store, "session-a"));
@@ -10615,10 +11917,11 @@ mod layout_fit_tests {
                         },
                         command: format!("echo {i}"),
                         output: format!("line {i}\nsecond {i}\nthird {i}"),
-                        exit_code: 0,
-                        cwd: "/tmp".to_string(),
-                        git_branch: String::new(),
-                        duration_ms: 1,
+                        exit_status: zet_blocks::ExitStatus::Known(0),
+                        cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                        command_provenance: zet_blocks::CommandProvenance::Unknown,
+                        git_branch: zet_blocks::GitBranch::Unknown,
+                        duration: zet_blocks::Duration::Observed(1),
                     })
                     .unwrap(),
             );
@@ -10687,10 +11990,11 @@ mod layout_fit_tests {
                         session: "session-a".to_string(),
                         command: format!("echo {i}"),
                         output: String::new(),
-                        exit_code: 0,
-                        cwd: "/tmp".to_string(),
-                        git_branch: String::new(),
-                        duration_ms: 1,
+                        exit_status: zet_blocks::ExitStatus::Known(0),
+                        cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                        command_provenance: zet_blocks::CommandProvenance::Unknown,
+                        git_branch: zet_blocks::GitBranch::Unknown,
+                        duration: zet_blocks::Duration::Observed(1),
                     })
                     .unwrap(),
             );
@@ -10768,10 +12072,11 @@ mod layout_fit_tests {
                     session: "session-a".to_string(),
                     command: format!("echo {i}"),
                     output: String::new(),
-                    exit_code: 0,
-                    cwd: "/tmp".to_string(),
-                    git_branch: String::new(),
-                    duration_ms: 1,
+                    exit_status: zet_blocks::ExitStatus::Known(0),
+                    cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+                    command_provenance: zet_blocks::CommandProvenance::Unknown,
+                    git_branch: zet_blocks::GitBranch::Unknown,
+                    duration: zet_blocks::Duration::Observed(1),
                 })
                 .unwrap();
         }
@@ -10890,7 +12195,8 @@ mod layout_fit_tests {
         let (tab, tx) = recorder_tab(store, "session-osc");
         let mut app = app_with_tabs(vec![tab]);
 
-        tx.send(OSC_BLOCK.to_vec()).unwrap();
+        tx.send((OSC_BLOCK.to_vec(), std::time::Instant::now()))
+            .unwrap();
         drop(tx);
         app.pump_tab(0);
 
@@ -10899,7 +12205,7 @@ mod layout_fit_tests {
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].command, "opencode run");
         assert_eq!(blocks[0].output, "started");
-        assert_eq!(blocks[0].exit_code, 0);
+        assert_eq!(blocks[0].exit_status, zet_blocks::ExitStatus::Known(0));
         assert_eq!(blocks[0].session, "session-osc");
 
         let session = zet_agent_observe::SessionRef::new("session-osc").unwrap();
@@ -10919,7 +12225,8 @@ mod layout_fit_tests {
         let (tab, tx) = recorder_tab(store, "session-close");
         let mut app = app_with_tabs(vec![tab]);
 
-        tx.send(OSC_BLOCK.to_vec()).unwrap();
+        tx.send((OSC_BLOCK.to_vec(), std::time::Instant::now()))
+            .unwrap();
         drop(tx);
         app.finalize_tab_for_closure(0);
 
@@ -10950,7 +12257,8 @@ mod layout_fit_tests {
         let (tab, tx) = recorder_tab(store, "session-fail");
         let mut app = app_with_tabs(vec![tab]);
 
-        tx.send(OSC_BLOCK.to_vec()).unwrap();
+        tx.send((OSC_BLOCK.to_vec(), std::time::Instant::now()))
+            .unwrap();
         drop(tx);
         for _ in 0..300 {
             app.pump_tab(0);
@@ -10980,8 +12288,10 @@ mod layout_fit_tests {
         let (tab_b, tx_b) = recorder_tab(Store::open_in_memory().unwrap(), "session-death-b");
         let mut app = app_with_tabs(vec![tab_a, tab_b]);
 
-        tx_a.send(OSC_BLOCK.to_vec()).unwrap();
-        tx_b.send(OSC_BLOCK.to_vec()).unwrap();
+        tx_a.send((OSC_BLOCK.to_vec(), std::time::Instant::now()))
+            .unwrap();
+        tx_b.send((OSC_BLOCK.to_vec(), std::time::Instant::now()))
+            .unwrap();
         drop(tx_a);
         drop(tx_b);
         app.tabs[0].dead = true;
@@ -11004,12 +12314,16 @@ mod layout_fit_tests {
         let (tab_b, tx_b) = recorder_tab(Store::open_in_memory().unwrap(), "session-attrib-b");
         let mut app = app_with_tabs(vec![tab_a, tab_b]);
 
-        tx_a.send(
+        tx_a.send((
             b"$ \x1b]133;B\x07opencode run a\x1b]133;C\x07\r\nok\r\n\x1b]133;D;0\x07".to_vec(),
-        )
+            std::time::Instant::now(),
+        ))
         .unwrap();
-        tx_b.send(b"$ \x1b]133;B\x07claude run b\x1b]133;C\x07\r\nok\r\n\x1b]133;D;0\x07".to_vec())
-            .unwrap();
+        tx_b.send((
+            b"$ \x1b]133;B\x07claude run b\x1b]133;C\x07\r\nok\r\n\x1b]133;D;0\x07".to_vec(),
+            std::time::Instant::now(),
+        ))
+        .unwrap();
         drop(tx_a);
         drop(tx_b);
 
@@ -11034,7 +12348,8 @@ mod layout_fit_tests {
     fn repeated_finalization_is_idempotent() {
         let (tab, tx) = recorder_tab(Store::open_in_memory().unwrap(), "session-idem");
         let mut app = app_with_tabs(vec![tab]);
-        tx.send(OSC_BLOCK.to_vec()).unwrap();
+        tx.send((OSC_BLOCK.to_vec(), std::time::Instant::now()))
+            .unwrap();
         drop(tx);
 
         let session = zet_agent_observe::SessionRef::new("session-idem").unwrap();
@@ -11069,12 +12384,16 @@ mod layout_fit_tests {
 
         // The prompt/input marker lands on an ordinary pump; the rest of
         // the command arrives only after that pump, right before closure.
-        tx.send(b"$ \x1b]133;B\x07".to_vec()).unwrap();
+        tx.send((b"$ \x1b]133;B\x07".to_vec(), std::time::Instant::now()))
+            .unwrap();
         app.pump_tab(0);
         assert_eq!(app.tabs[0].recorder.as_ref().unwrap().block_count(), 0);
 
-        tx.send(b"opencode run\x1b]133;C\x07\r\nlate\r\n\x1b]133;D;0\x07".to_vec())
-            .unwrap();
+        tx.send((
+            b"opencode run\x1b]133;C\x07\r\nlate\r\n\x1b]133;D;0\x07".to_vec(),
+            std::time::Instant::now(),
+        ))
+        .unwrap();
         drop(tx);
         app.finalize_tab_for_closure(0);
 
@@ -11087,11 +12406,200 @@ mod layout_fit_tests {
         assert_eq!(app.agent_observations.recorded_delivery_incomplete(), 0);
     }
 
+    #[cfg(unix)]
+    fn check_pty_final_drain(parts: &[&str]) {
+        use crate::terminal_engine::{EngineKind, TerminalEngine};
+        use std::time::{Duration, Instant};
+
+        let temp = TempDir::new("pty-duration");
+        let db = temp.db();
+        let store = Store::open(db.to_str().unwrap()).unwrap();
+        let (mut tab, tx) = recorder_tab(store, "pty-duration");
+        #[cfg(feature = "ghostty-vt")]
+        let kind = EngineKind::Ghostty;
+        #[cfg(not(feature = "ghostty-vt"))]
+        let kind = EngineKind::ZetTerm;
+        tab.engine = TerminalEngine::init(kind).unwrap();
+
+        // Each newline releases exactly one more fragment. Disable echo
+        // and output translation so byte counts identify marker boundaries.
+        let script = r#"stty -echo -opost || exit 1
+            for part do
+                printf '%s' "$part"
+                shift
+                if [ "$#" -gt 0 ]; then read -r gate || exit 1; fi
+            done"#;
+        let mut args = vec![
+            "-i",
+            "PATH=/usr/bin:/bin",
+            "/bin/sh",
+            "-c",
+            script,
+            "fixture",
+        ];
+        args.extend_from_slice(parts);
+        let mut session =
+            zet_pty::Session::spawn_with_cwd("/usr/bin/env", &args, 80, 24, Some(&temp.path))
+                .unwrap();
+        let reader = session.clone_reader().unwrap();
+        // Queue the entire single-write fixture before starting the reader.
+        if parts.len() == 1 {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(status) = session.try_exit().unwrap() {
+                    assert_eq!(status, 0);
+                    tab.dead = true;
+                    break;
+                }
+                assert!(Instant::now() < deadline, "fixture did not exit");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let (wake, notices) = std::sync::mpsc::channel();
+        super::spawn_pty_reader(reader, tx, move |n, at| {
+            let _ = wake.send((n, at));
+        });
+
+        // Observe only enqueue metadata. Leave the real receiver untouched
+        // until closure, even if the kernel splits a fragment across reads.
+        let mut ends = Vec::new();
+        for (i, part) in parts.iter().enumerate() {
+            if i > 0 {
+                // Unequal gaps distinguish marker prefixes from terminators.
+                std::thread::sleep(Duration::from_millis(if i == 1 { 25 } else { 10 }));
+                session.write_all(b"\n").unwrap();
+            }
+            let mut remaining = part.len();
+            loop {
+                let (n, at) = notices.recv_timeout(Duration::from_secs(5)).unwrap();
+                remaining = remaining.checked_sub(n).unwrap();
+                if parts.len() == 1 {
+                    assert_eq!(remaining, 0, "fixture must fit in one PTY read");
+                }
+                if remaining == 0 {
+                    ends.push(at);
+                    break;
+                }
+            }
+        }
+        let expected = match ends.as_slice() {
+            [_] => zet_blocks::Duration::Unknown,
+            [_, start, _, done] => {
+                let elapsed = done.duration_since(*start);
+                assert!(elapsed >= Duration::from_millis(10));
+                zet_blocks::Duration::Observed(elapsed.as_millis() as u64)
+            }
+            _ => unreachable!(),
+        };
+        tab.session = Some(session);
+        let mut app = app_with_tabs(vec![tab]);
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(Instant::now().duration_since(*ends.last().unwrap()) >= Duration::from_millis(30));
+        app.finalize_tab_for_closure(0);
+        assert_eq!(app.tabs[0].engine.kind(), kind);
+        assert_eq!(app.agent_observations.recorded_delivery_incomplete(), 0);
+        let id = zet_agent_observe::SessionRef::new("pty-duration").unwrap();
+        let observations = app.agent_observations.for_session(&id);
+        assert_eq!(observations.len(), 1);
+        let block_id = observations[0].to_dto().command.unwrap();
+        let block = Store::open(db.to_str().unwrap())
+            .unwrap()
+            .get(block_id)
+            .unwrap();
+        assert_eq!(block.output, "started");
+        assert_eq!(block.duration, expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pty_final_drain_fragmented_markers_use_terminating_reads() {
+        check_pty_final_drain(&[
+            "$ \x1b]133;B\x07opencode run\x1b]133;C",
+            "\x07",
+            "\r\nstarted\r\n\x1b]133;D;0",
+            "\x07",
+        ]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pty_final_drain_same_read_is_unknown() {
+        check_pty_final_drain(&[std::str::from_utf8(OSC_BLOCK).unwrap()]);
+    }
+
+    #[test]
+    fn final_drain_preserves_distinct_read_timestamps() {
+        let temp = TempDir::new("final-drain-distinct");
+        let db = temp.db();
+        let store = Store::open(db.to_str().unwrap()).unwrap();
+        let (tab, tx) = recorder_tab(store, "session-final-distinct");
+        let mut app = app_with_tabs(vec![tab]);
+
+        // Input marker is pumped live; exec and done arrive later in separate
+        // reads with distinct observed instants.
+        tx.send((b"$ \x1b]133;B\x07".to_vec(), std::time::Instant::now()))
+            .unwrap();
+        app.pump_tab(0);
+        assert_eq!(app.tabs[0].recorder.as_ref().unwrap().block_count(), 0);
+
+        let exec_at = std::time::Instant::now();
+        let done_at = exec_at + std::time::Duration::from_millis(12);
+        tx.send((b"opencode run\x1b]133;C\x07\r\nlate\r\n".to_vec(), exec_at))
+            .unwrap();
+        tx.send((b"\x1b]133;D;0\x07".to_vec(), done_at)).unwrap();
+        drop(tx);
+        app.finalize_tab_for_closure(0);
+
+        let session = zet_agent_observe::SessionRef::new("session-final-distinct").unwrap();
+        let observations = app.agent_observations.for_session(&session);
+        assert_eq!(observations.len(), 1);
+        let block_id = observations[0].to_dto().command.expect("block id");
+        let reopened = Store::open(db.to_str().unwrap()).unwrap();
+        let block = reopened.get(block_id).unwrap();
+        assert_eq!(block.output, "late");
+        assert_eq!(block.duration, zet_blocks::Duration::Observed(12));
+        assert_eq!(app.agent_observations.recorded_delivery_incomplete(), 0);
+    }
+
+    #[test]
+    fn final_drain_same_read_timestamp_stays_unknown() {
+        let temp = TempDir::new("final-drain-same-read");
+        let db = temp.db();
+        let store = Store::open(db.to_str().unwrap()).unwrap();
+        let (tab, tx) = recorder_tab(store, "session-final-same-read");
+        let mut app = app_with_tabs(vec![tab]);
+
+        tx.send((b"$ \x1b]133;B\x07".to_vec(), std::time::Instant::now()))
+            .unwrap();
+        app.pump_tab(0);
+
+        let same_at = std::time::Instant::now();
+        tx.send((
+            b"opencode run\x1b]133;C\x07\r\nlate\r\n\x1b]133;D;0\x07".to_vec(),
+            same_at,
+        ))
+        .unwrap();
+        drop(tx);
+        app.finalize_tab_for_closure(0);
+
+        let session = zet_agent_observe::SessionRef::new("session-final-same-read").unwrap();
+        let observations = app.agent_observations.for_session(&session);
+        assert_eq!(observations.len(), 1);
+        let block_id = observations[0].to_dto().command.expect("block id");
+        let reopened = Store::open(db.to_str().unwrap()).unwrap();
+        assert_eq!(
+            reopened.get(block_id).unwrap().duration,
+            zet_blocks::Duration::Unknown
+        );
+        assert_eq!(app.agent_observations.recorded_delivery_incomplete(), 0);
+    }
+
     #[test]
     fn live_receiver_at_close_reports_incomplete_delivery() {
         let (tab, tx) = recorder_tab(Store::open_in_memory().unwrap(), "session-live");
         let mut app = app_with_tabs(vec![tab]);
-        tx.send(OSC_BLOCK.to_vec()).unwrap();
+        tx.send((OSC_BLOCK.to_vec(), std::time::Instant::now()))
+            .unwrap();
 
         // Keep the producer side alive: an empty try_recv is not EOF.
         app.finalize_tab_for_closure(0);
@@ -11109,9 +12617,11 @@ mod layout_fit_tests {
     fn deep_live_receiver_stays_bounded_and_incomplete() {
         let (tab, tx) = recorder_tab(Store::open_in_memory().unwrap(), "session-deep");
         let mut app = app_with_tabs(vec![tab]);
-        tx.send(OSC_BLOCK.to_vec()).unwrap();
+        tx.send((OSC_BLOCK.to_vec(), std::time::Instant::now()))
+            .unwrap();
         for _ in 0..200 {
-            tx.send(vec![b'x'; 4096]).unwrap();
+            tx.send((vec![b'x'; 4096], std::time::Instant::now()))
+                .unwrap();
         }
 
         app.finalize_tab_for_closure(0);
@@ -12489,7 +13999,7 @@ mod layout_fit_tests {
         cols: usize,
         rows: usize,
         feed: &[u8],
-    ) -> (App, std::sync::mpsc::Sender<Vec<u8>>) {
+    ) -> (App, std::sync::mpsc::Sender<(Vec<u8>, std::time::Instant)>) {
         let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
         let mut app = s2b_ghostty_mouse_app(
             cols,
@@ -12666,7 +14176,8 @@ mod layout_fit_tests {
 
         // New terminal output invalidates the overlay and refreshes without
         // re-running the automatic first-result selection.
-        tx.send(b"\r\nL59 extra".to_vec()).unwrap();
+        tx.send((b"\r\nL59 extra".to_vec(), std::time::Instant::now()))
+            .unwrap();
         app.pump_tab(0);
         assert!(app.tabs[0].search.ghostty.overlay.is_none());
         assert!(app.tabs[0].search.ghostty.progress.is_none());
@@ -12756,7 +14267,8 @@ mod layout_fit_tests {
 
         // Terminal output makes a previously fresh zero stale -> searching.
         app.tabs[0].search.ghostty.progress = Some(progress);
-        tx.send(b"\r\nnew output".to_vec()).unwrap();
+        tx.send((b"\r\nnew output".to_vec(), std::time::Instant::now()))
+            .unwrap();
         app.pump_tab(0);
         assert_eq!(
             app.ghostty_search_status_text().as_deref(),
@@ -13168,7 +14680,7 @@ mod layout_fit_tests {
 
         s2c5_with_ghostty(&mut app, |ghostty| ghostty.fail_next_terminal_background());
         app.pump_tab(0);
-        assert!(app.engine_error.is_some());
+        assert!(app.tabs[0].engine_error.is_some());
         assert!(app.tabs[0].ghostty_frame.is_none());
         assert!(app.tabs[0].ghostty_background.is_none());
     }
@@ -13198,6 +14710,42 @@ mod layout_fit_tests {
 
     #[cfg(feature = "ghostty-vt")]
     #[test]
+    fn ghostty_cursor_shape_tracks_snapshot_and_resets_to_block_on_error() {
+        use zet_gpu::renderer::GhosttyCursorShape;
+
+        let (mut app, _tx) = s2c5_ghostty_search_app(8, 3, b"alpha");
+        app.pump_tab(0);
+        assert_eq!(app.tabs[0].ghostty_cursor_shape, GhosttyCursorShape::Block);
+
+        s2c5_with_ghostty(&mut app, |ghostty| ghostty.feed(b"\x1b[4 q"));
+        app.pump_tab(0);
+        assert_eq!(
+            app.tabs[0].ghostty_cursor_shape,
+            GhosttyCursorShape::Underline,
+            "window sidecar must transport the DECSCUSR shape from the snapshot"
+        );
+
+        s2c5_with_ghostty(&mut app, |ghostty| ghostty.feed(b"\x1b[5 q"));
+        app.refresh_active_ghostty_frame();
+        assert_eq!(
+            app.tabs[0].ghostty_cursor_shape,
+            GhosttyCursorShape::Bar,
+            "explicit frame refresh must update the shape sidecar too"
+        );
+
+        s2c5_with_ghostty(&mut app, |ghostty| ghostty.fail_next_terminal_background());
+        app.pump_tab(0);
+        assert!(app.tabs[0].engine_error.is_some());
+        assert!(app.tabs[0].ghostty_frame.is_none());
+        assert_eq!(
+            app.tabs[0].ghostty_cursor_shape,
+            GhosttyCursorShape::Block,
+            "a failed snapshot must not leave a stale shape sidecar"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
     fn ghostty_rich_grapheme_limit_failure_clears_window_state() {
         let (mut app, _tx) = s2c5_ghostty_search_app(80, 24, b"alpha");
         app.pump_tab(0);
@@ -13206,7 +14754,7 @@ mod layout_fit_tests {
             ghostty.fail_next_rich_grapheme_out_of_space();
         });
         app.pump_tab(0);
-        let err = app.engine_error.as_ref().expect("grapheme failure");
+        let err = app.tabs[0].engine_error.as_ref().expect("grapheme failure");
         assert!(err.contains("graphemes_buf"), "{err}");
         assert!(err.contains("65 elements"), "{err}");
         assert!(app.tabs[0].ghostty_frame.is_none());
@@ -13246,7 +14794,7 @@ mod layout_fit_tests {
             });
             app.pump_tab(0);
 
-            let err = app
+            let err = app.tabs[0]
                 .engine_error
                 .as_ref()
                 .unwrap_or_else(|| panic!("{seam}: resolved color failure must fail closed"));
@@ -13521,7 +15069,8 @@ mod layout_fit_tests {
         assert!(app.tabs[0].search.ghostty.overlay.is_some());
 
         // PTY output invalidates synchronously in pump and refreshes on schedule.
-        tx.send(b"\r\nL57 extra".to_vec()).unwrap();
+        tx.send((b"\r\nL57 extra".to_vec(), std::time::Instant::now()))
+            .unwrap();
         app.pump_tab(0);
         assert!(s2b_frame_has(&app, "L57 extra"));
         assert!(app.tabs[0].search.ghostty.overlay.is_none());
@@ -13556,7 +15105,11 @@ mod layout_fit_tests {
 
         // Alternate screen switch discards/refreshes scoped results and returns
         // to the retained primary results without combining screens.
-        tx.send(b"\x1b[?1049hALT L5\r\nL5 alt".to_vec()).unwrap();
+        tx.send((
+            b"\x1b[?1049hALT L5\r\nL5 alt".to_vec(),
+            std::time::Instant::now(),
+        ))
+        .unwrap();
         app.pump_tab(0);
         assert!(app.tabs[0].was_alt);
         assert!(app.tabs[0].search.ghostty.overlay.is_none());
@@ -13568,7 +15121,8 @@ mod layout_fit_tests {
             2
         );
         assert!(app.tabs[0].search.ghostty.overlay.is_some());
-        tx.send(b"\x1b[?1049l".to_vec()).unwrap();
+        tx.send((b"\x1b[?1049l".to_vec(), std::time::Instant::now()))
+            .unwrap();
         app.pump_tab(0);
         assert!(!app.tabs[0].was_alt);
         assert!(app.tabs[0].search.ghostty.overlay.is_none());
@@ -13588,14 +15142,7 @@ mod layout_fit_tests {
     }
 
     #[cfg(feature = "ghostty-vt")]
-    fn s2c5_ghostty_two_tabs_app(
-        feed0: &[u8],
-        feed1: &[u8],
-    ) -> (
-        App,
-        std::sync::mpsc::Sender<Vec<u8>>,
-        std::sync::mpsc::Sender<Vec<u8>>,
-    ) {
+    fn s2c5_ghostty_two_tabs_app(feed0: &[u8], feed1: &[u8]) -> (App, FeedSender, FeedSender) {
         let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
         let mut app = s2b_ghostty_mouse_app(
             80,
@@ -13675,7 +15222,8 @@ mod layout_fit_tests {
         );
 
         // Background PTY output invalidates but never schedules the inactive tab.
-        tx1.send(b"\r\nL50 background".to_vec()).unwrap();
+        tx1.send((b"\r\nL50 background".to_vec(), std::time::Instant::now()))
+            .unwrap();
         app.pump_tab(1);
         assert!(app.tabs[1].search.on);
         assert!(app.tabs[1].search.ghostty.overlay.is_none());
@@ -14019,32 +15567,22 @@ mod layout_fit_tests {
 
     #[cfg(feature = "ghostty-vt")]
     #[test]
-    fn s2c2_ghostty_click_without_drag_yields_no_copy() {
+    fn s2c2_ghostty_click_without_drag_clears_selection_without_copy() {
         use winit::dpi::PhysicalPosition;
         let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let (session, probe) = PtyProbe::spawn();
         let mut app = s2b_ghostty_mouse_app(
             80,
             24,
             crate::window::layout::LayoutMode::TerminalFocus.layout(),
             (cw, ch),
-            None,
+            Some(session),
             b"hello world\r\nsecond line",
         );
         let vp = app.frame_layout().term;
         let x = |col: usize, frac: f64| -> f64 { (vp.x as f64 + col as f64 + frac) * cw as f64 };
         let y = (vp.y as f64 + 0.5) * ch as f64;
         super::reset_test_clipboard(Some("SENTINEL"));
-
-        app.handle_cursor_moved_event(PhysicalPosition::new(x(0, 0.2), y));
-        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
-        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
-        assert_eq!(
-            super::test_clipboard(),
-            Some("SENTINEL".to_string()),
-            "click without drag must not copy or alter clipboard"
-        );
-
-        // A completed drag still uses the existing select-to-copy gesture.
         app.handle_cursor_moved_event(PhysicalPosition::new(x(0, 0.2), y));
         app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
         app.handle_cursor_moved_event(PhysicalPosition::new(x(4, 0.8), y));
@@ -14052,7 +15590,37 @@ mod layout_fit_tests {
         assert_eq!(
             super::test_clipboard(),
             Some("hello".to_string()),
-            "completed Ghostty drag must copy the native selection on release"
+            "the setup drag must copy its exact selection"
+        );
+        assert!(super::test_clipboard_owner_active());
+
+        let frame = app.tabs[0].ghostty_frame.as_ref().expect("Ghostty frame");
+        assert!(
+            (0..5).all(|col| frame.cell(col, 0).is_some_and(|cell| cell.selected)),
+            "drag should select exactly the requested visible cells"
+        );
+        assert!(!frame.cell(5, 0).is_some_and(|cell| cell.selected));
+
+        super::reset_test_clipboard(Some("SENTINEL"));
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(10, 0.5), y));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        assert_eq!(
+            super::test_clipboard(),
+            Some("SENTINEL".to_string()),
+            "click without drag must not copy or alter clipboard"
+        );
+        let frame = app.tabs[0].ghostty_frame.as_ref().expect("Ghostty frame");
+        assert!(
+            (0..frame.rows).all(|row| {
+                (0..frame.cols).all(|col| !frame.cell(col, row).is_some_and(|cell| cell.selected))
+            }),
+            "click without drag must clear all native selection cells"
+        );
+        let mut session = app.tabs[0].session.take().expect("click-test PTY session");
+        assert!(
+            probe.finish(&mut session).is_empty(),
+            "local select and click-to-deselect must not send command input"
         );
     }
 
@@ -14632,6 +16200,50 @@ mod layout_fit_tests {
 
     #[cfg(feature = "ghostty-vt")]
     #[test]
+    fn s2c2_ghostty_copy_success_requires_matching_clipboard_readback() {
+        use winit::dpi::PhysicalPosition;
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let mut app = s2b_ghostty_mouse_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            None,
+            b"hello world\r\nsecond line",
+        );
+        let vp = app.frame_layout().term;
+        let x = |col: usize, frac: f64| -> f64 { (vp.x as f64 + col as f64 + frac) * cw as f64 };
+        let y = (vp.y as f64 + 0.5) * ch as f64;
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(0, 0.2), y));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(4, 0.8), y));
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+
+        super::reset_test_clipboard(Some("SENTINEL"));
+        super::next_test_clipboard_write_leaves_stale_text("SENTINEL");
+        app.tabs[0].ghost.reset();
+        app.handle_key_parts(
+            winit::keyboard::Key::Character("c".into()),
+            Some("c"),
+            true,
+            winit::keyboard::ModifiersState::CONTROL | winit::keyboard::ModifiersState::SHIFT,
+            None,
+        );
+
+        assert_eq!(super::test_clipboard(), Some("SENTINEL".to_string()));
+        assert!(
+            super::test_clipboard_owner_active(),
+            "clipboard owner must remain alive after the write/readback attempt"
+        );
+        let notice = app.tabs[0].ghost.visible().unwrap_or("");
+        assert!(
+            notice.contains("copy failed") && !notice.contains("copied 1 line"),
+            "copy notice must reflect stale clipboard readback, not report success: {notice:?}"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
     fn s2c_ghostty_tracked_wheel_keeps_exact_protocol_bytes_without_scrolling() {
         use winit::dpi::PhysicalPosition;
         let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
@@ -14796,7 +16408,7 @@ mod layout_fit_tests {
         let mut reader = session.clone_reader().unwrap();
         let output = Arc::new(Mutex::new(Vec::<u8>::new()));
         let sink = Arc::clone(&output);
-        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let (tx, rx) = std::sync::mpsc::channel::<(Vec<u8>, std::time::Instant)>();
         let reader_thread = std::thread::spawn(move || {
             let mut buf = [0u8; 256];
             loop {
@@ -14804,7 +16416,10 @@ mod layout_fit_tests {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         sink.lock().unwrap().extend_from_slice(&buf[..n]);
-                        if tx.send(buf[..n].to_vec()).is_err() {
+                        if tx
+                            .send((buf[..n].to_vec(), std::time::Instant::now()))
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -15018,6 +16633,11 @@ mod p2b_signature_tests {
             rx: None,
             dead: false,
             finalized: false,
+            engine_error: None,
+            test_feed_error_chunk: None,
+            test_resize_error: false,
+            test_resize_reply_write_error: false,
+            test_frame_error: false,
             erase: 127,
             recorder: None,
             ghost: zet_suggest::Ghost::new(zet_blocks::Store::open_in_memory().unwrap()),
@@ -15050,6 +16670,8 @@ mod p2b_signature_tests {
             ghostty_frame: None,
             #[cfg(feature = "ghostty-vt")]
             ghostty_background: None,
+            #[cfg(feature = "ghostty-vt")]
+            ghostty_cursor_shape: zet_gpu::renderer::GhosttyCursorShape::Block,
         }
     }
 
@@ -15159,24 +16781,47 @@ mod p2b_signature_tests {
         app.tabs[0].rx = Some(rx);
 
         // Ordinary shell output outside the reserved region keeps it alive.
-        tx.send(b"\x1b[?25h\x1b[2K$ ".to_vec()).unwrap();
+        tx.send((b"\x1b[?25h\x1b[2K$ ".to_vec(), std::time::Instant::now()))
+            .unwrap();
         app.pump_tab(0);
         assert!(!app.welcome.dismissed());
         assert!(app.welcome.present(&app.tabs[0].term, 80, 24).is_some());
-
-        // Output that enters the reserved region retires it before drawing.
-        tx.send(
+        tx.send((
             format!(
-                "\x1b[{};{}H#\x1b[1;1H",
+                "{}[{};{}H#{}[1;1H",
+                char::from(27),
                 rect.row.saturating_add(1),
-                rect.col.saturating_add(1)
+                rect.col.saturating_add(1),
+                char::from(27)
             )
             .into_bytes(),
-        )
+            std::time::Instant::now(),
+        ))
         .unwrap();
         app.pump_tab(0);
         assert!(app.welcome.present(&app.tabs[0].term, 80, 24).is_none());
         assert!(app.welcome.dismissed());
+    }
+
+    #[test]
+    fn initial_window_attributes_use_authoritative_title_for_dead_tab() {
+        let mut app = make_test_app(80, 24);
+        app.tabs[0].dead = true;
+        let attrs = app.initial_window_attributes();
+        assert_eq!(attrs.title, "ZET — bash (exited)");
+        assert_eq!(attrs.title, app.title());
+    }
+
+    #[test]
+    fn initial_window_attributes_use_authoritative_title_for_completed_tab() {
+        let mut app = make_test_app(80, 24);
+        app.tabs[0].shell_state.observe(&zet_term::Event::Osc {
+            code: 133,
+            body: "D;7".to_string(),
+        });
+        let attrs = app.initial_window_attributes();
+        assert_eq!(attrs.title, "ZET — bash (exit 7)");
+        assert_eq!(attrs.title, app.title());
     }
 }
 
@@ -15203,6 +16848,11 @@ mod p4a3_r3_acceptance {
             rx: None,
             dead: false,
             finalized: false,
+            engine_error: None,
+            test_feed_error_chunk: None,
+            test_resize_error: false,
+            test_resize_reply_write_error: false,
+            test_frame_error: false,
             erase: 127,
             recorder: None,
             ghost: zet_suggest::Ghost::new(Store::open_in_memory().unwrap()),
@@ -15235,6 +16885,8 @@ mod p4a3_r3_acceptance {
             ghostty_frame: None,
             #[cfg(feature = "ghostty-vt")]
             ghostty_background: None,
+            #[cfg(feature = "ghostty-vt")]
+            ghostty_cursor_shape: zet_gpu::renderer::GhosttyCursorShape::Block,
         }
     }
 
@@ -15312,10 +16964,11 @@ mod p4a3_r3_acceptance {
                 session: session.to_string(),
                 command: command.to_string(),
                 output: output.to_string(),
-                exit_code: exit,
-                cwd: "/tmp/work".to_string(),
-                git_branch: String::new(),
-                duration_ms: ms,
+                exit_status: zet_blocks::ExitStatus::Known(exit),
+                cwd: zet_blocks::Cwd::Legacy("/tmp/work".to_string()),
+                command_provenance: zet_blocks::CommandProvenance::Unknown,
+                git_branch: zet_blocks::GitBranch::Unknown,
+                duration: zet_blocks::Duration::Observed(ms),
             })
             .unwrap()
     }
@@ -15401,12 +17054,27 @@ mod p4a3_r3_acceptance {
             exit: "0".to_string(),
             duration: "12ms".to_string(),
             cwd: "/tmp".to_string(),
-            git_branch: String::new(),
+            command_provenance: zet_blocks::CommandProvenance::Unknown,
+            git_branch: zet_blocks::GitBranch::Unknown,
             output: output.map(str::to_string),
             output_truncated,
             available: true,
             unavailable_reason: None,
         }
+    }
+
+    #[test]
+    fn agent_evidence_qualifies_branch_in_metadata() {
+        let mut ev = evidence(None, false);
+        ev.git_branch = zet_blocks::GitBranch::Legacy("topic/ghp_fakebranch00000000".into());
+        let layout = panels::agent_evidence_layout(30, 100, Some(&ev), 0);
+        let row = layout.row(panels::AgentEvidenceRowKind::Duration).unwrap();
+        assert!(
+            row.text
+                .ends_with("[branch legacy/unverified: topic/[REDACTED]]"),
+            "{}",
+            row.text
+        );
     }
 
     fn evidence_layout(
@@ -16364,10 +18032,11 @@ mod p4a3_r3_acceptance {
             session: "s1".to_string(),
             command: "echo hi".to_string(),
             output: "hi\n".to_string(),
-            exit_code: 0,
-            cwd: "/tmp".to_string(),
-            git_branch: String::new(),
-            duration_ms: 3,
+            exit_status: zet_blocks::ExitStatus::Known(0),
+            cwd: zet_blocks::Cwd::Legacy("/tmp".to_string()),
+            command_provenance: zet_blocks::CommandProvenance::Unknown,
+            git_branch: zet_blocks::GitBranch::Legacy("topic".into()),
+            duration: zet_blocks::Duration::Observed(3),
         };
         let block_id = store.append(&block).unwrap();
         let mut state = MissionState {
@@ -16384,6 +18053,10 @@ mod p4a3_r3_acceptance {
         state.reload_links();
         assert_eq!(state.links.len(), 1);
         assert!(state.links[0].available);
+        assert_eq!(
+            state.links[0].git_branch.to_string(),
+            "legacy/unverified: topic"
+        );
         assert_eq!(state.links[0].command.as_deref(), Some("echo hi"));
         let store = state.store.as_ref().unwrap();
         assert!(store.unlink_command(mission_id, block_id, "s1").unwrap());
@@ -16523,5 +18196,423 @@ mod s2a_window_tests {
             zet_gpu::input::translate(&Key::Character("a".into()), None, true, &empty),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod p3b3_startup_reported_prompt_red {
+    use super::{App, Tab};
+    use zet_pty::shell::ShellState;
+    use zet_term::Event;
+
+    fn make_tab() -> Tab {
+        Tab {
+            session: None,
+            term: zet_term::Terminal::new(80, 24),
+            shell_state: ShellState::new(),
+            session_id: 0,
+            rx: None,
+            dead: false,
+            finalized: false,
+            engine_error: None,
+            test_feed_error_chunk: None,
+            test_resize_error: false,
+            test_resize_reply_write_error: false,
+            test_frame_error: false,
+            erase: 127,
+            recorder: None,
+            ghost: zet_suggest::Ghost::new(zet_blocks::Store::open_in_memory().unwrap()),
+            selection: None,
+            selecting: false,
+            pending_fix: None,
+            nl_rx: None,
+            nl_wake: false,
+            goal_mode: false,
+            agent_busy: false,
+            agent_rx: None,
+            plan_rx: None,
+            pending_plan: None,
+            exec_req_rx: None,
+            exec_res_tx: None,
+            exec_pending: None,
+            last_journal: Vec::new(),
+            undo_rx: None,
+            was_alt: false,
+            search: super::SearchState {
+                on: false,
+                query: String::new(),
+                matches: Vec::new(),
+                current: 0,
+                #[cfg(feature = "ghostty-vt")]
+                ghostty: super::GhosttySearchState::default(),
+            },
+            engine: super::TerminalEngine::ZetTerm,
+            #[cfg(feature = "ghostty-vt")]
+            ghostty_frame: None,
+            #[cfg(feature = "ghostty-vt")]
+            ghostty_background: None,
+            #[cfg(feature = "ghostty-vt")]
+            ghostty_cursor_shape: zet_gpu::renderer::GhosttyCursorShape::Block,
+        }
+    }
+
+    fn make_app(tab: Tab) -> App {
+        App {
+            window: None,
+            renderer: None,
+            tabs: vec![tab],
+            active: 0,
+            shell_name: "bash".to_string(),
+            prog: "bash".to_string(),
+            hook: None,
+            wake: None,
+            mods: winit::keyboard::ModifiersState::empty(),
+            key_repeat: false,
+            cols: 80,
+            rows: 24,
+            layout: crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            focus: super::Focus::Terminal,
+            rail_sel: 0,
+            chrome: super::panels::ChromeCache::new(),
+            inspector_sel: None,
+            inspector_sel_id: None,
+            inspector_view: super::panels::InspectorView::Session,
+            inspector_output: None,
+            inspector_output_id: None,
+            inspector_output_truncated: false,
+            inspector_expanded_id: None,
+            inspector_cache: super::panels::InspectorCache::new(),
+            agent_observations: zet_agent_observe::AgentObservationStore::new(256),
+            agent_inspector_sel: None,
+            agent_inspector_sel_id: None,
+            agent_inspector_key: None,
+            agent_list_offset: 0,
+            agent_detail_expanded: false,
+            agent_detail_offset: 0,
+            agent_evidence_open: false,
+            agent_evidence: None,
+            agent_evidence_offset: 0,
+            #[cfg(test)]
+            chrome_query_count: 0,
+            #[cfg(test)]
+            chrome_build_count: 0,
+            env_spec: None,
+            startup_spec: None,
+            known: zet_pty::KnownCommands::from_env(),
+            mouse_px: None,
+            #[cfg(feature = "ghostty-vt")]
+            mouse_pressed: Vec::new(),
+            #[cfg(all(test, feature = "ghostty-vt"))]
+            test_cell_px: None,
+            last_frame: std::time::Instant::now(),
+            needs_draw: true,
+            perf_t0: None,
+            perf_input: None,
+            perf_frames: 0,
+            cmd_t0: None,
+            perf_blocks: 0,
+            pending_goal: Some("goal".to_string()),
+            welcome: super::welcome::WelcomeIdentity::new(true),
+            mission: super::MissionState::default(),
+            engine_error: None,
+        }
+    }
+
+    fn observe(tab: &mut Tab, bodies: &[&str]) {
+        for body in bodies {
+            tab.shell_state.observe(&Event::Osc {
+                code: 133,
+                body: (*body).to_string(),
+            });
+        }
+    }
+
+    #[test]
+    fn pending_goal_eligible_after_synthetic_d_a_b() {
+        let mut tab = make_tab();
+        observe(&mut tab, &["D;0", "A", "B"]);
+        let app = make_app(tab);
+        assert!(app.shell_reported_prompt(), "D/A/B must be ready");
+    }
+
+    #[test]
+    fn pending_goal_not_eligible_after_c() {
+        let mut tab = make_tab();
+        observe(&mut tab, &["D;0", "A", "B", "C"]);
+        let app = make_app(tab);
+        assert!(!app.shell_reported_prompt(), "C must not be ready");
+    }
+
+    #[test]
+    fn pending_goal_not_eligible_for_unobserved_prompt() {
+        let tab = make_tab();
+        let app = make_app(tab);
+        assert!(
+            !app.shell_reported_prompt(),
+            "unobserved prompt must not be ready"
+        );
+    }
+
+    #[test]
+    fn pending_goal_not_eligible_for_dead_tab() {
+        let mut tab = make_tab();
+        observe(&mut tab, &["D;0", "A", "B"]);
+        tab.dead = true;
+        let app = make_app(tab);
+        assert!(!app.shell_reported_prompt(), "dead tab must not be ready");
+    }
+
+    #[test]
+    fn frontend_phase_distinguishes_input_from_ready_prompt() {
+        let mut tab = make_tab();
+        observe(&mut tab, &["D;0", "A", "B"]);
+        assert_eq!(tab.shell_state.phase(), zet_pty::shell::Phase::Input);
+        assert!(tab.shell_state.reported_prompt());
+        let app = make_app(tab);
+        assert!(app.shell_reported_prompt());
+    }
+
+    #[test]
+    fn pending_goal_eligible_after_real_bash_d_a_b() {
+        use zet_pty::shell::ShellState;
+        use zet_pty::Session;
+        use zet_term::Terminal;
+
+        let hook = format!(
+            "{}/../../shell/zet-integration.bash",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let mut s = Session::spawn("bash", &["--norc", "-i"], 80, 24).unwrap();
+        let mut reader = s.clone_reader().unwrap();
+        s.write_all(format!("source {hook}\n").as_bytes()).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let handle = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = reader.read_to_end(&mut buf);
+            buf
+        });
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        s.shutdown();
+        let out = handle.join().unwrap();
+
+        let mut term = Terminal::new(80, 24);
+        let mut engine = crate::terminal_engine::TerminalEngine::ZetTerm;
+        let _ = engine.feed(&out, &mut term);
+        let events = term.drain_events();
+        let mut shell_state = ShellState::new();
+        for e in &events {
+            shell_state.observe(e);
+        }
+
+        let mut saw_d = false;
+        let mut saw_a = false;
+        let mut saw_b = false;
+        for e in &events {
+            if let zet_term::Event::Osc { code: 133, body } = e {
+                if body.starts_with("D") {
+                    saw_d = true;
+                }
+                if body == "A" {
+                    saw_a = true;
+                }
+                if body == "B" {
+                    saw_b = true;
+                }
+            }
+        }
+        assert!(
+            saw_d && saw_a && saw_b,
+            "missing D/A/B stream; events={events:?}"
+        );
+        assert!(shell_state.ready(), "shell not ready after D/A/B");
+
+        let mut tab = make_tab();
+        tab.shell_state = shell_state;
+        tab.dead = false;
+        let app = make_app(tab);
+        assert!(
+            app.shell_reported_prompt(),
+            "real bash D/A/B must be eligible"
+        );
+    }
+
+    #[test]
+    fn pending_goal_eligible_after_real_zsh_d_a_b() {
+        use std::io::Read;
+        use std::process::Command;
+        if Command::new("zsh").arg("--version").output().is_err() {
+            eprintln!("skipping: zsh not installed");
+            return;
+        }
+        use std::time::Duration;
+        use zet_pty::shell::ShellState;
+        use zet_pty::Session;
+        use zet_term::Terminal;
+
+        let hook = format!(
+            "{}/../../shell/zet-integration.zsh",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let zdotdir = std::env::temp_dir().join(format!(
+            "zet-zsh-real-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&zdotdir);
+        std::fs::create_dir_all(&zdotdir).unwrap();
+        std::fs::write(zdotdir.join(".zshrc"), format!("source {hook}\n")).unwrap();
+        let zdotdir_arg = format!("ZDOTDIR={}", zdotdir.display());
+
+        let mut s = Session::spawn("env", &[&zdotdir_arg, "zsh", "-d", "-i"], 80, 24).unwrap();
+        s.write_all(b"true\n").unwrap();
+
+        let mut reader = s.clone_reader().unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = reader.read_to_end(&mut buf);
+            buf
+        });
+        std::thread::sleep(Duration::from_secs(2));
+        s.shutdown();
+        let out = handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&zdotdir);
+
+        let mut term = Terminal::new(80, 24);
+        let mut engine = crate::terminal_engine::TerminalEngine::ZetTerm;
+        let _ = engine.feed(&out, &mut term);
+        let events = term.drain_events();
+        let mut shell_state = ShellState::new();
+        for e in &events {
+            shell_state.observe(e);
+        }
+
+        let mut saw_d = false;
+        let mut saw_a = false;
+        let mut saw_b = false;
+        for e in &events {
+            if let zet_term::Event::Osc { code: 133, body } = e {
+                if body.starts_with("D") {
+                    saw_d = true;
+                }
+                if body == "A" {
+                    saw_a = true;
+                }
+                if body == "B" {
+                    saw_b = true;
+                }
+            }
+        }
+        assert!(
+            saw_d && saw_a && saw_b,
+            "missing D/A/B stream; events={events:?}"
+        );
+        assert!(shell_state.ready(), "shell not ready after D/A/B");
+
+        let mut tab = make_tab();
+        tab.shell_state = shell_state;
+        tab.dead = false;
+        let app = make_app(tab);
+        assert!(
+            app.shell_reported_prompt(),
+            "real zsh D/A/B must be eligible"
+        );
+    }
+}
+
+#[cfg(test)]
+mod p3b3_title_precedence_red {
+    use super::window_title;
+    use zet_pty::shell::ShellState;
+    use zet_term::Event;
+
+    fn state_with(body: &str) -> ShellState {
+        let mut st = ShellState::new();
+        st.observe(&Event::Osc {
+            code: 133,
+            body: body.to_string(),
+        });
+        st
+    }
+
+    #[test]
+    fn dead_with_prior_known_nonzero_title_is_exited() {
+        let st = state_with("D;7");
+        assert_eq!(
+            window_title("bash", true, false, false, 1, 0, &st),
+            "ZET — bash (exited)"
+        );
+    }
+
+    #[test]
+    fn dead_with_prior_unknown_title_is_exited() {
+        let st = state_with("D");
+        assert_eq!(
+            window_title("bash", true, false, false, 1, 0, &st),
+            "ZET — bash (exited)"
+        );
+    }
+
+    #[test]
+    fn dead_with_no_marker_title_is_exited() {
+        let st = ShellState::new();
+        assert_eq!(
+            window_title("bash", true, false, false, 1, 0, &st),
+            "ZET — bash (exited)"
+        );
+    }
+
+    #[test]
+    fn alive_known_nonzero_title_carries_exit() {
+        let st = state_with("D;7");
+        assert_eq!(
+            window_title("bash", false, false, false, 1, 0, &st),
+            "ZET — bash (exit 7)"
+        );
+    }
+
+    #[test]
+    fn alive_codeless_completion_title_is_plain() {
+        let st = state_with("D");
+        assert_eq!(
+            window_title("bash", false, false, false, 1, 0, &st),
+            "ZET — bash"
+        );
+    }
+
+    #[test]
+    fn after_new_command_clears_title_is_plain() {
+        let mut st = state_with("D;7");
+        st.observe(&Event::Osc {
+            code: 133,
+            body: "B".to_string(),
+        });
+        assert_eq!(
+            window_title("bash", false, false, false, 1, 0, &st),
+            "ZET — bash"
+        );
+    }
+
+    #[test]
+    fn process_death_is_not_shell_completion() {
+        let st = state_with("D;0");
+        // Death must not be treated as a successful D result.
+        assert_eq!(
+            window_title("bash", true, false, false, 1, 0, &st),
+            "ZET — bash (exited)"
+        );
+        assert_ne!(
+            window_title("bash", true, false, false, 1, 0, &st),
+            "ZET — bash (exit 0)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod p3b3_unsupported_shell_fallback_red {
+    #[test]
+    fn unsupported_shell_has_explicit_no_hook_fallback() {
+        let (prog, hook) = super::shell_program_for(Some("/bin/sh"));
+        assert_eq!(prog, "/bin/sh");
+        assert!(hook.is_none(), "unsupported shell must not imply a hook");
     }
 }
