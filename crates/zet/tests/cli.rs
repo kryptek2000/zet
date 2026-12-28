@@ -973,3 +973,92 @@ fn daemon_uninstall_missing_fails_loud() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
 }
+
+#[test]
+fn evidence_routes_as_cli_without_zet_no_window() {
+    let dir = std::env::temp_dir().join(format!(
+        "zet_evidence_cli_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("blocks.sqlite");
+    let store = zet_blocks::Store::open(db.to_str().unwrap()).unwrap();
+    store
+        .append(&zet_blocks::Block {
+            id: 0,
+            session: "s1".to_string(),
+            command: "cargo build".to_string(),
+            output: "error: failed".to_string(),
+            exit_status: zet_blocks::ExitStatus::Known(101),
+            cwd: zet_blocks::Cwd::ProcessAtPump("/tmp/demo".to_string()),
+            command_provenance: zet_blocks::CommandProvenance::Reconstructed,
+            git_branch: zet_blocks::GitBranch::Unknown,
+            duration: zet_blocks::Duration::Observed(12),
+        })
+        .unwrap();
+    let out = zet()
+        .env("ZET_HOME", &dir)
+        .env_remove("ZET_NO_WINDOW")
+        .args(["evidence", "1"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("cargo build"), "{text}");
+    assert!(
+        text.contains("EXIT") || text.contains("Exit status: 101"),
+        "{text}"
+    );
+}
+
+#[test]
+fn evidence_cli_bounds_and_sanitizes_output() {
+    let dir = std::env::temp_dir().join(format!(
+        "zet_evidence_bounds_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("blocks.sqlite");
+    let store = zet_blocks::Store::open(db.to_str().unwrap()).unwrap();
+    let long = format!("\x1b[31mred\x00{}{}", "A".repeat(5000), "\x1b[0m");
+    store
+        .append(&zet_blocks::Block {
+            id: 0,
+            session: "s2".to_string(),
+            command: "evil".to_string(),
+            output: long,
+            exit_status: zet_blocks::ExitStatus::Known(1),
+            cwd: zet_blocks::Cwd::ProcessAtPump("/tmp/demo".to_string()),
+            command_provenance: zet_blocks::CommandProvenance::Reconstructed,
+            git_branch: zet_blocks::GitBranch::Unknown,
+            duration: zet_blocks::Duration::Observed(1),
+        })
+        .unwrap();
+    let out = zet()
+        .env("ZET_HOME", &dir)
+        .env_remove("ZET_NO_WINDOW")
+        .args(["evidence", "1"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(!text.contains('\x1b'), "raw ESC leaked into CLI output");
+    assert!(!text.contains('\0'), "raw NUL leaked into CLI output");
+    assert!(
+        text.contains("output truncated"),
+        "truncation indicator missing"
+    );
+    assert!(text.len() < 6000, "output not bounded: {}", text.len());
+}

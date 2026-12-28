@@ -742,6 +742,12 @@ struct App {
     agent_evidence_open: bool,
     agent_evidence: Option<panels::AgentRecordedEvidence>,
     agent_evidence_offset: usize,
+    evidence_refs: Vec<crate::evidence_refs::GroundedReference>,
+    evidence_ref_baselines: Vec<Option<crate::evidence_refs::Fingerprint>>,
+    evidence_ref_index: usize,
+    evidence_ref_cwd: Option<std::path::PathBuf>,
+    evidence_ref_root: Option<crate::evidence_refs::PinnedCwd>,
+    evidence_ref_notice: Option<String>,
     #[cfg(test)]
     pub chrome_query_count: usize,
     #[cfg(test)]
@@ -2886,6 +2892,11 @@ impl App {
         self.agent_evidence_open = false;
         self.agent_evidence = None;
         self.agent_evidence_offset = 0;
+        self.evidence_refs.clear();
+        self.evidence_ref_baselines.clear();
+        self.evidence_ref_index = 0;
+        self.evidence_ref_root = None;
+        self.evidence_ref_notice = None;
         self.inspector_sel_id = None;
         self.inspector_output = None;
         self.inspector_output_id = None;
@@ -2899,6 +2910,11 @@ impl App {
         self.agent_evidence_open = false;
         self.agent_evidence = None;
         self.agent_evidence_offset = 0;
+        self.evidence_refs.clear();
+        self.evidence_ref_baselines.clear();
+        self.evidence_ref_index = 0;
+        self.evidence_ref_root = None;
+        self.evidence_ref_notice = None;
         self.inspector_view = view;
         self.clear_inspector_selection();
         self.agent_list_offset = 0;
@@ -3122,15 +3138,159 @@ impl App {
         }
     }
 
+    fn open_command_recorded_evidence(&mut self) {
+        self.agent_evidence_open = true;
+        self.agent_evidence = None;
+        self.agent_evidence_offset = 0;
+        self.evidence_refs.clear();
+        self.evidence_ref_baselines.clear();
+        self.evidence_ref_index = 0;
+        self.evidence_ref_root = None;
+        self.evidence_ref_notice = None;
+        let Some(id) = self.inspector_sel_id else {
+            self.agent_evidence = Some(panels::AgentRecordedEvidence {
+                command: String::new(),
+                session: String::new(),
+                exit: "—".to_string(),
+                duration: "—".to_string(),
+                cwd: "—".to_string(),
+                command_provenance: zet_blocks::CommandProvenance::Unknown,
+                git_branch: zet_blocks::GitBranch::Unknown,
+                output: None,
+                output_truncated: false,
+                available: false,
+                unavailable_reason: Some("No command selected.".to_string()),
+            });
+            return;
+        };
+        let snapshot = self.inspector_cache.snapshot();
+        let displayed = snapshot.as_ref().map(|s| {
+            if self.inspector_view == panels::InspectorView::Timeline {
+                s.timeline.as_slice()
+            } else {
+                s.commands.as_slice()
+            }
+        });
+        let row = displayed.and_then(|d| d.iter().find(|c| c.id == id));
+        let Some(row) = row else {
+            self.agent_evidence = Some(panels::AgentRecordedEvidence {
+                command: String::new(),
+                session: String::new(),
+                exit: "—".to_string(),
+                duration: "—".to_string(),
+                cwd: "—".to_string(),
+                command_provenance: zet_blocks::CommandProvenance::Unknown,
+                git_branch: zet_blocks::GitBranch::Unknown,
+                output: None,
+                output_truncated: false,
+                available: false,
+                unavailable_reason: Some(
+                    "Recorded command unavailable for this selection.".to_string(),
+                ),
+            });
+            return;
+        };
+        self.agent_evidence = Some(panels::AgentRecordedEvidence {
+            command: row.command.clone(),
+            session: row.session.clone(),
+            exit: row.exit_status.to_string(),
+            duration: row.duration.clone(),
+            cwd: row.cwd.clone(),
+            command_provenance: row.command_provenance,
+            git_branch: row.git_branch.clone(),
+            output: self.inspector_output.clone(),
+            output_truncated: self.inspector_output_truncated,
+            available: true,
+            unavailable_reason: None,
+        });
+        // Record the real recorded CWD for explicit validation later, or
+        // None when unknown. Never substitute the application CWD, and do
+        // no filesystem access while merely opening evidence.
+        self.evidence_ref_cwd = self
+            .tabs
+            .get(self.active)
+            .and_then(|t| t.recorder.as_ref())
+            .and_then(|r| r.store().get(id).ok())
+            .and_then(|b| crate::evidence_refs::authoritative_cwd(&b.cwd));
+        let mut text = row.command.clone();
+        text.push('\n');
+        if let Some(o) = &self.inspector_output {
+            text.push_str(o);
+        }
+        for c in crate::evidence_refs::extract_references(&text) {
+            let ref_ = crate::evidence_refs::unchecked_reference(&c);
+            self.evidence_refs.push(ref_);
+            self.evidence_ref_baselines.push(None);
+        }
+    }
+
+    /// Explicit user action: validate the next inferred reference and
+    /// report its observation state. First action inspects the first
+    /// candidate. No file contents are read or external actions run.
+    fn check_next_reference(&mut self) {
+        if self.evidence_refs.is_empty() {
+            self.evidence_ref_notice =
+                Some("No inferred textual references in this evidence.".to_string());
+            return;
+        }
+        let Some((idx, next_cursor)) = crate::evidence_refs::next_reference_action(
+            self.evidence_ref_index,
+            self.evidence_refs.len(),
+        ) else {
+            return;
+        };
+        self.evidence_ref_index = next_cursor;
+        let cand = self.evidence_refs[idx].candidate.clone();
+        let baseline = self.evidence_ref_baselines.get(idx).cloned().flatten();
+        if self.evidence_ref_root.is_none() {
+            if let Some(cwd) = self.evidence_ref_cwd.clone() {
+                if let Ok(pinned) = crate::evidence_refs::PinnedCwd::open(&cwd) {
+                    self.evidence_ref_root = Some(pinned);
+                }
+            }
+        }
+        let updated = match self.evidence_ref_root.as_ref() {
+            Some(root) => root.validate(&cand, baseline.as_ref()),
+            None => crate::evidence_refs::validate_reference(None, &cand, baseline.as_ref()),
+        };
+        if baseline.is_none() {
+            if let Some(obs) = updated.observation.clone() {
+                if idx < self.evidence_ref_baselines.len() {
+                    self.evidence_ref_baselines[idx] = Some(obs);
+                }
+            }
+        }
+        let detail = format!(
+            "[inferred reference] {}:{} {:?} ({})",
+            cand.path,
+            cand.line.unwrap_or(0),
+            updated.status,
+            updated.detail
+        );
+        self.evidence_ref_notice = Some(detail.clone());
+        self.evidence_refs[idx] = updated;
+        if let Some(ev) = self.agent_evidence.as_mut() {
+            let out = ev.output.get_or_insert_with(String::new);
+            if !out.contains(&detail) {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(&detail);
+                out.push('\n');
+            }
+        }
+    }
+
     fn agent_evidence_max_offset(&self) -> usize {
         let viewport = self.frame_layout().inspector;
         let rows = viewport.map(|vp| vp.rows).unwrap_or(0);
         let cols = viewport.map(|vp| vp.cols).unwrap_or(0);
-        panels::agent_evidence_layout(
+        panels::agent_evidence_layout_with_refs(
             rows,
             cols,
             self.agent_evidence.as_ref(),
             self.agent_evidence_offset,
+            !self.evidence_refs.is_empty(),
         )
         .max_offset
     }
@@ -5195,7 +5355,8 @@ impl App {
                     panels::AgentEvidenceRowKind::Command => (UI_BODY, PANEL_TEXT),
                     panels::AgentEvidenceRowKind::Session
                     | panels::AgentEvidenceRowKind::Exit
-                    | panels::AgentEvidenceRowKind::Duration => (UI_META, PANEL_SECONDARY),
+                    | panels::AgentEvidenceRowKind::Duration
+                    | panels::AgentEvidenceRowKind::Cwd => (UI_META, PANEL_SECONDARY),
                     panels::AgentEvidenceRowKind::Output => (UI_BODY, PANEL_MUTED),
                     panels::AgentEvidenceRowKind::EmptyOutput
                     | panels::AgentEvidenceRowKind::Unavailable => (UI_META, PANEL_MUTED),
@@ -5749,15 +5910,31 @@ impl App {
             let provenance = selected
                 .map(|command| format!("RECORDED / SESSION {}", command.session))
                 .unwrap_or_else(|| "NO RECORDED COMMAND SELECTED".to_string());
+            let hint_col = panels::inspector_evidence_hint_col(vp.cols);
+            let provenance_width = hint_col
+                .map(|col| col.saturating_sub(14) as usize)
+                .unwrap_or_else(|| vp.cols.saturating_sub(14) as usize)
+                .max(1);
             Self::draw_ui_row(
                 r,
                 vp,
                 provenance_row,
                 13,
-                &panels::truncate_to_cells(&provenance, vp.cols.saturating_sub(14) as usize),
+                &panels::truncate_to_cells(&provenance, provenance_width),
                 UI_META,
                 PANEL_SECONDARY,
             );
+            if let Some(hint_col) = hint_col {
+                Self::draw_ui_row(
+                    r,
+                    vp,
+                    provenance_row,
+                    hint_col,
+                    panels::INSPECTOR_EVIDENCE_HINT,
+                    UI_META,
+                    PANEL_MUTED,
+                );
+            }
         }
     }
 
@@ -5784,6 +5961,7 @@ impl App {
         agent_evidence_open: bool,
         agent_evidence: Option<&panels::AgentRecordedEvidence>,
         agent_evidence_offset: usize,
+        evidence_has_refs: bool,
     ) {
         use zet_gpu::renderer::{
             PANEL_AMBER, PANEL_BG, PANEL_BORDER, PANEL_BORDER_STRONG, PANEL_CYAN, PANEL_INSET,
@@ -5937,6 +6115,38 @@ impl App {
             );
         }
 
+        if agent_evidence_open {
+            let evidence_layout = panels::agent_evidence_layout_with_refs(
+                vp.rows,
+                vp.cols,
+                agent_evidence,
+                agent_evidence_offset,
+                evidence_has_refs,
+            );
+            for evidence_row in &evidence_layout.rows {
+                if evidence_row.row >= vp.rows {
+                    continue;
+                }
+                let (font, ink) = match evidence_row.kind {
+                    panels::AgentEvidenceRowKind::Title => (UI_HEADER, PANEL_TEXT),
+                    panels::AgentEvidenceRowKind::Command => (UI_BODY, PANEL_TEXT),
+                    panels::AgentEvidenceRowKind::Session
+                    | panels::AgentEvidenceRowKind::Exit
+                    | panels::AgentEvidenceRowKind::Duration
+                    | panels::AgentEvidenceRowKind::Cwd => (UI_META, PANEL_SECONDARY),
+                    panels::AgentEvidenceRowKind::Output => (UI_BODY, PANEL_MUTED),
+                    panels::AgentEvidenceRowKind::EmptyOutput
+                    | panels::AgentEvidenceRowKind::Unavailable => (UI_META, PANEL_MUTED),
+                    panels::AgentEvidenceRowKind::More => (UI_META, PANEL_MUTED),
+                    panels::AgentEvidenceRowKind::Truncated => (UI_META, PANEL_RED),
+                    panels::AgentEvidenceRowKind::Footer => (UI_META, PANEL_MUTED),
+                    panels::AgentEvidenceRowKind::Notice => (UI_META, PANEL_SECONDARY),
+                };
+                Self::draw_ui_row(r, vp, evidence_row.row, 2, &evidence_row.text, font, ink);
+            }
+            return;
+        }
+
         if agents {
             Self::draw_agents_inspector(
                 r,
@@ -6008,6 +6218,38 @@ impl App {
                 hovered_row,
                 focused,
             );
+            return;
+        }
+
+        if agent_evidence_open {
+            let evidence_layout = panels::agent_evidence_layout_with_refs(
+                vp.rows,
+                vp.cols,
+                agent_evidence,
+                agent_evidence_offset,
+                evidence_has_refs,
+            );
+            for evidence_row in &evidence_layout.rows {
+                if evidence_row.row >= vp.rows {
+                    continue;
+                }
+                let (font, ink) = match evidence_row.kind {
+                    panels::AgentEvidenceRowKind::Title => (UI_HEADER, PANEL_TEXT),
+                    panels::AgentEvidenceRowKind::Command => (UI_BODY, PANEL_TEXT),
+                    panels::AgentEvidenceRowKind::Session
+                    | panels::AgentEvidenceRowKind::Exit
+                    | panels::AgentEvidenceRowKind::Duration
+                    | panels::AgentEvidenceRowKind::Cwd => (UI_META, PANEL_SECONDARY),
+                    panels::AgentEvidenceRowKind::Output => (UI_BODY, PANEL_MUTED),
+                    panels::AgentEvidenceRowKind::EmptyOutput
+                    | panels::AgentEvidenceRowKind::Unavailable => (UI_META, PANEL_MUTED),
+                    panels::AgentEvidenceRowKind::More => (UI_META, PANEL_MUTED),
+                    panels::AgentEvidenceRowKind::Truncated => (UI_META, PANEL_RED),
+                    panels::AgentEvidenceRowKind::Footer => (UI_META, PANEL_MUTED),
+                    panels::AgentEvidenceRowKind::Notice => (UI_META, PANEL_SECONDARY),
+                };
+                Self::draw_ui_row(r, vp, evidence_row.row, 2, &evidence_row.text, font, ink);
+            }
             return;
         }
 
@@ -6576,15 +6818,31 @@ impl App {
             let provenance = selected
                 .map(|command| format!("RECORDED / SESSION {}", command.session))
                 .unwrap_or_else(|| "NO RECORDED COMMAND SELECTED".to_string());
+            let hint_col = panels::inspector_evidence_hint_col(vp.cols);
+            let provenance_width = hint_col
+                .map(|col| col.saturating_sub(14) as usize)
+                .unwrap_or_else(|| vp.cols.saturating_sub(14) as usize)
+                .max(1);
             Self::draw_ui_row(
                 r,
                 vp,
                 provenance_row,
                 13,
-                &panels::truncate_to_cells(&provenance, vp.cols.saturating_sub(14) as usize),
+                &panels::truncate_to_cells(&provenance, provenance_width),
                 UI_META,
                 PANEL_SECONDARY,
             );
+            if let Some(hint_col) = hint_col {
+                Self::draw_ui_row(
+                    r,
+                    vp,
+                    provenance_row,
+                    hint_col,
+                    panels::INSPECTOR_EVIDENCE_HINT,
+                    UI_META,
+                    PANEL_MUTED,
+                );
+            }
         }
     }
 
@@ -7470,9 +7728,7 @@ impl App {
             }
             match &logical {
                 Key::Named(NamedKey::Escape) => {
-                    if self.inspector_view == panels::InspectorView::Agents
-                        && self.agent_evidence_open
-                    {
+                    if self.agent_evidence_open {
                         self.agent_evidence_open = false;
                         self.agent_evidence = None;
                         self.needs_draw = true;
@@ -7504,21 +7760,29 @@ impl App {
                 Key::Character(ch)
                     if self.focus == Focus::Inspector && (ch == "e" || ch == "E") =>
                 {
-                    if self.inspector_view == panels::InspectorView::Agents
-                        && !self.agent_evidence_open
-                    {
-                        self.open_agent_recorded_evidence();
+                    if !self.agent_evidence_open {
+                        if self.inspector_view == panels::InspectorView::Agents {
+                            self.open_agent_recorded_evidence();
+                        } else {
+                            self.open_command_recorded_evidence();
+                        }
                         self.needs_draw = true;
                     }
+                }
+                Key::Character(ch)
+                    if self.focus == Focus::Inspector
+                        && self.agent_evidence_open
+                        && (ch == "r" || ch == "R") =>
+                {
+                    self.check_next_reference();
+                    self.needs_draw = true;
                 }
                 Key::Named(NamedKey::ArrowUp) => {
                     if self.focus == Focus::Rail && !self.tabs.is_empty() {
                         self.rail_sel = self.rail_sel.saturating_sub(1);
                     }
                     if self.focus == Focus::Inspector {
-                        if self.inspector_view == panels::InspectorView::Agents
-                            && self.agent_evidence_open
-                        {
+                        if self.agent_evidence_open {
                             self.scroll_agent_evidence(-1);
                         } else if self.inspector_view == panels::InspectorView::Agents
                             && self.agent_detail_expanded
@@ -7537,9 +7801,7 @@ impl App {
                         self.rail_sel = (self.rail_sel + 1).min(self.tabs.len() - 1);
                     }
                     if self.focus == Focus::Inspector {
-                        if self.inspector_view == panels::InspectorView::Agents
-                            && self.agent_evidence_open
-                        {
+                        if self.agent_evidence_open {
                             self.scroll_agent_evidence(1);
                         } else if self.inspector_view == panels::InspectorView::Agents
                             && self.agent_detail_expanded
@@ -8811,6 +9073,7 @@ impl ApplicationHandler for App {
                                     self.agent_evidence_open,
                                     self.agent_evidence.as_ref(),
                                     self.agent_evidence_offset,
+                                    !self.evidence_refs.is_empty(),
                                 );
                             }
                             if self.focus == Focus::Inspector {
@@ -9011,6 +9274,12 @@ pub fn run(goal: Option<String>) -> std::io::Result<()> {
         agent_evidence_open: false,
         agent_evidence: None,
         agent_evidence_offset: 0,
+        evidence_refs: Vec::new(),
+        evidence_ref_baselines: Vec::new(),
+        evidence_ref_index: 0,
+        evidence_ref_cwd: None,
+        evidence_ref_root: None,
+        evidence_ref_notice: None,
         #[cfg(test)]
         chrome_query_count: 0,
         #[cfg(test)]
@@ -9425,6 +9694,12 @@ mod layout_fit_tests {
             agent_evidence_open: false,
             agent_evidence: None,
             agent_evidence_offset: 0,
+            evidence_refs: Vec::new(),
+            evidence_ref_baselines: Vec::new(),
+            evidence_ref_index: 0,
+            evidence_ref_cwd: None,
+            evidence_ref_root: None,
+            evidence_ref_notice: None,
             #[cfg(test)]
             chrome_query_count: 0,
             #[cfg(test)]
@@ -16711,6 +16986,12 @@ mod p2b_signature_tests {
             agent_evidence_open: false,
             agent_evidence: None,
             agent_evidence_offset: 0,
+            evidence_refs: Vec::new(),
+            evidence_ref_baselines: Vec::new(),
+            evidence_ref_index: 0,
+            evidence_ref_cwd: None,
+            evidence_ref_root: None,
+            evidence_ref_notice: None,
             #[cfg(test)]
             chrome_query_count: 0,
             #[cfg(test)]
@@ -16926,6 +17207,12 @@ mod p4a3_r3_acceptance {
             agent_evidence_open: false,
             agent_evidence: None,
             agent_evidence_offset: 0,
+            evidence_refs: Vec::new(),
+            evidence_ref_baselines: Vec::new(),
+            evidence_ref_index: 0,
+            evidence_ref_cwd: None,
+            evidence_ref_root: None,
+            evidence_ref_notice: None,
             chrome_query_count: 0,
             chrome_build_count: 0,
             env_spec: None,
@@ -18292,6 +18579,12 @@ mod p3b3_startup_reported_prompt_red {
             agent_evidence_open: false,
             agent_evidence: None,
             agent_evidence_offset: 0,
+            evidence_refs: Vec::new(),
+            evidence_ref_baselines: Vec::new(),
+            evidence_ref_index: 0,
+            evidence_ref_cwd: None,
+            evidence_ref_root: None,
+            evidence_ref_notice: None,
             #[cfg(test)]
             chrome_query_count: 0,
             #[cfg(test)]

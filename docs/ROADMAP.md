@@ -1,6 +1,6 @@
 # ZET — Delivery Roadmap
 
-**Updated:** 2026-11-07 · **Authority:** [Product Charter](ZET-PRODUCT-CHARTER.md)\
+**Updated:** 2026-12-28 · **Authority:** [Product Charter](ZET-PRODUCT-CHARTER.md)\
 **Product positioning:** ZET — The Outcome-Aware Terminal (provisional descriptor).  
 **No dates promised:** Release when correctness, usability, and measured performance meet gates.
 
@@ -62,15 +62,19 @@ Implementation of P2-B requires a separate owner-authorized slice; this
 subsection is a planning and visual-acceptance requirement, not authorization
 to start UI work.
 
-## P3 delivery status — merged and installed
+## P3 delivery status — B1/B2 merged; B3 owner-accepted complete
 
 - **P3-B1 — Mission Intelligence Foundation:** merged into master through PR #62; local mission storage, user-linked command evidence, and CLI operations are implemented.
 - **P3-B2 — Native Mission Intelligence:** merged through [PR #63](https://github.com/kryptek2000/zet/pull/63) at `5a01670704342926a798fa375ea5beecd70b32cf`; canonical owner installation confirmed 2026-11-07. Native create/select/link/inspect/unlink works and was owner-smoke-tested with real command associations.
+- **P3-B3 — Developer usefulness discovery / bounded Ghostty evaluation:** accepted GREEN and complete by the Product Owner. PRs [#68](https://github.com/kryptek2000/zet/pull/68) and [#70](https://github.com/kryptek2000/zet/pull/70) are merged and closed; accepted master is `6de0475fe8cb15f6eaf50e99cf18c3e7bd3a45e6`, with master CI run `52215317257` SUCCESS.
+- P3-B3 completion closes the owner-assigned evaluation and repair; it does **not** validate every discovery hypothesis below or authorize Ghostty migration. `zet-term` remains the default; Ghostty remains experimental, opt-in and default-off. Production migration and distributable packaging are deferred.
 - These slices establish an **evidence-linked local foundation**, **not** a complete AI-agent control plane, persistent live-process manager, automatic mission verification system, or proof of external user demand.
 - Remaining UI polish includes Inspector heading spacing, evidence readability, clipped status text, and welcome artwork/modal layering; schedule by demonstrated impact rather than allowing polish to obscure terminal reliability.
 - Some full release performance and compatibility gates remain open. A green feature PR does not certify all product-level gates.
 
-## Next milestone — P3-B3: Developer usefulness discovery (research and thin experiments)
+## P3-B3 — Developer usefulness discovery (owner-closed; research guidance retained)
+
+**Closeout:** The Product Owner marked P3-B3 GREEN/COMPLETE in this closeout. The discovery protocol and hypotheses below remain guidance for future P3 work; this closeout is not evidence that every participant, performance, compatibility, or migration gate has been satisfied.
 
 **Decision:** Validate why someone would voluntarily choose ZET over their current terminal. Do not authorize a large new feature merely because it is AI-powered. This is a product-discovery milestone, not blanket authorization for implementation or release.
 
