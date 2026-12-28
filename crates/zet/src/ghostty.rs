@@ -41,6 +41,7 @@ use std::fmt;
 
 use zet_gpu::quad::Rgba;
 use zet_gpu::renderer::GhosttyCursorShape;
+use zet_gpu::theme::APERTURE_INSTRUMENT;
 pub type GhosttyCell = zet_gpu::renderer::GhosttyCell;
 pub type GhosttyFrame = zet_gpu::renderer::GhosttyFrame;
 pub type GhosttyCellWide = zet_gpu::renderer::GhosttyCellWide;
@@ -4121,9 +4122,13 @@ impl GhosttyTerminal {
         };
         Ok(GhosttyCell {
             ch,
-            fg: if selected { Rgba::WHITE } else { fg },
+            fg: if selected {
+                APERTURE_INSTRUMENT.space
+            } else {
+                fg
+            },
             bg: if selected {
-                Some(Rgba::from_hex(0x0E2333))
+                Some(APERTURE_INSTRUMENT.cyan)
             } else {
                 bg
             },
@@ -4202,7 +4207,11 @@ impl GhosttyTerminal {
             .unwrap_or(defaults.foreground);
         let bg = bg_color.map(linear_ghostty_color);
         let (fg, bg, inverse) = if selected {
-            (Rgba::WHITE, Some(Rgba::from_hex(0x0E2333)), false)
+            (
+                APERTURE_INSTRUMENT.space,
+                Some(APERTURE_INSTRUMENT.cyan),
+                false,
+            )
         } else {
             (fg, bg, style.flags & STYLE_FLAG_INVERSE != 0)
         };
@@ -4250,7 +4259,11 @@ impl GhosttyTerminal {
             .unwrap_or(defaults.foreground);
         let bg = bg_color.map(linear_ghostty_color);
         let (fg, bg, inverse) = if selected {
-            (Rgba::WHITE, Some(Rgba::from_hex(0x0E2333)), false)
+            (
+                APERTURE_INSTRUMENT.space,
+                Some(APERTURE_INSTRUMENT.cyan),
+                false,
+            )
         } else {
             (fg, bg, style.flags & STYLE_FLAG_INVERSE != 0)
         };
@@ -5107,8 +5120,8 @@ mod tests {
         let selected_frame = term.frame_rich_with_background().unwrap().0;
         let selected = selected_frame.cell(0, 0).unwrap();
         assert!(selected.selected);
-        assert_eq!(selected.fg, Rgba::WHITE);
-        assert_eq!(selected.bg, Some(Rgba::from_hex(0x0E2333)));
+        assert_eq!(selected.fg, Rgba::from_hex(0x05080E));
+        assert_eq!(selected.bg, Some(Rgba::from_hex(0x38D9FA)));
         assert!(
             !selected.inverse,
             "native selection is never composed as SGR inverse"
@@ -5483,8 +5496,8 @@ mod tests {
         let cell = frame.cell(0, 0).unwrap();
         assert_eq!(cell.ch, 'Q');
         assert!(cell.selected);
-        assert_eq!(cell.fg, Rgba::WHITE);
-        assert_eq!(cell.bg, Some(Rgba::from_hex(0x0E2333)));
+        assert_eq!(cell.fg, Rgba::from_hex(0x05080E));
+        assert_eq!(cell.bg, Some(Rgba::from_hex(0x38D9FA)));
         assert!(
             !cell.inverse,
             "native selection must not be composed as SGR inverse"

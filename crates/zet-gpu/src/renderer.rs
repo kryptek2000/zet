@@ -445,7 +445,7 @@ const SEARCH_CUR_RGBA: Rgba = Rgba {
 /// parameterized draw path; this remains the fallback for callers that do not
 /// supply one. The renderer never sees FFI state.
 pub const GHOSTTY_DEFAULT_BG: Rgba = APERTURE_INSTRUMENT.terminal;
-const GHOSTTY_SELECTION_BG: Rgba = Rgba::from_hex(0x0E2333);
+const GHOSTTY_SELECTION_BG: Rgba = APERTURE_INSTRUMENT.cyan;
 const GHOSTTY_CURSOR_RGBA: Rgba = Rgba {
     r: 0.8,
     g: 0.8,
@@ -648,7 +648,7 @@ fn ghostty_fill_ink(
     }
     // Native user selection sits above search highlights.
     if selected {
-        return (Some(bg.unwrap_or(GHOSTTY_SELECTION_BG)), fg);
+        return (Some(GHOSTTY_SELECTION_BG), APERTURE_INSTRUMENT.space);
     }
     if let Some(mark) = mark {
         let fill = match mark {
@@ -4473,6 +4473,7 @@ mod ghostty_rich_frame_tests {
     use crate::presentation::{UiFontFamily, UiTextStyle, UI_BODY};
     use crate::quad::{solid_rect_px, Rgba};
     use crate::text::Shaper;
+    use crate::theme::APERTURE_INSTRUMENT;
     use std::collections::HashMap;
 
     const INJECTED_FONT_PX: f32 = 17.25;
@@ -4866,8 +4867,8 @@ mod ghostty_rich_frame_tests {
             Some(SearchMark::Selected),
             default_bg,
         );
-        assert_eq!(selection.fill, Some(bg));
-        assert_eq!(selection.ink, fg);
+        assert_eq!(selection.fill, Some(APERTURE_INSTRUMENT.cyan));
+        assert_eq!(selection.ink, APERTURE_INSTRUMENT.space);
         assert_eq!(selection.glyph_width, Some(2));
 
         let tail = rich_cell(
@@ -4881,8 +4882,8 @@ mod ghostty_rich_frame_tests {
         );
         let tail_selected =
             ghostty_rich_cell_plan(&tail, 3, 6, false, Some(SearchMark::Selected), default_bg);
-        assert_eq!(tail_selected.fill, Some(bg));
-        assert_eq!(tail_selected.ink, fg);
+        assert_eq!(tail_selected.fill, Some(APERTURE_INSTRUMENT.cyan));
+        assert_eq!(tail_selected.ink, APERTURE_INSTRUMENT.space);
         assert_eq!(tail_selected.glyph_width, None);
 
         let tail_cursor =
@@ -4901,8 +4902,8 @@ mod ghostty_rich_frame_tests {
             Some(SearchMark::Selected),
             default_bg,
         );
-        assert_eq!(tail_default_selection.fill, Some(GHOSTTY_SELECTION_BG));
-        assert_eq!(tail_default_selection.ink, fg);
+        assert_eq!(tail_default_selection.fill, Some(APERTURE_INSTRUMENT.cyan));
+        assert_eq!(tail_default_selection.ink, APERTURE_INSTRUMENT.space);
         assert_eq!(tail_default_selection.glyph_width, None);
 
         let head = rich_cell(
@@ -5668,10 +5669,10 @@ mod ghostty_rich_frame_tests {
             );
             assert_eq!(
                 selection.fill,
-                Some(bg),
+                Some(GHOSTTY_SELECTION_BG),
                 "native selection wins over search"
             );
-            assert_eq!(selection.ink, fg);
+            assert_eq!(selection.ink, APERTURE_INSTRUMENT.space);
 
             let block =
                 ghostty_cursor_overlay_plan(&frame, vp(), (8, 16), GhosttyCursorShape::Block)
@@ -5916,7 +5917,7 @@ mod search_overlay_tests {
         assert_eq!(cursored.ink, default_bg);
         assert!(cursored.draw_glyph, "cursor must keep its cell readable");
 
-        let selection_bg = Rgba::from_hex(0x0E2333);
+        let selection_bg = GHOSTTY_SELECTION_BG;
         let selected_cell = GhosttyCell {
             ch: 'q',
             fg: Rgba::WHITE,
@@ -5932,7 +5933,7 @@ mod search_overlay_tests {
             default_bg,
         );
         assert_eq!(selected_layers.fill, Some(selection_bg));
-        assert_eq!(selected_layers.ink, Rgba::WHITE);
+        assert_eq!(selected_layers.ink, APERTURE_INSTRUMENT.space);
         assert!(
             selected_layers.fill != Some(SEARCH_CUR_RGBA),
             "native selection must win over the current search match"
@@ -5949,8 +5950,8 @@ mod search_overlay_tests {
             Some(SearchMark::Match),
             default_bg,
         );
-        assert_eq!(marker_layers.fill, Some(Rgba::from_hex(0x0E2333)));
-        assert_eq!(marker_layers.ink, Rgba::WHITE);
+        assert_eq!(marker_layers.fill, Some(GHOSTTY_SELECTION_BG));
+        assert_eq!(marker_layers.ink, APERTURE_INSTRUMENT.space);
 
         let inverse = GhosttyCell {
             ch: 'v',
@@ -6071,7 +6072,7 @@ mod search_overlay_tests {
 
             let selected = GhosttyCell {
                 ch: 'q',
-                fg: Rgba::WHITE,
+                fg: APERTURE_INSTRUMENT.space,
                 bg: Some(GHOSTTY_SELECTION_BG),
                 bold: false,
                 inverse: false,
@@ -6080,7 +6081,7 @@ mod search_overlay_tests {
             let selection =
                 ghostty_cell_layers(&selected, false, Some(SearchMark::Selected), background);
             assert_eq!(selection.fill, Some(GHOSTTY_SELECTION_BG));
-            assert_eq!(selection.ink, Rgba::WHITE);
+            assert_eq!(selection.ink, APERTURE_INSTRUMENT.space);
 
             let cursored_selection =
                 ghostty_cell_layers(&selected, true, Some(SearchMark::Selected), background);
@@ -6135,8 +6136,8 @@ mod search_overlay_tests {
         };
         let selection =
             ghostty_cell_layers(&selected, false, Some(SearchMark::Selected), default_bg);
-        assert_eq!(selection.fill, Some(explicit_bg));
-        assert_eq!(selection.ink, fg);
+        assert_eq!(selection.fill, Some(GHOSTTY_SELECTION_BG));
+        assert_eq!(selection.ink, APERTURE_INSTRUMENT.space);
         assert_ne!(
             selection.fill,
             Some(fg),

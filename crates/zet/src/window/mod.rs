@@ -179,17 +179,42 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static TEST_CLIPBOARD_FAILURE: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
+    static TEST_CLIPBOARD_STALE_READBACK: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+    static TEST_CLIPBOARD_OWNER_ACTIVE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(not(test))]
+thread_local! {
+    // Linux clipboards are hosted by the application that wrote them. Keep
+    // this owner alive on the UI thread so other applications can request the
+    // copied text after the write returns.
+    static OS_CLIPBOARD_OWNER: std::cell::RefCell<Option<arboard::Clipboard>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(all(test, feature = "ghostty-vt"))]
 fn reset_test_clipboard(value: Option<&str>) {
     TEST_CLIPBOARD.with(|clip| *clip.borrow_mut() = value.map(str::to_string));
     TEST_CLIPBOARD_FAILURE.with(|failure| *failure.borrow_mut() = None);
+    TEST_CLIPBOARD_STALE_READBACK.with(|stale| *stale.borrow_mut() = None);
+    TEST_CLIPBOARD_OWNER_ACTIVE.with(|active| active.set(false));
+}
+
+#[cfg(all(test, feature = "ghostty-vt"))]
+fn next_test_clipboard_write_leaves_stale_text(text: &str) {
+    TEST_CLIPBOARD_STALE_READBACK.with(|stale| *stale.borrow_mut() = Some(text.to_string()));
 }
 
 #[cfg(all(test, feature = "ghostty-vt"))]
 fn test_clipboard() -> Option<String> {
     TEST_CLIPBOARD.with(|clip| clip.borrow().clone())
+}
+
+#[cfg(all(test, feature = "ghostty-vt"))]
+fn test_clipboard_owner_active() -> bool {
+    TEST_CLIPBOARD_OWNER_ACTIVE.with(std::cell::Cell::get)
 }
 
 #[cfg(all(test, feature = "ghostty-vt"))]
@@ -206,7 +231,14 @@ fn clipboard_set_text(text: &str) -> Result<(), String> {
         if let Some(message) = failure.borrow_mut().take() {
             return Err(message);
         }
-        TEST_CLIPBOARD.with(|clip| *clip.borrow_mut() = Some(text.to_string()));
+        let stale = TEST_CLIPBOARD_STALE_READBACK.with(|value| value.borrow_mut().take());
+        TEST_CLIPBOARD
+            .with(|clip| *clip.borrow_mut() = Some(stale.unwrap_or_else(|| text.to_string())));
+        TEST_CLIPBOARD_OWNER_ACTIVE.with(|active| active.set(true));
+        let actual = TEST_CLIPBOARD.with(|clip| clip.borrow().clone());
+        if actual.as_deref() != Some(text) {
+            return Err("clipboard read-back mismatch".to_string());
+        }
         Ok(())
     })
 }
@@ -216,9 +248,23 @@ fn clipboard_set_text(text: &str) -> Result<(), String> {
 /// content.
 #[cfg(not(test))]
 fn clipboard_set_text(text: &str) -> Result<(), String> {
-    arboard::Clipboard::new()
-        .and_then(|mut clip| clip.set_text(text.to_string()))
-        .map_err(|e| e.to_string())
+    OS_CLIPBOARD_OWNER.with(|owner| {
+        let mut owner = owner.borrow_mut();
+        if owner.is_none() {
+            *owner = Some(arboard::Clipboard::new().map_err(|e| e.to_string())?);
+        }
+        let clipboard = owner
+            .as_mut()
+            .ok_or_else(|| "clipboard owner unavailable".to_string())?;
+        clipboard
+            .set_text(text.to_string())
+            .map_err(|e| e.to_string())?;
+        let actual = clipboard.get_text().map_err(|e| e.to_string())?;
+        if actual != text {
+            return Err("clipboard read-back mismatch".to_string());
+        }
+        Ok(())
+    })
 }
 
 type PtyOutputQueue = (
@@ -15521,32 +15567,22 @@ mod layout_fit_tests {
 
     #[cfg(feature = "ghostty-vt")]
     #[test]
-    fn s2c2_ghostty_click_without_drag_yields_no_copy() {
+    fn s2c2_ghostty_click_without_drag_clears_selection_without_copy() {
         use winit::dpi::PhysicalPosition;
         let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let (session, probe) = PtyProbe::spawn();
         let mut app = s2b_ghostty_mouse_app(
             80,
             24,
             crate::window::layout::LayoutMode::TerminalFocus.layout(),
             (cw, ch),
-            None,
+            Some(session),
             b"hello world\r\nsecond line",
         );
         let vp = app.frame_layout().term;
         let x = |col: usize, frac: f64| -> f64 { (vp.x as f64 + col as f64 + frac) * cw as f64 };
         let y = (vp.y as f64 + 0.5) * ch as f64;
         super::reset_test_clipboard(Some("SENTINEL"));
-
-        app.handle_cursor_moved_event(PhysicalPosition::new(x(0, 0.2), y));
-        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
-        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
-        assert_eq!(
-            super::test_clipboard(),
-            Some("SENTINEL".to_string()),
-            "click without drag must not copy or alter clipboard"
-        );
-
-        // A completed drag still uses the existing select-to-copy gesture.
         app.handle_cursor_moved_event(PhysicalPosition::new(x(0, 0.2), y));
         app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
         app.handle_cursor_moved_event(PhysicalPosition::new(x(4, 0.8), y));
@@ -15554,7 +15590,37 @@ mod layout_fit_tests {
         assert_eq!(
             super::test_clipboard(),
             Some("hello".to_string()),
-            "completed Ghostty drag must copy the native selection on release"
+            "the setup drag must copy its exact selection"
+        );
+        assert!(super::test_clipboard_owner_active());
+
+        let frame = app.tabs[0].ghostty_frame.as_ref().expect("Ghostty frame");
+        assert!(
+            (0..5).all(|col| frame.cell(col, 0).is_some_and(|cell| cell.selected)),
+            "drag should select exactly the requested visible cells"
+        );
+        assert!(!frame.cell(5, 0).is_some_and(|cell| cell.selected));
+
+        super::reset_test_clipboard(Some("SENTINEL"));
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(10, 0.5), y));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+        assert_eq!(
+            super::test_clipboard(),
+            Some("SENTINEL".to_string()),
+            "click without drag must not copy or alter clipboard"
+        );
+        let frame = app.tabs[0].ghostty_frame.as_ref().expect("Ghostty frame");
+        assert!(
+            (0..frame.rows).all(|row| {
+                (0..frame.cols).all(|col| !frame.cell(col, row).is_some_and(|cell| cell.selected))
+            }),
+            "click without drag must clear all native selection cells"
+        );
+        let mut session = app.tabs[0].session.take().expect("click-test PTY session");
+        assert!(
+            probe.finish(&mut session).is_empty(),
+            "local select and click-to-deselect must not send command input"
         );
     }
 
@@ -16129,6 +16195,50 @@ mod layout_fit_tests {
         assert!(
             notice.contains("copy failed: denied") && !notice.contains("hello"),
             "clipboard failure notice must be content-free: {notice:?}"
+        );
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn s2c2_ghostty_copy_success_requires_matching_clipboard_readback() {
+        use winit::dpi::PhysicalPosition;
+        let (cw, ch) = zet_gpu::text::Shaper::new(16.0).cell_px();
+        let mut app = s2b_ghostty_mouse_app(
+            80,
+            24,
+            crate::window::layout::LayoutMode::TerminalFocus.layout(),
+            (cw, ch),
+            None,
+            b"hello world\r\nsecond line",
+        );
+        let vp = app.frame_layout().term;
+        let x = |col: usize, frac: f64| -> f64 { (vp.x as f64 + col as f64 + frac) * cw as f64 };
+        let y = (vp.y as f64 + 0.5) * ch as f64;
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(0, 0.2), y));
+        app.handle_mouse_input_event(ElementState::Pressed, MouseButton::Left);
+        app.handle_cursor_moved_event(PhysicalPosition::new(x(4, 0.8), y));
+        app.handle_mouse_input_event(ElementState::Released, MouseButton::Left);
+
+        super::reset_test_clipboard(Some("SENTINEL"));
+        super::next_test_clipboard_write_leaves_stale_text("SENTINEL");
+        app.tabs[0].ghost.reset();
+        app.handle_key_parts(
+            winit::keyboard::Key::Character("c".into()),
+            Some("c"),
+            true,
+            winit::keyboard::ModifiersState::CONTROL | winit::keyboard::ModifiersState::SHIFT,
+            None,
+        );
+
+        assert_eq!(super::test_clipboard(), Some("SENTINEL".to_string()));
+        assert!(
+            super::test_clipboard_owner_active(),
+            "clipboard owner must remain alive after the write/readback attempt"
+        );
+        let notice = app.tabs[0].ghost.visible().unwrap_or("");
+        assert!(
+            notice.contains("copy failed") && !notice.contains("copied 1 line"),
+            "copy notice must reflect stale clipboard readback, not report success: {notice:?}"
         );
     }
 
