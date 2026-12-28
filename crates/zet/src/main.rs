@@ -38,6 +38,7 @@ fn cli_dispatch(args: &[String]) {
         ["inline", spec] => inline_set(spec),
         ["models", rest @ ..] => models_cmd(rest),
         ["blocks", rest @ ..] => blocks(rest),
+        ["evidence", id] => evidence(id),
         ["mission", rest @ ..] => mission(rest),
         ["replay", rest @ ..] => replay(rest),
         ["journal", rest @ ..] => journal(rest),
@@ -76,6 +77,7 @@ fn cli_dispatch(args: &[String]) {
             eprintln!("  zet mission link <id> <block_id> [--session S]");
             eprintln!("  zet mission unlink <id> <block_id> [--session S]");
             eprintln!("                            (--session defaults to $ZET_SESSION)");
+            eprintln!("  zet evidence <block_id>       show recorded command evidence");
             eprintln!("  zet replay [--db PATH] <session>");
             eprintln!("                            print a session's transcript, block by block");
             eprintln!("                            (session defaults to $ZET_SESSION)");
@@ -92,6 +94,75 @@ fn cli_dispatch(args: &[String]) {
             eprintln!("  zet daemon --install     autostart on login (systemd user unit)");
             eprintln!("  zet daemon --uninstall   remove autostart");
             std::process::exit(2);
+        }
+    }
+}
+
+fn evidence(id: &str) {
+    let id: i64 = id.parse().unwrap_or_else(|_| {
+        eprintln!("evidence needs a numeric block id");
+        std::process::exit(2);
+    });
+    let store = zet_blocks::Store::open_default().unwrap_or_else(|e| {
+        eprintln!("cannot open block store: {e}");
+        std::process::exit(1);
+    });
+    let b = store.get(id).unwrap_or_else(|e| {
+        eprintln!("cannot load block {id}: {e}");
+        std::process::exit(1);
+    });
+    println!(
+        "Command #{} (session {})",
+        b.id,
+        zet::window::panels::sanitize_inspector_text(&b.session, 128)
+    );
+    println!(
+        "Command: {}",
+        zet::window::panels::sanitize_inspector_text(&b.command, 1024)
+    );
+    println!(
+        "Exit status: {} ({})",
+        b.exit_status,
+        if b.exit_status.is_failure() {
+            "failure"
+        } else if b.exit_status.is_success() {
+            "success"
+        } else {
+            "unknown/neutral"
+        }
+    );
+    if let Some(ms) = b.duration.ms() {
+        println!("Duration: {} ms", ms);
+    } else {
+        println!("Duration: unknown");
+    }
+    println!(
+        "CWD: {}",
+        zet::window::panels::sanitize_inspector_text(&b.cwd.to_string(), 512)
+    );
+    println!(
+        "Git branch: {}",
+        zet::window::panels::sanitize_inspector_text(&b.git_branch.to_string(), 256)
+    );
+    println!("Command provenance: {}", b.command_provenance.label());
+    println!("--- recorded output (bounded) ---");
+    match store.output_preview(&b.session, b.id, 4096) {
+        Ok(Some(preview)) => {
+            let text = zet::window::panels::sanitize_inspector_output(
+                &zet_blocks::scrub_secrets(&preview.text),
+                4096,
+            );
+            for line in text.lines() {
+                println!("{line}");
+            }
+            if preview.truncated {
+                println!("--- output truncated (bounded preview) ---");
+            }
+        }
+        Ok(None) => println!("(no recorded output)"),
+        Err(e) => {
+            eprintln!("cannot load output preview: {e}");
+            std::process::exit(1);
         }
     }
 }

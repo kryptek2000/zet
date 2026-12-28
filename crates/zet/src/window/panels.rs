@@ -2400,6 +2400,7 @@ pub enum AgentEvidenceRowKind {
     Session,
     Exit,
     Duration,
+    Cwd,
     Output,
     EmptyOutput,
     Unavailable,
@@ -2490,6 +2491,18 @@ pub fn agent_evidence_layout(
     evidence: Option<&AgentRecordedEvidence>,
     offset: usize,
 ) -> AgentEvidenceLayout {
+    agent_evidence_layout_with_refs(viewport_rows, viewport_cols, evidence, offset, false)
+}
+
+/// Evidence layout with an explicit affordance when inferred reference
+/// candidates are available for explicit validation.
+pub fn agent_evidence_layout_with_refs(
+    viewport_rows: u32,
+    viewport_cols: u32,
+    evidence: Option<&AgentRecordedEvidence>,
+    offset: usize,
+    has_references: bool,
+) -> AgentEvidenceLayout {
     let width = viewport_cols.saturating_sub(4).max(1) as usize;
     let mut layout = AgentEvidenceLayout {
         rows: Vec::new(),
@@ -2534,7 +2547,7 @@ pub fn agent_evidence_layout(
     // At very short heights identity wins over the title: row 4 carries the
     // command (or unavailable session) when the title cannot fit.
     let metadata_start = if status_row > 5 { 5u32 } else { 4u32 };
-    let output_start = 9u32;
+    let output_start = 10u32;
     let output_capacity = status_row.saturating_sub(output_start) as usize;
     layout.output_start = Some(output_start);
     layout.output_capacity = output_capacity;
@@ -2562,6 +2575,11 @@ pub fn agent_evidence_layout(
                     metadata_start + 3,
                     AgentEvidenceRowKind::Duration,
                     format!("DURATION: {}{}", ev.duration, ev.git_branch.tag()),
+                ),
+                (
+                    metadata_start + 4,
+                    AgentEvidenceRowKind::Cwd,
+                    format!("CWD: {}", ev.cwd),
                 ),
             ] {
                 if row < status_row {
@@ -2698,10 +2716,11 @@ pub fn agent_evidence_layout(
         });
     }
 
-    let footer_hint = if layout.hidden_output_lines > 0 {
-        "ESC RETURN  UP/DOWN"
-    } else {
-        "ESC RETURN"
+    let footer_hint = match (has_references, layout.hidden_output_lines > 0) {
+        (true, true) => "R — VALIDATE  ESC RETURN  UP/DOWN",
+        (true, false) => "R — VALIDATE  ESC RETURN",
+        (false, true) => "ESC RETURN  UP/DOWN",
+        (false, false) => "ESC RETURN",
     };
     layout.rows.push(AgentEvidenceRow {
         row: footer_row,
@@ -2709,6 +2728,21 @@ pub fn agent_evidence_layout(
         text: truncate_to_cells(footer_hint, width),
     });
     layout
+}
+
+/// Session/Timeline Inspector affordance for opening recorded evidence.
+pub const INSPECTOR_EVIDENCE_HINT: &str = "E — EVIDENCE";
+
+/// Right-aligned column for the evidence affordance, or `None` when the
+/// Inspector is too narrow to show it without crowding provenance.
+pub fn inspector_evidence_hint_col(cols: u32) -> Option<u32> {
+    let width = text_cells(INSPECTOR_EVIDENCE_HINT) as u32;
+    let col = cols.saturating_sub(width + 2);
+    if col >= 22 {
+        Some(col)
+    } else {
+        None
+    }
 }
 
 /// Viewport-aware affordance for the AGENTS list. The full hint is kept at
@@ -3353,5 +3387,81 @@ mod signature_identity_tests {
         );
         assert!(signature_wordmark_lines(SignatureIdentitySize::Minimal).is_empty());
         assert!(signature_wordmark_lines(SignatureIdentitySize::Omitted).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod p3e1_evidence_cwd_tests {
+    use super::*;
+
+    fn evidence(cwd: &str) -> AgentRecordedEvidence {
+        AgentRecordedEvidence {
+            command: "cargo build".into(),
+            session: "s1".into(),
+            exit: "101".into(),
+            duration: "12ms".into(),
+            cwd: cwd.into(),
+            command_provenance: zet_blocks::CommandProvenance::Reconstructed,
+            git_branch: zet_blocks::GitBranch::Unknown,
+            output: Some("error".into()),
+            output_truncated: false,
+            available: true,
+            unavailable_reason: None,
+        }
+    }
+
+    #[test]
+    fn recorded_cwd_is_rendered_explicitly_including_unknown() {
+        let ev = evidence("/tmp/demo");
+        let layout = agent_evidence_layout(30, 100, Some(&ev), 0);
+        let row = layout.row(AgentEvidenceRowKind::Cwd).unwrap();
+        assert_eq!(row.text, "CWD: /tmp/demo");
+
+        let ev = evidence("unknown");
+        let layout = agent_evidence_layout(30, 100, Some(&ev), 0);
+        let row = layout.row(AgentEvidenceRowKind::Cwd).unwrap();
+        assert_eq!(row.text, "CWD: unknown");
+    }
+}
+
+#[cfg(test)]
+mod p3e1_f2_hint_tests {
+    use super::*;
+
+    fn evidence() -> AgentRecordedEvidence {
+        AgentRecordedEvidence {
+            command: "cargo build".into(),
+            session: "s1".into(),
+            exit: "101".into(),
+            duration: "12ms".into(),
+            cwd: "/tmp/demo".into(),
+            command_provenance: zet_blocks::CommandProvenance::Reconstructed,
+            git_branch: zet_blocks::GitBranch::Unknown,
+            output: Some("error".into()),
+            output_truncated: false,
+            available: true,
+            unavailable_reason: None,
+        }
+    }
+
+    #[test]
+    fn evidence_overlay_advertises_reference_validation_only_with_candidates() {
+        let ev = evidence();
+        let with_refs = agent_evidence_layout_with_refs(30, 60, Some(&ev), 0, true);
+        let footer = with_refs.row(AgentEvidenceRowKind::Footer).unwrap();
+        assert!(footer.text.contains("R — VALIDATE"), "{}", footer.text);
+        assert!(footer.text.contains("ESC RETURN"), "{}", footer.text);
+
+        let without = agent_evidence_layout_with_refs(30, 60, Some(&ev), 0, false);
+        let footer = without.row(AgentEvidenceRowKind::Footer).unwrap();
+        assert!(!footer.text.contains("R — VALIDATE"), "{}", footer.text);
+        assert!(footer.text.contains("ESC RETURN"), "{}", footer.text);
+    }
+
+    #[test]
+    fn session_inspector_advertises_evidence_shortcut() {
+        assert_eq!(INSPECTOR_EVIDENCE_HINT, "E — EVIDENCE");
+        assert!(inspector_evidence_hint_col(40).is_some());
+        assert!(inspector_evidence_hint_col(20).is_none());
     }
 }
